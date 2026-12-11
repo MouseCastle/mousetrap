@@ -1,0 +1,36 @@
+{
+  "name": "mousetrap",
+  "version": "0.1.0",
+  "description": "Zero-dependency cross-platform mechanical bottleneck analysis engine (CLI + MCP + HTML report) — compiler remarks, ASM, and Roofline (C/C++ & CUDA first; extensible to Python native bindings, Rust, NUMA, PCIe BAR)",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "bin": {
+    "mousetrap": "./src/cli.mjs"
+  },
+  "exports": {
+    ".": "./src/mcp/server.mjs"
+  },
+  "scripts": {
+    "test": "node test/mousetrap.test.mjs",
+    "analyze": "node src/cli.mjs analyze",
+    "diff": "node src/cli.mjs diff",
+    "mcp": "node src/cli.mjs mcp"
+  },
+  "keywords": [
+    "performance",
+    "bottleneck",
+    "roofline",
+    "simd",
+    "mcp",
+    "compiler",
+    "cpp",
+    "cuda",
+    "python",
+    "msvc",
+    "clang",
+    "gcc"
+  ]
+}

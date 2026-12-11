@@ -1,0 +1,202 @@
+/**
+ * mousetrap · Lightweight Static Single-File HTML Export Report (`--export-html`)
+ * Pure read-only shareable diagnostic report (zero animations, zero heavy canvas maintenance).
+ */
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function badgeClass(verdict) {
+  switch (verdict) {
+    case 'SIMD_BLOCKED':
+    case 'SYNC_LOCK_BOUND': return 'b-crit';
+    case 'MEMORY_BW_BOUND': return 'b-high';
+    case 'SYNC_OVERHEAD':
+    case 'COMPUTE_BOUND': return 'b-med';
+    case 'NON_CRITICAL_IDLE': return 'b-idle';
+    default: return 'b-low';
+  }
+}
+
+function renderRunSection(run) {
+  const maxUs = Math.max(run.wallUs, ...run.stages.map(s => s.us), 1);
+  const rows = run.stages.map(st => {
+    const barW = Math.max(2, Math.round((st.us / maxUs) * 100));
+    const waitW = st.waitUs != null ? Math.min(100 - barW, Math.round((st.waitUs / maxUs) * 100)) : 0;
+    const vecTag = st.facts?.found
+      ? `${st.facts.vectorized ? 'AVX2 8/8' : 'scalar 1/8'} · ${st.facts.vecRemark?.tag || '-'}`
+      : '-';
+    const rcHtml = st.facts?.rootCause
+      ? `<div class="rc">Root cause L${st.facts.rootCause.line}: <code>${esc(st.facts.rootCause.code)}</code></div>`
+      : '';
+    const asmHtml = (st.facts?.asm?.snippet?.length)
+      ? `<details class="asm"><summary>ASM (${st.facts.asm.ymms} ymm, ${st.facts.asm.mtxLocks} _Mtx_lock)</summary><pre>${esc(st.facts.asm.snippet.join('\n'))}</pre></details>`
+      : '';
+    return `
+      <tr>
+        <td>
+          <strong>${esc(st.role)}</strong> <span class="mono muted">${esc(st.id)}</span>
+          ${rcHtml}
+          ${asmHtml}
+        </td>
+        <td class="mono">${esc(st.thread)}${st.isCriticalThread ? ' <span class="crit-star" title="Critical Thread">★</span>' : ''}</td>
+        <td class="num">
+          <strong>${st.us} μs</strong> <span class="muted">(${st.pctOfCompute}%)</span>
+          <div class="bar-track" title="Compute ${st.us}us / Wait ${st.waitUs ?? 0}us">
+            <div class="bar-compute ${badgeClass(st.diagnosis.verdict)}" style="width:${barW}%"></div>
+            ${waitW > 0 ? `<div class="bar-wait" style="width:${waitW}%"></div>` : ''}
+          </div>
+        </td>
+        <td class="num">${st.waitUs != null ? `${st.waitUs} μs` : '<span class="muted">-</span>'}</td>
+        <td class="mono">${esc(vecTag)}</td>
+        <td class="num">${st.diagnosis.effectiveGBs != null ? `${st.diagnosis.effectiveGBs} GB/s` : '<span class="muted">-</span>'}</td>
+        <td><span class="badge ${badgeClass(st.diagnosis.verdict)}">${esc(st.diagnosis.verdict)}</span></td>
+      </tr>`;
+  }).join('\n');
+
+  const prioItems = run.priorities.map((p, i) => `
+    <li class="prio-card">
+      <div class="prio-head">
+        <span class="prio-num">#${i + 1}</span>
+        <span class="badge ${badgeClass(p.verdict)}">${esc(p.verdict)}</span>
+        <strong>${esc(p.target)}</strong>
+        <span class="muted">${p.costUs} μs · halving saves up to <strong>${p.maxWallSavingIfHalvedPct}% wall</strong>${p.nextBottleneckIfHalved ? ` → next: ${esc(p.nextBottleneckIfHalved)}` : ''}</span>
+      </div>
+      <div class="prio-body"><strong>Evidence:</strong> ${esc(p.evidence)}</div>
+      <div class="prio-body"><strong>Action:</strong> ${esc(p.action)}</div>
+    </li>`).join('\n');
+
+  const warnItems = run.wastedEffortWarnings.map(w => `
+    <li><strong>${esc(w.target)}</strong> (${w.computeUs} μs work, ${w.waitUs ?? '?'} μs wait): ${esc(w.reason)}</li>`).join('\n');
+
+  return `
+    <section class="card">
+      <div class="run-hdr">
+        <h2>${esc(run.id)}</h2>
+        <div class="kpis">
+          <div class="kpi"><span class="kl">Wall</span><span class="kv">${run.wallUs} μs/iter</span></div>
+          ${run.fpsCeiling ? `<div class="kpi"><span class="kl">Throughput</span><span class="kv">~${run.fpsCeiling.toLocaleString()}/s</span></div>` : ''}
+          <div class="kpi"><span class="kl">Critical Thread</span><span class="kv">${esc(run.criticalThread)} (${run.criticalThreadComputeUs} μs)</span></div>
+          ${run.threads.length > 1 ? `<div class="kpi"><span class="kl">Sync Overhead</span><span class="kv">${run.syncOverheadUs} μs (${run.syncOverheadPct}%)</span></div>` : ''}
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr><th>Stage</th><th>Thread</th><th class="num">Compute</th><th class="num">Wait</th><th>SIMD / Remark</th><th class="num">Eff. BW</th><th>Verdict</th></tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+      ${prioItems ? `<h3>Action Priority</h3><ol class="prio-list">${prioItems}</ol>` : ''}
+      ${warnItems ? `<div class="warn-box"><h3>Wasted-Effort Guard (Do Not Optimize First)</h3><ul>${warnItems}</ul></div>` : ''}
+    </section>`;
+}
+
+function renderDiffSection(diff) {
+  if (!diff) return '';
+  const rows = diff.stageDiffs.map(s => `
+    <tr>
+      <td><strong>${esc(s.role)}</strong></td>
+      <td class="num">${s.baseUs} μs</td>
+      <td class="num">${s.headUs} μs</td>
+      <td class="num"><strong>${s.ratio ? `${s.ratio}×` : '-'}</strong></td>
+      <td class="num">${s.baseWaitUs ?? '-'} → ${s.headWaitUs ?? '-'} μs</td>
+      <td class="mono">${esc(s.vecShift)}</td>
+      <td>${esc(s.verdictShift)}</td>
+    </tr>`).join('\n');
+
+  return `
+    <section class="card diff-card">
+      <h2>A/B Comparison: <span class="mono">${esc(diff.baseId)}</span> → <span class="mono">${esc(diff.headId)}</span></h2>
+      <div class="kpis">
+        <div class="kpi"><span class="kl">Wall Speedup</span><span class="kv good">${diff.speedup}× (${diff.baseWallUs} → ${diff.headWallUs} μs)</span></div>
+        <div class="kpi"><span class="kl">Bottleneck Shift</span><span class="kv">${esc(diff.bottleneckShift)}</span></div>
+      </div>
+      ${diff.regressions.length ? `<div class="reg-box">REGRESSIONS: ${diff.regressions.map(esc).join(' | ')}</div>` : ''}
+      <table>
+        <thead><tr><th>Stage</th><th class="num">Base</th><th class="num">Head</th><th class="num">Ratio</th><th class="num">Wait</th><th>SIMD Shift</th><th>Verdict Shift</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </section>`;
+}
+
+export function renderExportHtml(report) {
+  const title = `MouseTrap Report · ${report.sourceFile}`;
+  const bodyContent = report.mode === 'static'
+    ? `<section class="card"><h2>Static Compiler Analysis</h2><pre>${esc(JSON.stringify(report.functions, null, 2))}</pre></section>`
+    : `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
+
+  return `<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>${esc(title)}</title>
+<style>
+  :root { --bg:#0f1419; --card:#161d26; --border:#273240; --fg:#e6edf3; --muted:#8b9bb0; --accent:#58a6ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; padding:24px; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }
+  .wrap { max-width:1180px; margin:0 auto; }
+  header { display:flex; justify-content:space-between; align-items:baseline; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:20px; }
+  header h1 { margin:0; font-size:20px; letter-spacing:-0.01em; }
+  .meta { color:var(--muted); font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:18px 20px; margin-bottom:18px; }
+  .diff-card { border-color:#2e5a88; }
+  h2 { margin:0 0 12px; font-size:16px; }
+  h3 { margin:16px 0 8px; font-size:13px; text-transform:uppercase; letter-spacing:0.04em; color:var(--muted); }
+  .run-hdr { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:10px; }
+  .kpis { display:flex; flex-wrap:wrap; gap:10px; margin-bottom:10px; }
+  .kpi { background:#10161d; border:1px solid var(--border); border-radius:8px; padding:6px 12px; }
+  .kl { display:block; font-size:11px; color:var(--muted); }
+  .kv { font-weight:700; font-size:14px; }
+  .kv.good { color:#3fb950; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--border); vertical-align:top; }
+  th { color:var(--muted); font-weight:600; font-size:12px; }
+  .num { text-align:right; white-space:nowrap; }
+  .mono { font-family:ui-monospace,Consolas,monospace; font-size:12px; }
+  .muted { color:var(--muted); }
+  .crit-star { color:#f0883e; }
+  .bar-track { display:flex; height:6px; background:#0b1015; border-radius:3px; overflow:hidden; margin-top:4px; min-width:110px; }
+  .bar-compute { height:100%; }
+  .bar-wait { height:100%; background:#334155; }
+  .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; font-family:ui-monospace,Consolas,monospace; }
+  .b-crit { background:#4c1d1d; color:#ff7b72; }
+  .bar-compute.b-crit { background:#f85149; }
+  .b-high { background:#452c14; color:#ffa657; }
+  .bar-compute.b-high { background:#f0883e; }
+  .b-med  { background:#1b3554; color:#79c0ff; }
+  .bar-compute.b-med { background:#58a6ff; }
+  .b-idle { background:#1e293b; color:#94a3b8; }
+  .bar-compute.b-idle { background:#64748b; }
+  .b-low  { background:#163022; color:#56d364; }
+  .bar-compute.b-low { background:#3fb950; }
+  .rc { margin-top:4px; font-size:12px; color:#ffa657; }
+  .rc code { background:#0b1015; padding:1px 5px; border-radius:4px; color:#ffd6a5; }
+  .asm { margin-top:4px; font-size:11px; color:var(--muted); }
+  .asm pre { margin:6px 0 0; padding:8px; background:#0b1015; border-radius:6px; overflow-x:auto; color:#c9d1d9; }
+  .prio-list { list-style:none; padding:0; margin:0; display:flex; flex-direction:column; gap:8px; }
+  .prio-card { background:#10161d; border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
+  .prio-head { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-bottom:4px; }
+  .prio-num { font-weight:800; color:var(--accent); }
+  .prio-body { font-size:12.5px; color:#c9d1d9; margin-top:2px; }
+  .warn-box { margin-top:14px; background:#141a22; border:1px dashed #475569; border-radius:8px; padding:10px 14px; }
+  .warn-box ul { margin:6px 0 0; padding-left:18px; color:#cbd5e1; font-size:12.5px; }
+  .reg-box { margin:8px 0 12px; padding:8px 12px; background:#4c1d1d; color:#ff7b72; border-radius:6px; font-weight:700; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>MouseTrap · Bottleneck Export Report</h1>
+    <div class="meta">${esc(report.sourceFile)} · ${esc(report.toolchain.compiler)} ${esc(report.toolchain.version)} (${esc(report.toolchain.arch)}) · ${esc(report.generatedAt)}</div>
+  </header>
+  ${bodyContent}
+</div>
+</body>
+</html>`;
+}

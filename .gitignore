@@ -1,0 +1,16 @@
+node_modules/
+.mousetrap-build/
+build/
+dist/
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.asm
+*.cod
+*.s
+*.ptx
+*.cubin
+*.out
+.DS_Store
+Thumbs.db
