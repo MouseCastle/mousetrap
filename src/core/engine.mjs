@@ -210,19 +210,13 @@ export function runAnalysis({
           PYTHONPATH: process.env.PYTHONPATH ? `${PROBE_INCLUDE_DIR}${sep}${process.env.PYTHONPATH}` : PROBE_INCLUDE_DIR
         };
         const runner = [
-          'import cProfile, json, os, runpy, sys',
+          'import os, runpy, sys',
           'out_p, sc_p = sys.argv[1], sys.argv[2]',
           'sys.argv = [sc_p]',
           'sys.path.insert(0, os.path.dirname(os.path.abspath(sc_p)))',
           'import mousetrap_probe as _mt',
-          'pr = cProfile.Profile()',
-          'pr.enable()',
-          'try:',
-          '    runpy.run_path(sc_p, run_name="__main__")',
-          'finally:',
-          '    pr.disable()',
-          '    with open(out_p, "w", encoding="utf-8") as _f:',
-          '        json.dump(_mt.cprofile_to_dict(pr), _f)'
+          'with _mt.cprofile_capture(out_p, include_threads=True):',
+          '    runpy.run_path(sc_p, run_name="__main__")'
         ].join('\n');
         try {
           const exec = spawnSync(py.bin, [...py.prefixArgs, '-B', '-c', runner, tmpProf, absSource], {

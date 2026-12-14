@@ -377,6 +377,7 @@ export function parseCProfileJson(rawJsonOrObj) {
     profiler: 'cprofile',
     summary: {
       totalWallUs: +denom.toFixed(2),
+      threadsProfiled: Number(data.threadsProfiled || 1),
       pythonPct: pythonShareOfCpuPct,
       nativePct: nativeShareOfCpuPct,
       pythonShareOfCpuPct,

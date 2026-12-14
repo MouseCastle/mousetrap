@@ -1407,6 +1407,226 @@ try {
     assert.match(diffFail.stdout, /INPUT_MUTATION_VIOLATION/);
   });
 
+  // 27. Async event-loop blocking (`inAsyncFunc`/`isAwaited`) + Cross-Thread/Coroutine Channel Op-Chain & BLOCK_SHARED_BOUNDARY_ESCAPE
+  test('27. Async event-loop blocking + Cross-Channel Producer->Consumer Op-Chain & BLOCK_SHARED_BOUNDARY_ESCAPE', () => {
+    const asyncDir = path.join(TMP_BUILD, 'async_chains');
+    fs.mkdirSync(asyncDir, { recursive: true });
+
+    fs.writeFileSync(path.join(asyncDir, '.mousetrap.lut.json'), JSON.stringify({
+      schema: 'mousetrap-lut/1',
+      name: 'async-service-lut',
+      rules: [
+        {
+          id: 'async.blocking_sync_call',
+          trait: 'SERIAL_HOST_IO_GIL',
+          severity: 'high',
+          domain: 'serialized',
+          effect: 'alloc_copy',
+          match: {
+            nodeType: 'call',
+            resolvedCalleeIn: ['json.dumps', 'json.loads'],
+            inAsyncFunc: true,
+            isAwaited: false
+          },
+          explanation: 'Synchronous serialization call inside `async def` blocks the event loop.',
+          fixPattern: 'Offload to worker thread (`asyncio.to_thread`) or pass in-memory objects directly.'
+        },
+        {
+          id: 'channel.send',
+          trait: 'SERIAL_HOST_IO_GIL',
+          channelRole: 'send',
+          match: { nodeType: 'call', attrIn: ['put', 'put_nowait', 'submit'] },
+          explanation: 'Dispatches payload across async/thread boundary.',
+          fixPattern: 'Transfer ownership cleanly.'
+        },
+        {
+          id: 'channel.recv',
+          trait: 'SERIAL_HOST_IO_GIL',
+          channelRole: 'recv',
+          match: { nodeType: 'call', attrIn: ['get', 'get_nowait'] },
+          explanation: 'Receives payload from async/thread boundary.',
+          fixPattern: 'Consume without redundant copy/deserialization.'
+        },
+        {
+          id: 'buf.copy',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'host-py',
+          effect: 'alloc_copy',
+          match: { nodeType: 'call', attrIn: ['copy'], minLoopDepth: 1 },
+          explanation: 'Copies mutable buffer.',
+          fixPattern: 'Avoid double copy.'
+        }
+      ]
+    }, null, 2), 'utf8');
+
+    const asyncPy = path.join(asyncDir, 'async_pipeline.py');
+    fs.writeFileSync(asyncPy, [
+      'import asyncio',
+      'import json',
+      'class AsyncPipeline:',
+      '    async def producer(self, items):',
+      '        for item in items:',
+      '            blob = json.dumps(item)',
+      '            await self.work_q.put(blob)',
+      '    async def consumer(self):',
+      '        raw = await self.work_q.get()',
+      '        obj = json.loads(raw)',
+      '        return obj',
+      '    def race_copy(self, items):',
+      '        for x in items:',
+      '            c1 = x.copy()',
+      '            self.work_q.put(c1)',
+      '            c2 = c1.copy()',
+      '        return c2',
+      ''
+    ].join('\n'), 'utf8');
+
+    const res = runAnalysis({ sourcePath: asyncPy, staticOnly: true });
+    const ruleIds = new Set(res.report.priorities.map(p => p.ruleId));
+    assert.ok(ruleIds.has('async.blocking_sync_call'), 'Must catch unawaited sync json.dumps/loads inside async def');
+
+    if (res.report.summary.parser === 'python-ast') {
+      const chains = res.report.opChains || [];
+      const cross = chains.find(c => c.pattern === 'CHAIN_CROSS_BOUNDARY_PINGPONG');
+      assert.ok(cross, `Must detect cross-channel serialize->queue->parse ping-pong; got: ${JSON.stringify(chains.map(c => c.pattern))}`);
+      assert.equal(cross.channel, 'work_q');
+      assert.equal(cross.staticSafety, 'BLOCK_SHARED_BOUNDARY_ESCAPE');
+      assert.equal(cross.safeForInplace, false);
+
+      const race = chains.find(c => c.func === 'AsyncPipeline.race_copy');
+      assert.ok(race, 'Must detect copy chain in race_copy');
+      assert.equal(race.staticSafety, 'BLOCK_SHARED_BOUNDARY_ESCAPE', 'Variable sent to work_q.put(c1) must block in-place mutation');
+    }
+  });
+
+  // 28. Live Python asyncio + ThreadPoolExecutor: async with scopes, multi-thread --profile-cpu, unordered & repeat_runs CONCURRENCY_FLAKE
+  test('28. Live asyncio/multithread probe, multi-thread --profile-cpu merge, and async/unordered/flake equivalence gate', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) {
+      console.log('  (Python 3 not installed on host — skipped live async/multithread execution)');
+      return;
+    }
+
+    const mtDir = path.join(TMP_BUILD, 'mt_async_live');
+    fs.mkdirSync(mtDir, { recursive: true });
+
+    // A. Live multi-thread script profiled with --profile-cpu (verifies worker threads are merged!)
+    const mtProfPy = path.join(mtDir, 'mt_workers.py');
+    fs.writeFileSync(mtProfPy, [
+      'from concurrent.futures import ThreadPoolExecutor',
+      'def worker_heavy(n):',
+      '    s = 0',
+      '    for i in range(n):',
+      '        s += (i * 3) ^ (i >> 1)',
+      '    return s',
+      'if __name__ == "__main__":',
+      '    with ThreadPoolExecutor(max_workers=2) as ex:',
+      '        res = list(ex.map(worker_heavy, [40000, 40000]))',
+      '    assert len(res) == 2',
+      ''
+    ].join('\n'), 'utf8');
+    const mtProfRes = runAnalysis({ sourcePath: mtProfPy, profileCpu: true });
+    assert.equal(mtProfRes.report.mode, 'python');
+    assert.ok(mtProfRes.report.summary.cpuProf.threadsProfiled >= 2,
+      `Expected >=2 threads profiled in multi-thread cProfile, got ${mtProfRes.report.summary.cpuProf.threadsProfiled}`);
+    assert.ok(mtProfRes.report.priorities.some(p => p.func === 'worker_heavy'),
+      'Worker thread function `worker_heavy` must appear on critical path');
+
+    // B. Live asyncio probe (`async with work_scope`/`wait_scope`) + `verify_equivalence_async` (`unordered` PASS & `repeat_runs` CONCURRENCY_FLAKE -> diff exit code 2)
+    const asyncBasePy = path.join(mtDir, 'async_base.py');
+    const asyncGoodPy = path.join(mtDir, 'async_good.py');
+    const asyncFlakyPy = path.join(mtDir, 'async_flaky.py');
+    const baseJson = path.join(mtDir, 'ab.json');
+    const goodJson = path.join(mtDir, 'ag.json');
+    const flakyJson = path.join(mtDir, 'af.json');
+
+    const asyncCommon = [
+      'import asyncio',
+      'import mousetrap_probe as mt',
+      'async def baseline_coro(items):',
+      '    return [{"id": x, "val": x * 2} for x in items]',
+      'CASES = [([1, 2, 3, 4],)]',
+    ].join('\n');
+
+    fs.writeFileSync(asyncBasePy, [
+      asyncCommon,
+      'async def main():',
+      '    run = mt.Run("Async_Base", warmup_iters=0, measure_iters=2)',
+      '    s = run.stage("Async - Work", "baseline_coro", thread="Loop")',
+      '    run.mark_measure_start()',
+      '    for _ in range(2):',
+      '        async with s.wait_scope(True):',
+      '            await asyncio.sleep(0.001)',
+      '        async with s.work_scope(True):',
+      '            _ = await baseline_coro([1, 2, 3, 4])',
+      '    run.finish(True)',
+      '    mt.emit_json()',
+      'asyncio.run(main())',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(asyncGoodPy, [
+      asyncCommon,
+      'async def cand_unordered(items):',
+      '    # Returns same items in reversed completion order (like asyncio.as_completed)',
+      '    return [{"id": x, "val": x * 2} for x in reversed(items)]',
+      'eq = mt.verify_equivalence_async(baseline_coro, cand_unordered, CASES, unordered=True, sort_key=lambda r: r["id"], repeat_runs=3)',
+      'assert eq["pass"] is True and eq["unordered"] is True and eq["repeatRuns"] == 3, eq',
+      'async def main():',
+      '    run = mt.Run("Async_FastUnordered", warmup_iters=0, measure_iters=2)',
+      '    s = run.stage("Async - Work", "cand_unordered", thread="Loop")',
+      '    run.mark_measure_start()',
+      '    for _ in range(2):',
+      '        async with s.work_scope(True):',
+      '            _ = await cand_unordered([1, 2, 3, 4])',
+      '    run.attach_equivalence(eq)',
+      '    run.finish(True)',
+      '    mt.emit_json()',
+      'asyncio.run(main())',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(asyncFlakyPy, [
+      asyncCommon,
+      'CALL_CNT = 0',
+      'async def cand_flaky_race(items):',
+      '    global CALL_CNT',
+      '    CALL_CNT += 1',
+      '    # Passes on first run, drifts on 3rd repeat simulating intermittent race!',
+      '    if CALL_CNT == 3:',
+      '        return [{"id": x, "val": x * 2 + 99} for x in items]',
+      '    return [{"id": x, "val": x * 2} for x in items]',
+      'eq = mt.verify_equivalence_async(baseline_coro, cand_flaky_race, CASES, repeat_runs=4)',
+      'assert eq["pass"] is False and any(v["code"] == "CONCURRENCY_FLAKE" for v in eq["violations"]), eq',
+      'async def main():',
+      '    run = mt.Run("Async_FlakyRace", warmup_iters=0, measure_iters=2)',
+      '    s = run.stage("Async - Work", "cand_flaky_race", thread="Loop")',
+      '    run.mark_measure_start()',
+      '    for _ in range(2):',
+      '        async with s.work_scope(True):',
+      '            _ = await cand_flaky_race([1, 2, 3, 4])',
+      '    run.attach_equivalence(eq)',
+      '    run.finish(True)',
+      '    mt.emit_json()',
+      'asyncio.run(main())',
+      ''
+    ].join('\n'), 'utf8');
+
+    runAnalysis({ sourcePath: asyncBasePy, outJsonPath: baseJson });
+    runAnalysis({ sourcePath: asyncGoodPy, outJsonPath: goodJson });
+    runAnalysis({ sourcePath: asyncFlakyPy, outJsonPath: flakyJson });
+
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const diffOk = spawnSync(process.execPath, [cliPath, 'diff', baseJson, goodJson], { encoding: 'utf8' });
+    assert.equal(diffOk.status, 0, diffOk.stderr || diffOk.stdout);
+    assert.match(diffOk.stdout, /Equivalence Gate.*PASS/);
+
+    const diffFlaky = spawnSync(process.execPath, [cliPath, 'diff', baseJson, flakyJson], { encoding: 'utf8' });
+    assert.equal(diffFlaky.status, 2, 'CONCURRENCY_FLAKE must fail mousetrap diff with exit code 2');
+    assert.match(diffFlaky.stdout, /SEMANTIC_DRIFT/);
+    assert.match(diffFlaky.stdout, /CONCURRENCY_FLAKE/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

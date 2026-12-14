@@ -135,29 +135,39 @@ def extract_ordered_calls(expr, imports):
     """Extract calls in inner-to-outer execution order for chained expressions like a.b().c()."""
     ordered = []
 
-    def walk(node):
+    def walk(node, awaited=False):
+        if isinstance(node, ast.Await):
+            walk(node.value, awaited=True)
+            return
         if isinstance(node, ast.Call):
             # Visit receiver/args first (evaluated before this call executes)
             if isinstance(node.func, ast.Attribute):
-                walk(node.func.value)
+                walk(node.func.value, awaited=False)
+            arg_vars = []
             for a in node.args:
-                walk(a)
+                walk(a, awaited=False)
+                arg_vars.extend(collect_load_names(a))
             for kw in node.keywords:
-                walk(kw.value)
+                walk(kw.value, awaited=False)
+                arg_vars.extend(collect_load_names(kw.value))
             raw = dotted_name(node.func) or ""
             attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            owner = dotted_name(node.func.value) if isinstance(node.func, ast.Attribute) else (raw if not attr else "")
             resolved = resolve_callee(raw, imports) if raw else (f".{attr}" if attr else "")
             ordered.append({
                 "rawCallee": raw or (f".{attr}" if attr else ""),
                 "resolvedCallee": resolved,
+                "owner": owner or "",
                 "attr": attr,
+                "argVars": sorted(set(arg_vars)),
+                "isAwaited": bool(awaited),
                 "line": node.lineno,
             })
         else:
             for child in ast.iter_child_nodes(node):
-                walk(child)
+                walk(child, awaited=False)
 
-    walk(expr)
+    walk(expr, awaited=False)
     return ordered
 
 
@@ -369,6 +379,7 @@ class Scanner(ast.NodeVisitor):
         self.loop_depth = 0
         self.in_branch_test = False
         self.with_stack = []
+        self.awaited_call_ids = set()
 
     def _current_fn(self):
         return self.fn_stack[-1] if self.fn_stack else None
@@ -598,6 +609,11 @@ class Scanner(ast.NodeVisitor):
             })
         self.generic_visit(node)
 
+    def visit_Await(self, node):
+        if isinstance(node.value, ast.Call):
+            self.awaited_call_ids.add(id(node.value))
+        self.generic_visit(node)
+
     def visit_Call(self, node):
         fn = self._current_fn()
         raw = dotted_name(node.func) or ""
@@ -615,6 +631,8 @@ class Scanner(ast.NodeVisitor):
             "endLine": getattr(node, "end_lineno", node.lineno),
             "func": fn["qualname"] if fn else "<module>",
             "funcName": fn["name"] if fn else "<module>",
+            "inAsyncFunc": bool(fn["isAsync"]) if fn else False,
+            "isAwaited": id(node) in self.awaited_call_ids,
             "classBases": fn["classBases"] if fn else [],
             "loopDepth": self.loop_depth,
             "inBranch": self.in_branch_test,

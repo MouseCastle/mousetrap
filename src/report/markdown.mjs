@@ -321,6 +321,7 @@ export function formatPythonMarkdown(report) {
   if (s.cpuProf) {
     out.push(
       `- **CPU Profiler**: Python ${s.cpuProf.pythonShareOfCpuPct ?? s.cpuProf.pythonPct ?? 0}% vs Native C/CUDA ${s.cpuProf.nativeShareOfCpuPct ?? s.cpuProf.nativePct ?? 0}%` +
+      (s.cpuProf.threadsProfiled > 1 ? ` | threads profiled: ${s.cpuProf.threadsProfiled}` : '') +
       (s.cpuProf.maxCopyMbS ? ` | max copy ${s.cpuProf.maxCopyMbS} MB/s` : '')
     );
   }

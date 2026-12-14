@@ -80,6 +80,7 @@ export function validateLutDocument(doc, sourceLabel = '<inline>') {
       domain: r.domain || null,
       effect: r.effect || null,
       domainTransition: r.domainTransition || null,
+      channelRole: r.channelRole || null,
       requireLibs: Array.isArray(r.requireLibs) ? r.requireLibs : [],
       requireClassBases: Array.isArray(r.requireClassBases) ? r.requireClassBases : [],
       allowIfNoImports: Boolean(r.allowIfNoImports),
@@ -202,6 +203,8 @@ function evaluateMatchSpec(spec, site, ctx) {
   if (spec.maxLoopDepth != null && (site.loopDepth || 0) > spec.maxLoopDepth) return false;
 
   if (spec.inBranch != null && Boolean(site.inBranch) !== Boolean(spec.inBranch)) return false;
+  if (spec.inAsyncFunc != null && Boolean(site.inAsyncFunc) !== Boolean(spec.inAsyncFunc)) return false;
+  if (spec.isAwaited != null && Boolean(site.isAwaited) !== Boolean(spec.isAwaited)) return false;
 
   if (spec.inMethodNames) {
     if (!matchesMethodScope(site, spec.inMethodNames, spec.inMethodClassBases)) return false;
@@ -335,6 +338,7 @@ export function matchPythonLut(scanResult, rulesInput = []) {
         domain: rule.domain || null,
         effect: rule.effect || null,
         domainTransition: rule.domainTransition || null,
+        channelRole: rule.channelRole || null,
         confidence: 'static-heuristic',
         line: site.line,
         endLine: site.endLine || site.line,

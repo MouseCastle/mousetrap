@@ -3,58 +3,72 @@
  *
  * Uses ONLY:
  *   1. Pure AST Def-Use chains + variable alias/liveness/escape facts (`py_ast_scan.py`)
- *   2. Project-supplied declarative LUT metadata (`domain`, `effect`, `domainTransition`)
+ *   2. Project-supplied declarative LUT metadata (`domain`, `effect`, `domainTransition`, `channelRole`)
  *
- * Detects 3 universal fast-route chain patterns:
- *   - CHAIN_DOMAIN_PINGPONG : Data bounces between domains (e.g. A -> B -> A, or host->device -> device->host)
- *   - CHAIN_REDUNDANT_COPY  : >=2 alloc_copy materializations along the same variable lineage
- *   - CHAIN_MULTI_HOP_ROUTE : >=3 domain/copy/sync hops along one lineage (shortcut candidate)
+ * Detects single-function AND cross-thread / cross-coroutine channel Op-Chain patterns:
+ *   - CHAIN_DOMAIN_PINGPONG        : Data bounces between domains within a function (A -> B -> A)
+ *   - CHAIN_REDUNDANT_COPY         : >=2 alloc_copy materializations along the same variable lineage
+ *   - CHAIN_MULTI_HOP_ROUTE        : >=3 domain/copy/sync hops along one lineage (shortcut candidate)
+ *   - CHAIN_CROSS_BOUNDARY_PINGPONG: Producer -> Channel (`channelRole: "send"`) -> Consumer (`"recv"`) bounces domains (e.g. serialize -> queue -> parse, or D2H -> queue -> H2D)
+ *   - CHAIN_CROSS_BOUNDARY_COPY    : Producer copies before send AND Consumer copies again after recv
  *
  * Performs Static In-place / Fast-Route Safety Pre-Check (rejects provably unsafe rewrites):
- *   - BLOCK_SIDE_EFFECT     : Intermediate step writes external state (`self.*`, subscript, global)
- *   - BLOCK_LIVE_OUT_ALIAS  : Source or bypassed intermediate variable (or its alias) is read later or escapes
- *   - WARN_PARAM_ALIAS      : Root input is a function parameter (caller may retain a live reference)
- *   - PASS_LOCAL_ONLY       : Strictly local, dead after chain (still requires runtime Equivalence Gate)
+ *   - BLOCK_SHARED_BOUNDARY_ESCAPE : Variable (or alias) is sent across an async/thread channel (`channelRole: "send"`) — in-place mutation causes data race
+ *   - BLOCK_SIDE_EFFECT            : Intermediate step writes external state (`self.*`, subscript, global)
+ *   - BLOCK_LIVE_OUT_ALIAS         : Source or bypassed intermediate variable (or its alias) is read later or escapes
+ *   - WARN_PARAM_ALIAS             : Root input is a function parameter (caller may retain a live reference)
+ *   - PASS_LOCAL_ONLY              : Strictly local, dead after chain (still requires runtime Equivalence Gate)
  */
 import path from 'node:path';
 
+function matchesCallSpec(spec, callObj, wildcards) {
+  if (!spec || typeof spec !== 'object') return false;
+  if (Array.isArray(spec.resolvedCalleeIn) && !spec.resolvedCalleeIn.includes(callObj.resolvedCallee)) return false;
+  if (spec.resolvedCalleeRegex && !new RegExp(spec.resolvedCalleeRegex).test(callObj.resolvedCallee || '')) return false;
+  if (Array.isArray(spec.rawCalleeIn) && !spec.rawCalleeIn.includes(callObj.rawCallee)) return false;
+  if (spec.wildcardCalleeIn) {
+    const { lib, names } = spec.wildcardCalleeIn;
+    if (!wildcards.has(lib) || !Array.isArray(names) || !names.includes(callObj.rawCallee)) return false;
+  }
+  if (Array.isArray(spec.attrIn) && !spec.attrIn.includes(callObj.attr)) return false;
+  if (spec.attrRegex && !new RegExp(spec.attrRegex).test(callObj.attr || '')) return false;
+  if (spec.isAwaited != null && Boolean(callObj.isAwaited) !== Boolean(spec.isAwaited)) return false;
+  if (Array.isArray(spec.anyOf) && spec.anyOf.length > 0) {
+    if (!spec.anyOf.some(sub => matchesCallSpec(sub, callObj, wildcards))) return false;
+  }
+  const hasCallKey = Boolean(
+    spec.resolvedCalleeIn || spec.resolvedCalleeRegex || spec.rawCalleeIn ||
+    spec.wildcardCalleeIn || spec.attrIn || spec.attrRegex || spec.anyOf
+  );
+  return hasCallKey;
+}
+
 function tagCallWithRules(callObj, rules, wildcards) {
   for (const r of rules) {
-    if (!r.domain && !r.effect && !r.domainTransition) continue;
+    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole) continue;
     const m = r.match || {};
     if (m.nodeType && m.nodeType !== 'call' && !(Array.isArray(m.nodeType) && m.nodeType.includes('call'))) {
       continue;
     }
-    const matchesCallSpec = (spec) => {
-      if (Array.isArray(spec.resolvedCalleeIn) && !spec.resolvedCalleeIn.includes(callObj.resolvedCallee)) return false;
-      if (spec.resolvedCalleeRegex && !new RegExp(spec.resolvedCalleeRegex).test(callObj.resolvedCallee || '')) return false;
-      if (Array.isArray(spec.rawCalleeIn) && !spec.rawCalleeIn.includes(callObj.rawCallee)) return false;
-      if (spec.wildcardCalleeIn) {
-        const { lib, names } = spec.wildcardCalleeIn;
-        if (!wildcards.has(lib) || !Array.isArray(names) || !names.includes(callObj.rawCallee)) return false;
-      }
-      if (Array.isArray(spec.attrIn) && !spec.attrIn.includes(callObj.attr)) return false;
-      if (spec.attrRegex && !new RegExp(spec.attrRegex).test(callObj.attr || '')) return false;
-      if (Array.isArray(spec.anyOf) && spec.anyOf.length > 0) {
-        if (!spec.anyOf.some(sub => matchesCallSpec(sub))) return false;
-      }
-      const hasCallKey = Boolean(
-        spec.resolvedCalleeIn || spec.resolvedCalleeRegex || spec.rawCalleeIn ||
-        spec.wildcardCalleeIn || spec.attrIn || spec.attrRegex || spec.anyOf
-      );
-      return hasCallKey;
-    };
-    if (matchesCallSpec(m)) {
+    if (matchesCallSpec(m, callObj, wildcards)) {
       return {
         ruleId: r.id,
         domain: r.domain || null,
         effect: r.effect || null,
         domainTransition: r.domainTransition || null,
+        channelRole: r.channelRole || null,
         fixPattern: r.fixPattern || null
       };
     }
   }
   return null;
+}
+
+function normalizeChannelName(owner = '') {
+  const s = String(owner || '').trim();
+  if (!s) return '<channel>';
+  // Strip `self.` / `cls.` prefix so `self.work_q` and `work_q` correlate cleanly across methods/helpers
+  return s.replace(/^(?:self|cls)\./, '');
 }
 
 function transitionEndpoints(dt) {
@@ -67,18 +81,49 @@ function transitionEndpoints(dt) {
  * Evaluate static in-place / fast-route safety for a lineage of steps inside a function.
  * Never claims Python semantic equivalence is statically proven (`requiresEquivalenceGate` is always true).
  */
-export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
+export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars, boundaryEscapes = new Map()) {
   const varUses = dataflow?.varUses || {};
   const reasons = [];
   let level = 'PASS_LOCAL_ONLY';
+  const severityRank = {
+    PASS_LOCAL_ONLY: 0,
+    WARN_PARAM_ALIAS: 1,
+    BLOCK_LIVE_OUT_ALIAS: 2,
+    BLOCK_SIDE_EFFECT: 3,
+    BLOCK_SHARED_BOUNDARY_ESCAPE: 4
+  };
+  const escalate = (next) => {
+    if ((severityRank[next] ?? 0) > (severityRank[level] ?? 0)) level = next;
+  };
 
   const startLine = chainNodes[0]?.line || 0;
   const endLine = chainNodes[chainNodes.length - 1]?.line || startLine;
 
+  // 0. Check async/thread channel boundary escapes (highest risk: concurrent data race!)
+  const involvedVars = new Set(rootVars);
+  for (const n of chainNodes) {
+    if (n.targetVar) involvedVars.add(n.targetVar);
+  }
+  for (const vn of involvedVars) {
+    const esc = boundaryEscapes.get(vn);
+    if (esc && esc.length > 0) {
+      escalate('BLOCK_SHARED_BOUNDARY_ESCAPE');
+      reasons.push(`Variable \`${vn}\` crosses async/thread channel (${esc.join('; ')}) — in-place mutation risks concurrent data race without ownership transfer.`);
+    }
+    const info = varUses[vn];
+    for (const al of (info?.aliases || [])) {
+      const alEsc = boundaryEscapes.get(al);
+      if (alEsc && alEsc.length > 0) {
+        escalate('BLOCK_SHARED_BOUNDARY_ESCAPE');
+        reasons.push(`Alias \`${al}\` of \`${vn}\` crosses async/thread channel (${alEsc.join('; ')}) — in-place mutation risks data race.`);
+      }
+    }
+  }
+
   // 1. Check external side-effects in intermediate steps (all except possibly the final write)
   for (let i = 0; i < chainNodes.length - 1; i++) {
     if (chainNodes[i].writesExternal) {
-      level = 'BLOCK_SIDE_EFFECT';
+      escalate('BLOCK_SIDE_EFFECT');
       reasons.push(`Intermediate step at line ${chainNodes[i].line} mutates external state (\`${chainNodes[i].code}\`).`);
     }
   }
@@ -97,7 +142,7 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
     if (!info) return;
     const readsAfter = (info.readLines || []).filter(ln => ln > endLine);
     if (readsAfter.length > 0) {
-      if (level !== 'BLOCK_SIDE_EFFECT') level = 'BLOCK_LIVE_OUT_ALIAS';
+      escalate('BLOCK_LIVE_OUT_ALIAS');
       reasons.push(`${roleLabel} \`${varName}\` is still read after the chain at line(s) ${readsAfter.join(', ')} (in-place / bypass would alter downstream reads).`);
     }
     if (info.escaped) {
@@ -106,7 +151,7 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
         return !m || Number(m[1]) > endLine || roleLabel === 'Intermediate variable';
       });
       if (extEscapes.length > 0) {
-        if (level !== 'BLOCK_SIDE_EFFECT') level = 'BLOCK_LIVE_OUT_ALIAS';
+        escalate('BLOCK_LIVE_OUT_ALIAS');
         reasons.push(`${roleLabel} \`${varName}\` escapes scope (${extEscapes.join('; ')}).`);
       }
     }
@@ -115,7 +160,7 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
       if (!alInfo) continue;
       const alReadsAfter = (alInfo.readLines || []).filter(ln => ln > startLine);
       if (alReadsAfter.length > 0 || alInfo.escaped) {
-        if (level !== 'BLOCK_SIDE_EFFECT') level = 'BLOCK_LIVE_OUT_ALIAS';
+        escalate('BLOCK_LIVE_OUT_ALIAS');
         reasons.push(`${roleLabel} \`${varName}\` has live alias \`${al}\` (reads at line(s) ${alReadsAfter.join(', ') || 'escaped'}) — in-place mutation would silently corrupt \`${al}\`.`);
       }
     }
@@ -129,9 +174,11 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
     const info = varUses[rv];
     if (!info) continue;
     checkVarLiveOut(rv, 'Input variable');
-    if (info.isParam && level === 'PASS_LOCAL_ONLY') {
-      level = 'WARN_PARAM_ALIAS';
-      reasons.push(`Input \`${rv}\` is a function parameter (caller may retain a reference; verify input immutability at runtime before using in-place ops).`);
+    if (info.isParam) {
+      escalate('WARN_PARAM_ALIAS');
+      if (level === 'WARN_PARAM_ALIAS') {
+        reasons.push(`Input \`${rv}\` is a function parameter (caller may retain a reference; verify input immutability at runtime before using in-place ops).`);
+      }
     }
   }
 
@@ -147,8 +194,7 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars) {
   };
 }
 
-function classifyLineage(nodes) {
-  // Collect ordered sequence of domain states and transitions
+function classifyLineage(nodes, { crossBoundary = false, channelName = '' } = {}) {
   const transitions = [];
   const domains = [];
   let copyCount = 0;
@@ -169,8 +215,6 @@ function classifyLineage(nodes) {
     }
   }
 
-  // 1. Domain Ping-Pong: domain revisits an earlier domain after leaving it (A -> B -> A)
-  //    or explicit transition reverses (host->device followed by device->host or vice versa)
   let isPingPong = false;
   if (domains.length >= 3) {
     const seen = new Set();
@@ -187,32 +231,43 @@ function classifyLineage(nodes) {
     const hasD2H = transitions.includes('device->host');
     if (hasH2D && hasD2H) isPingPong = true;
   }
+  // Cross-boundary serialize -> channel -> deserialize round-trip (same domain `serialized` on both sides)
+  if (crossBoundary && !isPingPong) {
+    const hasSerBoth = nodes.filter(n => n.tag.domain === 'serialized').length >= 2;
+    if (hasSerBoth) isPingPong = true;
+  }
 
   if (isPingPong) {
     return {
-      pattern: 'CHAIN_DOMAIN_PINGPONG',
+      pattern: crossBoundary ? 'CHAIN_CROSS_BOUNDARY_PINGPONG' : 'CHAIN_DOMAIN_PINGPONG',
       domains,
       transitions,
       copyCount,
-      explanation: `Data lineage crosses domains and bounces back (${domains.join(' -> ') || transitions.join(' -> ')}) across ${nodes.length} operations.`,
-      action: 'Keep data in a single execution domain across the chain (eliminate host<->device or serialize<->parse ping-pong) and verify with `mousetrap_probe.verify_equivalence`.'
+      explanation: crossBoundary
+        ? `Cross-thread/async channel \`${channelName}\` performs a domain/serialization round-trip (${nodes.map(n => n.callee).join(' -> ')}).`
+        : `Data lineage crosses domains and bounces back (${domains.join(' -> ') || transitions.join(' -> ')}) across ${nodes.length} operations.`,
+      action: crossBoundary
+        ? `Pass immutable views or native handles across \`${channelName}\` instead of round-tripping across domains/serialization, and verify with \`verify_equivalence_async\` / \`repeat_runs\`.`
+        : 'Keep data in a single execution domain across the chain (eliminate host<->device or serialize<->parse ping-pong) and verify with `mousetrap_probe.verify_equivalence`.'
     };
   }
 
-  // 2. Redundant Copy Chain: >=2 alloc_copy steps on same lineage
   if (copyCount >= 2) {
     return {
-      pattern: 'CHAIN_REDUNDANT_COPY',
+      pattern: crossBoundary ? 'CHAIN_CROSS_BOUNDARY_COPY' : 'CHAIN_REDUNDANT_COPY',
       domains,
       transitions,
       copyCount,
-      explanation: `Data lineage performs ${copyCount} consecutive allocation/copy steps (${nodes.map(n => n.callee).join(' -> ')}).`,
-      action: 'Collapse redundant copies into a single materialization, zero-copy view, or safe in-place operation (gated by `verify_equivalence`).'
+      explanation: crossBoundary
+        ? `Cross-thread/async channel \`${channelName}\` incurs ${copyCount} copies across producer and consumer (${nodes.map(n => n.callee).join(' -> ')}).`
+        : `Data lineage performs ${copyCount} consecutive allocation/copy steps (${nodes.map(n => n.callee).join(' -> ')}).`,
+      action: crossBoundary
+        ? `Transfer buffer ownership cleanly or pass read-only slices across \`${channelName}\` to avoid double-copying, and gate with \`verify_equivalence(..., check_input_immutability=True, repeat_runs=5)\`.`
+        : 'Collapse redundant copies into a single materialization, zero-copy view, or safe in-place operation (gated by `verify_equivalence`).'
     };
   }
 
-  // 3. Multi-hop route (>=3 tagged hops with >=2 domain shifts)
-  if (nodes.length >= 3 && domains.length >= 3) {
+  if (!crossBoundary && nodes.length >= 3 && domains.length >= 3) {
     return {
       pattern: 'CHAIN_MULTI_HOP_ROUTE',
       domains,
@@ -233,9 +288,8 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
   const imported = new Set(scanResult?.importedLibs || []);
   const classBases = new Set(scanResult?.classBases || []);
 
-  // Filter rules to those passing file gates AND having chain metadata
   const chainRules = rules.filter(r => {
-    if (!r.domain && !r.effect && !r.domainTransition) return false;
+    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole) return false;
     const hasLibReq = (r.requireLibs || []).length > 0;
     const hasBaseReq = (r.requireClassBases || []).length > 0;
     if (!hasLibReq && !hasBaseReq) return true;
@@ -250,15 +304,38 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
   const findings = [];
   const seenChainKey = new Set();
 
+  // Cross-function channel maps: channelName -> producers[] / consumers[]
+  const producersByChannel = new Map();
+  const consumersByChannel = new Map();
+
   for (const fn of functions) {
     const df = fn.dataflow;
     if (!df || !Array.isArray(df.steps) || df.steps.length === 0) continue;
 
-    // Map variable name -> current active lineage { rootVars: Set<string>, nodes: [] }
+    // Pre-pass: record variables sent across async/thread channels (`channelRole === "send"`)
+    const boundaryEscapes = new Map();
+    const recordBoundaryEscape = (varName, desc) => {
+      if (!varName) return;
+      if (!boundaryEscapes.has(varName)) boundaryEscapes.set(varName, []);
+      if (!boundaryEscapes.get(varName).includes(desc)) boundaryEscapes.get(varName).push(desc);
+    };
+    for (const step of df.steps) {
+      for (const c of (step.calls || [])) {
+        const tag = tagCallWithRules(c, chainRules, wildcards);
+        if (tag && tag.channelRole === 'send') {
+          const chName = normalizeChannelName(c.owner || c.resolvedCallee);
+          for (const av of (c.argVars || [])) {
+            recordBoundaryEscape(av, `sent to \`${chName}\` at line ${step.line}`);
+          }
+        }
+      }
+    }
+
     const lineageByVar = new Map();
+    // Track consumer variables that originated from `channelRole === "recv"`
+    const recvOriginByVar = new Map();
 
     for (const step of df.steps) {
-      // Handle bare alias assignment `y = x`: propagate lineage
       if (step.isAliasAssign && step.targetVar && step.inputVars.length === 1) {
         const srcLineage = lineageByVar.get(step.inputVars[0]);
         if (srcLineage) {
@@ -267,14 +344,55 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
             nodes: [...srcLineage.nodes]
           });
         }
+        const recvOrig = recvOriginByVar.get(step.inputVars[0]);
+        if (recvOrig) recvOriginByVar.set(step.targetVar, recvOrig);
         continue;
       }
 
-      // Collect tagged calls executed in this step (inner-to-outer order)
       const stepTaggedNodes = [];
       for (const c of (step.calls || [])) {
         const tag = tagCallWithRules(c, chainRules, wildcards);
         if (!tag) continue;
+
+        if (tag.channelRole === 'send') {
+          const chName = normalizeChannelName(c.owner || c.resolvedCallee);
+          let preNodes = [];
+          for (const av of (c.argVars || [])) {
+            const up = lineageByVar.get(av);
+            if (up && up.nodes.length > preNodes.length) preNodes = up.nodes;
+          }
+          // Include any tagged calls evaluated inline as arguments on the same step
+          const combinedPre = [...preNodes, ...stepTaggedNodes];
+          if (combinedPre.length > 0) {
+            if (!producersByChannel.has(chName)) producersByChannel.set(chName, []);
+            producersByChannel.get(chName).push({
+              func: fn.qualname,
+              isAsync: Boolean(fn.isAsync),
+              sendLine: step.line,
+              channel: chName,
+              nodes: combinedPre
+            });
+          }
+          continue;
+        }
+
+        if (tag.channelRole === 'recv') {
+          const chName = normalizeChannelName(c.owner || c.resolvedCallee);
+          if (step.targetVar) {
+            const rec = {
+              func: fn.qualname,
+              isAsync: Boolean(fn.isAsync),
+              recvLine: step.line,
+              channel: chName,
+              nodes: []
+            };
+            recvOriginByVar.set(step.targetVar, rec);
+            if (!consumersByChannel.has(chName)) consumersByChannel.set(chName, []);
+            consumersByChannel.get(chName).push(rec);
+          }
+          continue;
+        }
+
         stepTaggedNodes.push({
           line: step.line,
           callee: c.resolvedCallee || c.rawCallee,
@@ -287,7 +405,21 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         });
       }
 
-      // Find any upstream lineage feeding into this step's inputVars
+      // Propagate recvOrigin downstream into consumer steps
+      let stepRecvOrigin = null;
+      for (const iv of (step.inputVars || [])) {
+        if (recvOriginByVar.has(iv)) {
+          stepRecvOrigin = recvOriginByVar.get(iv);
+          break;
+        }
+      }
+      if (stepRecvOrigin) {
+        if (stepTaggedNodes.length > 0) {
+          stepRecvOrigin.nodes.push(...stepTaggedNodes);
+        }
+        if (step.targetVar) recvOriginByVar.set(step.targetVar, stepRecvOrigin);
+      }
+
       let bestUpstream = null;
       for (const iv of (step.inputVars || [])) {
         const up = lineageByVar.get(iv);
@@ -297,7 +429,6 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
       }
 
       if (stepTaggedNodes.length === 0) {
-        // Untapped intermediate transform on a tracked variable: preserve lineage through targetVar if single-input
         if (bestUpstream && step.targetVar) {
           lineageByVar.set(step.targetVar, {
             rootVars: new Set(bestUpstream.rootVars),
@@ -326,7 +457,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
           const key = `${fn.qualname}::${cls.pattern}::${startLine}`;
           if (!seenChainKey.has(key)) {
             seenChainKey.add(key);
-            const safety = evaluateStaticChainSafety(df, combinedNodes, [...rootVars]);
+            const safety = evaluateStaticChainSafety(df, combinedNodes, [...rootVars], boundaryEscapes);
             findings.push({
               pattern: cls.pattern,
               func: fn.qualname,
@@ -353,6 +484,49 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
             });
           }
         }
+      }
+    }
+  }
+
+  // Cross-function Producer -> Channel -> Consumer analysis
+  for (const [chName, producers] of producersByChannel.entries()) {
+    const consumers = consumersByChannel.get(chName) || [];
+    for (const prod of producers) {
+      for (const cons of consumers) {
+        if (cons.nodes.length === 0) continue;
+        const combined = [...prod.nodes, ...cons.nodes];
+        const cls = classifyLineage(combined, { crossBoundary: true, channelName: chName });
+        if (!cls) continue;
+        const key = `cross::${chName}::${prod.func}:${prod.sendLine}->${cons.func}:${cons.recvLine}::${cls.pattern}`;
+        if (seenChainKey.has(key)) continue;
+        seenChainKey.add(key);
+        findings.push({
+          pattern: cls.pattern,
+          channel: chName,
+          func: `${prod.func} -> ${cons.func}`,
+          target: `${baseName}:${prod.sendLine}->${cons.recvLine} (${prod.func} -[${chName}]-> ${cons.func})`,
+          startLine: prod.nodes[0]?.line || prod.sendLine,
+          endLine: cons.nodes[cons.nodes.length - 1]?.line || cons.recvLine,
+          loopDepth: Math.max(...combined.map(n => n.loopDepth || 0)),
+          steps: combined.map(n => ({
+            line: n.line,
+            callee: n.callee,
+            ruleId: n.tag.ruleId,
+            domain: n.tag.domain,
+            effect: n.tag.effect,
+            domainTransition: n.tag.domainTransition
+          })),
+          domains: cls.domains,
+          transitions: cls.transitions,
+          staticSafety: 'BLOCK_SHARED_BOUNDARY_ESCAPE',
+          safeForInplace: false,
+          requiresEquivalenceGate: true,
+          safetyReasons: [
+            `Data crosses async/thread channel \`${chName}\` from \`${prod.func}\` (L${prod.sendLine}) to \`${cons.func}\` (L${cons.recvLine}); shared mutable buffers risk data races unless ownership is transferred and verified with \`verify_equivalence_async\` / \`repeat_runs\`.`
+          ],
+          explanation: cls.explanation,
+          action: cls.action
+        });
       }
     }
   }

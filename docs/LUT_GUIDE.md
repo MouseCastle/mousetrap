@@ -86,6 +86,8 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `inMethodNames` / `inMethodClassBases`: Restrict to methods with given names (and optional class bases).
 - `hotContext`: `{ "minLoopDepth": 1, "methodNames": ["forward"], "methodClassBases": ["Module"] }` — matches inside a loop OR inside a named hot method.
 - `inBranch`: `true` if the site sits inside an `if`/`elif`/`while` condition test expression.
+- `inAsyncFunc`: `true` if the site sits inside an `async def` coroutine.
+- `isAwaited`: `false` / `true` — pair `inAsyncFunc: true` with `isAwaited: false` to catch synchronous event-loop blocking calls.
 - `notInContexts`: Array of `with` context manager or decorator names that must NOT be active around the site (matches exact or dotted suffix, e.g., `"no_grad"`).
 - `kwargRegex`: `{ "<kwarg>": "<regex>" }` (case-insensitive).
 - `kwargNotEquals`: `{ "<kwarg>": "<value>" }` (case-insensitive).
@@ -102,17 +104,19 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `domain`: `"host-py" | "host-native" | "device-gpu" | "serialized"`
 - `effect`: `"alloc_copy" | "view" | "inplace" | "sync"`
 - `domainTransition`: `"host->device" | "device->host" | "copy" | "view" | "inplace" | "sync"`
+- `channelRole`: `"send" | "recv"` — marks async/thread channel boundaries (`queue.put`/`get`, `asyncio.Queue`, `executor.submit`, internal MQ) to trace **Cross-Boundary Producer -> Channel -> Consumer** chains (`CHAIN_CROSS_BOUNDARY_PINGPONG`, `CHAIN_CROSS_BOUNDARY_COPY`) and automatically block unsafe in-place mutation on shared channel buffers (`BLOCK_SHARED_BOUNDARY_ESCAPE`).
 
 ---
 
 ## Recommended Baseline Workflow
 
-1. **Measure first (no LUT edits required)**: Run `--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `mousetrap_probe.py` to capture the real critical path.
-2. **Add project rules & domain/effect tags**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` (adding `domain`, `effect`, `domainTransition` enables automatic **Op-Chain Fast-Route** detection: `CHAIN_DOMAIN_PINGPONG`, `CHAIN_REDUNDANT_COPY`, `CHAIN_MULTI_HOP_ROUTE`, plus **Static In-place Safety Pre-Check**: `BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
-3. **Gate every fast-route / in-place rewrite with Runtime Equivalence + `mousetrap diff`**:
+1. **Measure first (no LUT edits required)**: Run `--profile-cpu` (merges main + `threading.Thread` / `ThreadPoolExecutor` worker threads automatically), `--kineto`, `--scalene`, `--pyspy`, or `mousetrap_probe.py` (`with` and `async with` stage scopes).
+2. **Add project rules & domain/effect/channel tags**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` to enable single-function and cross-channel **Op-Chain Fast-Route** detection plus **Static In-place Safety Pre-Check** (`BLOCK_SHARED_BOUNDARY_ESCAPE`, `BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
+3. **Gate every fast-route / in-place / async rewrite with Runtime Equivalence + `mousetrap diff`**:
    ```python
    import mousetrap_probe as mt
 
+   # Sync or multi-threaded pipeline (supports unordered completion & repeat_runs race checks)
    eq = mt.verify_equivalence(
        baseline_fn=slow_route,
        candidate_fn=fast_route,
@@ -120,10 +124,13 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
        rtol=1e-5,
        atol=1e-6,
        check_input_immutability=True,   # catches unsafe in-place mutation of caller inputs
-       downstream_fn=serialize_response # optional downstream delivery contract check
+       downstream_fn=serialize_response, # optional downstream delivery contract check
+       unordered=False,                 # set True + sort_key=... for out-of-order worker pools
+       repeat_runs=1,                   # set >=3 to catch intermittent CONCURRENCY_FLAKE races
    )
+   # Async coroutine pipelines: use mt.verify_equivalence_async(...) or await mt.verify_equivalence_coro(...)
    run.attach_equivalence(eq)
    ```
-   Save IR JSON with `--out base.json` / `--out head.json` and run `node src/cli.mjs diff base.json head.json`. Even if the candidate is 10x faster, `mousetrap diff` rejects any `INPUT_MUTATION_VIOLATION`, `CONTRACT_MISMATCH`, `VALUE_DRIFT`, or `DOWNSTREAM_DRIFT` as **`SEMANTIC_DRIFT`** (exit code `2`).
+   Save IR JSON with `--out base.json` / `--out head.json` and run `node src/cli.mjs diff base.json head.json`. Even if the candidate is 10x faster, `mousetrap diff` rejects any `INPUT_MUTATION_VIOLATION`, `CONTRACT_MISMATCH`, `VALUE_DRIFT`, `DOWNSTREAM_DRIFT`, or `CONCURRENCY_FLAKE` as **`SEMANTIC_DRIFT`** (exit code `2`).
    > For C++17 benchmarks, the exact same `verify_equivalence()` / `verify_buffers()` / `run.attach_equivalence()` gate is built into [`include/mousetrap_probe.h`](../include/mousetrap_probe.h).
 

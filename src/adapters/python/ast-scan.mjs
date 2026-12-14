@@ -182,7 +182,7 @@ export function fallbackJsPythonScan(srcText) {
         endLine: lines.length
       };
       functions.push(fnRef);
-      scopeStack.push({ kind: 'func', name: qualname, funcName: defM[1], indent, classBases, fnRef });
+      scopeStack.push({ kind: 'func', name: qualname, funcName: defM[1], isAsync: fnRef.isAsync, indent, classBases, fnRef });
       continue;
     }
 
@@ -241,6 +241,8 @@ export function fallbackJsPythonScan(srcText) {
         endLine: lineNo,
         func: curFn ? curFn.name : '<module>',
         funcName: curFn ? curFn.funcName : '<module>',
+        inAsyncFunc: Boolean(curFn?.isAsync),
+        isAwaited: /\bawait\s+$/.test(trimmed.slice(0, m.index)),
         classBases: curFn ? curFn.classBases : [],
         loopDepth: effLoopDepth,
         inBranch,
