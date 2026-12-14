@@ -285,7 +285,7 @@ def kineto_capture(trace_path: str, with_stack: bool = True, profile_memory: boo
     prof.export_chrome_trace(trace_path)
 
 
-def cprofile_merge_to_dict(profilers: List[Any]) -> Dict[str, Any]:
+def cprofile_merge_to_dict(profilers: List[Any], extra_threads: int = 0) -> Dict[str, Any]:
     """Merge one or more stdlib `cProfile.Profile` instances (main + worker threads) to `mousetrap-cprofile/1` JSON."""
     merged: Dict[Tuple[str, int, str], List[float]] = {}
     for profiler in profilers:
@@ -324,7 +324,7 @@ def cprofile_merge_to_dict(profilers: List[Any]) -> Dict[str, Any]:
     entries.sort(key=lambda e: (-e["selfUs"], -e["cumUs"]))
     return {
         "schema": "mousetrap-cprofile/1",
-        "threadsProfiled": max(1, len(profilers)),
+        "threadsProfiled": max(1, len(profilers) + max(0, int(extra_threads))),
         "totalWallUs": round(total_self_us, 3),
         "entries": entries,
     }
@@ -340,7 +340,12 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
     """
     Zero-dependency CPU profiler helper using Python's stdlib `cProfile`.
     When `include_threads=True` (default), also captures spawned `threading.Thread` and
-    `ThreadPoolExecutor` worker threads and merges all thread stats cleanly.
+    `ThreadPoolExecutor` worker threads:
+      - Python 3.12+ (PEP 669 `sys.monitoring`): single process-wide `pr.enable()` already
+        captures all worker threads automatically; avoid creating a second `cProfile.Profile`
+        which would raise `ValueError('Another profiling tool is already active')`.
+      - Python <= 3.11: attaches a per-thread `cProfile.Profile()` safely wrapped in
+        `try/except ValueError` so profiler errors can never terminate user worker threads.
     Exports `mousetrap-cprofile/1` JSON ready for:
       `node src/cli.mjs analyze script.py --cprofile <out_path>`
     """
@@ -349,20 +354,37 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
     pr = cProfile.Profile()
     worker_lock = threading.Lock()
     worker_profilers: List[Any] = []
+    worker_threads_seen = 0
     orig_thread_run = threading.Thread.run
+    use_pep669_global = sys.version_info >= (3, 12)
 
     if include_threads:
-        def _profiled_thread_run(self_thread, *args, **kwargs):
-            tp = cProfile.Profile()
-            tp.enable()
-            try:
-                return orig_thread_run(self_thread, *args, **kwargs)
-            finally:
-                tp.disable()
+        if use_pep669_global:
+            def _counted_thread_run(self_thread, *args, **kwargs):
+                nonlocal worker_threads_seen
                 with worker_lock:
-                    worker_profilers.append(tp)
+                    worker_threads_seen += 1
+                return orig_thread_run(self_thread, *args, **kwargs)
 
-        threading.Thread.run = _profiled_thread_run  # type: ignore[assignment]
+            threading.Thread.run = _counted_thread_run  # type: ignore[assignment]
+        else:
+            def _profiled_thread_run(self_thread, *args, **kwargs):
+                tp = cProfile.Profile()
+                enabled = False
+                try:
+                    tp.enable()
+                    enabled = True
+                except ValueError:
+                    enabled = False
+                try:
+                    return orig_thread_run(self_thread, *args, **kwargs)
+                finally:
+                    if enabled:
+                        tp.disable()
+                        with worker_lock:
+                            worker_profilers.append(tp)
+
+            threading.Thread.run = _profiled_thread_run  # type: ignore[assignment]
 
     pr.enable()
     try:
@@ -373,7 +395,8 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
             threading.Thread.run = orig_thread_run  # type: ignore[assignment]
         with worker_lock:
             all_profs = [pr] + list(worker_profilers)
-        payload = cprofile_merge_to_dict(all_profs)
+            extra_t = worker_threads_seen if use_pep669_global else 0
+        payload = cprofile_merge_to_dict(all_profs, extra_threads=extra_t)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

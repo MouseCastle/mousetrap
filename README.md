@@ -73,7 +73,7 @@ node src/cli.mjs diff build/base.json build/head.json
 
 ## Minimal-Invasion Probe Header (`include/mousetrap_probe.h`)
 
-Drop `#include "mousetrap_probe.h"` into any C++17 benchmark or unit test (zero locks and zero heap allocations inside hot loops):
+Drop `#include "mousetrap_probe.h"` into any C++17 benchmark or unit test (zero locks and zero heap allocations inside hot loops; prefer one `StageMeter` per thread in tight loops to avoid 64B cache-line bouncing, with lock-free atomic accumulation as a safe fallback when workers share a meter):
 
 ```cpp
 #include "mousetrap_probe.h"
@@ -165,7 +165,7 @@ MouseTrap's normalized IR (`mousetrap-ir/0.3`) decouples **language/toolchain/pr
 ## Related Projects
 
 - **[MousePeek](https://github.com/MouseCastle/mousepeek)** — Bounded 3-step code navigation, structural AST search, and symbol-diff CLI + MCP server for AI coding agents.
-- **MouseLens** — Companion educational/tutorial micro-visualization tool for learning how C++/CUDA loops map to SIMD lanes, cache lines, and warps.
+- **[MousePad](https://github.com/MouseCastle/mousepad)** — SSOT document and diagram toolkit for coding agents.
 
 ## License
 

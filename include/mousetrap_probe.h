@@ -50,8 +50,10 @@ inline uint64_t ns_since(Clock::time_point a, Clock::time_point b) {
     return dt > 0 ? static_cast<uint64_t>(dt) : 0ULL;
 }
 
-// Copyable lock-free atomic uint64 wrapper so shared StageMeter stays zero-lock across worker threads
+// Copyable lock-free atomic uint64 wrapper so shared StageMeter stays race-free across worker threads
 // while preserving value-copy semantics for RunSnapshot.
+// NOTE (microbenchmark hygiene): Prefer one StageMeter per thread in hot loops to avoid 64B cache-line
+// bouncing on `fetch_add`; sharing a single StageMeter across workers is a safe atomic fallback.
 struct AtomicU64 {
     std::atomic<uint64_t> val{0};
     AtomicU64() = default;
@@ -97,6 +99,7 @@ struct StageMeter {
     AtomicU64 atomic_wait_calls;
 
     void finalize_atomic_totals() {
+        std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t c_ns = atomic_compute_ns.load();
         const uint64_t w_ns = atomic_wait_ns.load();
         if (c_ns > 0) compute_us += static_cast<double>(c_ns) * 1e-3;
