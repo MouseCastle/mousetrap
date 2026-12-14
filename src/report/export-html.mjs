@@ -124,11 +124,37 @@ function renderDiffSection(diff) {
     </section>`;
 }
 
+function renderCudaSection(report) {
+  const rows = (report.kernels || []).map(k => {
+    const regs = k.registers != null ? `${k.registers} (${k.spillStores}B/${k.spillLoads}B)` : 'n/a';
+    const occ = k.occupancyPct != null ? `${k.occupancyPct}% (${k.limitingFactor})` : `n/a (${k.limitingFactor})`;
+    return `
+      <tr>
+        <td class="mono"><strong>${esc(k.kernelName)}</strong></td>
+        <td class="mono">${esc(k.kernelProfile || 'simt-fp32')}</td>
+        <td class="mono">${esc(regs)}</td>
+        <td class="num">${k.smemBytes}B${k.dynamicSmemBytes > 0 ? ` + ${k.dynamicSmemBytes}B` : (k.hasDynamicSmem ? ' + dyn?' : '')}</td>
+        <td class="mono">${esc(occ)}</td>
+        <td><span class="badge ${badgeClass(k.verdict)}">${esc(k.verdict)}</span></td>
+      </tr>`;
+  }).join('\n');
+  return `
+    <section class="card">
+      <h2>CUDA / PTX Static Analysis (${esc(report.toolchain?.arch || 'sm_86')})</h2>
+      <table>
+        <thead><tr><th>Kernel</th><th>Profile</th><th>Regs (Spill S/L)</th><th class="num">Smem</th><th>Occupancy</th><th>Verdict</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
-  const bodyContent = report.mode === 'static'
-    ? `<section class="card"><h2>Static Compiler Analysis</h2><pre>${esc(JSON.stringify(report.functions, null, 2))}</pre></section>`
-    : `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
+  const bodyContent = report.mode === 'cuda'
+    ? renderCudaSection(report)
+    : (report.mode === 'static'
+      ? `<section class="card"><h2>Static Compiler Analysis</h2><pre>${esc(JSON.stringify(report.functions, null, 2))}</pre></section>`
+      : `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`);
 
   return `<!doctype html>
 <html lang="ko">

@@ -124,14 +124,58 @@ export function formatCudaMarkdown(report) {
   out.push(`# MouseTrap CUDA Analysis: \`${report.sourceFile}\``);
   out.push(`- **Toolchain**: ${report.toolchain.compiler} ${report.toolchain.version} (${report.toolchain.arch})`);
   out.push('');
-  out.push('| Kernel | Regs | Spills (S/L) | Smem | Occupancy | Coalescing | Branches | Verdict |');
-  out.push('|---|---:|---|---:|---:|---:|---:|---|');
+  out.push('| Kernel | Profile | Regs (Spill S/L) | Smem (Static+Dyn) | Occupancy (Limiter) | PTX Mix (TC / Mem / Sync) | Verdict |');
+  out.push('|---|---|---|---:|---|---|---|');
   for (const k of report.kernels) {
+    const regsStr = k.registers != null
+      ? `${k.registers} (${k.spillStores}B/${k.spillLoads}B)`
+      : `n/a (local ${k.memory?.ldLocal || 0}/${k.memory?.stLocal || 0})`;
+    const dynTag = k.dynamicSmemBytes > 0 ? `+${k.dynamicSmemBytes}B` : (k.hasDynamicSmem ? '+dyn?' : '');
+    const smemStr = `${k.smemBytes}B${dynTag}`;
+    const occStr = k.occupancyPct != null
+      ? `${k.occupancyPct}% (${k.limitingFactor})`
+      : `n/a (${k.limitingFactor})`;
+    const c = k.compute || {};
+    const m = k.memory || {};
+    const s = k.syncControl || {};
+    const tcParts = [];
+    if (c.tensorCoreWgmma) tcParts.push(`wgmma:${c.tensorCoreWgmma}`);
+    if (c.tensorCoreMma) tcParts.push(`mma:${c.tensorCoreMma}`);
+    if (c.dp4aInt8) tcParts.push(`dp4a:${c.dp4aInt8}`);
+    if (c.fmaF16Bf16) tcParts.push(`f16:${c.fmaF16Bf16}`);
+    if (c.fmaF32) tcParts.push(`f32:${c.fmaF32}`);
+    if (c.cvtOps) tcParts.push(`cvt:${c.cvtOps}`);
+    if (c.sfuDivOps) tcParts.push(`sfu:${c.sfuDivOps}`);
+    const memParts = [];
+    if (m.tmaAsync) memParts.push(`tma:${m.tmaAsync}`);
+    if (m.cpAsync) memParts.push(`cp.async:${m.cpAsync}`);
+    if (m.ldMatrix) memParts.push(`ldmat:${m.ldMatrix}`);
+    if (m.ldGlobalVec || m.ldGlobalScalar) memParts.push(`gld:${m.ldGlobalVec}v/${m.ldGlobalScalar}s`);
+    const syncParts = [];
+    if (s.barSync) syncParts.push(`bar:${s.barSync}`);
+    if (s.mbarrier) syncParts.push(`mbar:${s.mbarrier}`);
+    if (s.warpShuffle) syncParts.push(`shfl:${s.warpShuffle}`);
+    if (s.condBranches) syncParts.push(`bra:${s.condBranches}`);
+    const mixStr = [tcParts.join(' '), memParts.join(' '), syncParts.join(' ')].filter(Boolean).join(' / ') || '-';
     out.push(
-      `| \`${k.kernelName}\` | ${k.registers} | ${k.spillStores}B / ${k.spillLoads}B | ${k.smemBytes}B | ${k.occupancyPct}% | ${k.coalescingPct}% (x${k.ptxStrideElems}) | ${k.condBranches} | **${k.verdict}** |`
+      `| \`${k.kernelName}\` | ${k.kernelProfile || 'simt-fp32'} | ${regsStr} | ${smemStr} | ${occStr} | ${mixStr} | **${k.verdict}** |`
     );
   }
   out.push('');
+  const withFindings = report.kernels.filter(k => (k.findings || []).length > 0);
+  if (withFindings.length > 0) {
+    out.push('### Mechanical Findings');
+    for (const k of withFindings) {
+      for (const f of k.findings) out.push(`- \`${k.kernelName}\`: ${f}`);
+    }
+    out.push('');
+  }
+  const uniqueUnc = [...new Set(report.kernels.flatMap(k => k.uncertainty || []))];
+  if (uniqueUnc.length > 0) {
+    out.push('### Uncertainty / Runtime Profiler Cross-Check');
+    for (const u of uniqueUnc) out.push(`- ${u}`);
+    out.push('');
+  }
   return out.join('\n');
 }
 

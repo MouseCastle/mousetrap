@@ -15,11 +15,14 @@ function usage() {
   console.log(`MouseTrap v0.2 — Cross-Platform Mechanical C++/CUDA Bottleneck Engine (CLI + MCP)
 
 Usage:
-  node cli.mjs analyze <file.cpp|file.cu> [options]
-    --compiler <name>      auto | msvc | clang | gcc | cuda
-    --arch <target>        e.g. AVX2, native, apple-m3, sm_86
+  node cli.mjs analyze <file.cpp|file.cu|file.ptx> [options]
+    --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
+    --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --include <dir>        Extra include directory (repeatable)
     --build-dir <dir>      Build artifacts directory
+    --block-dim <N>        CUDA threads/block override for occupancy model
+    --dynamic-smem <bytes> CUDA dynamic shared memory bytes for occupancy model
+    --ptxas-log <file>     Optional ptxas -v log paired with a .ptx input
     --static               Compile-only static scan (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
     --numa-bw <GB/s>       Cross-NUMA remote BW reference (default 24)
@@ -62,6 +65,9 @@ try {
     let peakBwGBs = DEFAULT_PEAK_BW_GBS;
     let numaBwGBs = 24.0;
     let barBwGBs = 12.0;
+    let blockDim = null;
+    let dynamicSmemBytes = 0;
+    let ptxasLogPath = null;
     let outJsonPath = null;
     let exportHtmlPath = null;
     let asJson = false;
@@ -76,6 +82,9 @@ try {
       else if (a === '--peak-bw' && args[i + 1]) peakBwGBs = parseFloat(args[++i]);
       else if (a === '--numa-bw' && args[i + 1]) numaBwGBs = parseFloat(args[++i]);
       else if (a === '--bar-bw' && args[i + 1]) barBwGBs = parseFloat(args[++i]);
+      else if (a === '--block-dim' && args[i + 1]) blockDim = parseInt(args[++i], 10);
+      else if (a === '--dynamic-smem' && args[i + 1]) dynamicSmemBytes = parseInt(args[++i], 10);
+      else if (a === '--ptxas-log' && args[i + 1]) ptxasLogPath = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
       else if (a === '--json') asJson = true;
@@ -90,6 +99,9 @@ try {
       peakBwGBs,
       numaBwGBs,
       barBwGBs,
+      blockDim,
+      dynamicSmemBytes,
+      ptxasLogPath,
       staticOnly,
       exportHtmlPath,
       outJsonPath

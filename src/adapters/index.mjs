@@ -7,7 +7,7 @@ import path from 'node:path';
 import { compileMsvc, resolveMsvcToolchain } from './msvc.mjs';
 import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './clang.mjs';
 import { compileGcc, resolveGccToolchain, parseGccRemarks } from './gcc.mjs';
-import { compileCuda } from './cuda.mjs';
+import { compileCuda, analyzePtxFile, analyzePtxText } from './cuda.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -53,4 +53,8 @@ export function isCudaSource(sourcePath) {
   return path.extname(sourcePath).toLowerCase() === '.cu';
 }
 
-export { compileCuda };
+export function isPtxSource(sourcePath) {
+  return path.extname(sourcePath).toLowerCase() === '.ptx';
+}
+
+export { compileCuda, analyzePtxFile, analyzePtxText };

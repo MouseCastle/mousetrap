@@ -11,7 +11,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { selectCpuAdapter, isCudaSource, compileCuda } from '../adapters/index.mjs';
+import { selectCpuAdapter, isCudaSource, isPtxSource, compileCuda, analyzePtxFile } from '../adapters/index.mjs';
 import {
   scanIncludedStructs,
   parseFunctions,
@@ -52,6 +52,9 @@ export function runAnalysis({
   peakBwGBs = DEFAULT_PEAK_BW_GBS,
   numaBwGBs = DEFAULT_CEILINGS['numa-remote'],
   barBwGBs = DEFAULT_CEILINGS['pcie-bar'],
+  blockDim = null,
+  dynamicSmemBytes = 0,
+  ptxasLogPath = null,
   staticOnly = false,
   exportHtmlPath = null,
   outJsonPath = null
@@ -70,15 +73,25 @@ export function runAnalysis({
     'pcie-dma': barBwGBs
   };
 
-  // CUDA `.cu` path (nvcc -cubin -Xptxas -v + -ptx -lineinfo)
-  if (isCudaSource(absSource) || compiler === 'cuda') {
-    const cuRes = compileCuda({
-      sourcePath: absSource,
-      buildDir: effectiveBuildDir,
-      includeDirs: allIncludes,
-      arch: arch || 'sm_86',
-      compilerPath
-    });
+  // Direct PTX path (Triton/CUTLASS/FlashAttention `.ptx` without nvcc) or CUDA `.cu` path
+  if (isPtxSource(absSource) || compiler === 'ptx' || isCudaSource(absSource) || compiler === 'cuda') {
+    const cuRes = (isPtxSource(absSource) || compiler === 'ptx')
+      ? analyzePtxFile({
+          sourcePath: absSource,
+          ptxasLogPath: ptxasLogPath ? path.resolve(ptxasLogPath) : null,
+          arch,
+          blockDim,
+          dynamicSmemBytes
+        })
+      : compileCuda({
+          sourcePath: absSource,
+          buildDir: effectiveBuildDir,
+          includeDirs: allIncludes,
+          arch: arch || 'sm_86',
+          compilerPath,
+          blockDim,
+          dynamicSmemBytes
+        });
     if (!cuRes.ok) throw new Error(cuRes.error);
     const report = {
       schema: 'mousetrap-ir/0.2',
