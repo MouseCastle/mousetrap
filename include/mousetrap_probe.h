@@ -169,11 +169,13 @@ struct StageMeter {
         cudaEvent_t ev_stop = nullptr;
         CudaEventScope(StageMeter* meter, cudaStream_t s, bool enabled = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false)
             : m(meter), stream(s), active(enabled), bytes(logical_bytes), flops(op_flops), tensor_core(tc),
-              host_t0(enabled ? Clock::now() : Clock::time_point{}) {
+              host_t0{} {
             if (active) {
                 cudaEventCreate(&ev_start);
                 cudaEventCreate(&ev_stop);
                 cudaEventRecord(ev_start, stream);
+                // Start host launch timer AFTER event creation/record so hostLaunchUs excludes probe overhead.
+                host_t0 = Clock::now();
             }
         }
         ~CudaEventScope() {
@@ -182,12 +184,15 @@ struct StageMeter {
                 cudaEventRecord(ev_stop, stream);
                 auto sync_t0 = Clock::now();
                 cudaEventSynchronize(ev_stop);
-                double sync_us = us_since(sync_t0, Clock::now());
+                double wall_sync_us = us_since(sync_t0, Clock::now());
                 float gpu_ms = 0.0f;
                 cudaEventElapsedTime(&gpu_ms, ev_start, ev_stop);
                 cudaEventDestroy(ev_start);
                 cudaEventDestroy(ev_stop);
-                m->record_gpu_launch(launch_us, static_cast<double>(gpu_ms) * 1000.0, sync_us, bytes, flops, tensor_core);
+                double gpu_us = static_cast<double>(gpu_ms) * 1000.0;
+                // Exclude GPU kernel execution from syncWaitUs so compute_us does not double-count gpu_us.
+                double extra_sync_us = (wall_sync_us > gpu_us) ? (wall_sync_us - gpu_us) : 0.0;
+                m->record_gpu_launch(launch_us, gpu_us, extra_sync_us, bytes, flops, tensor_core);
             }
         }
         CudaEventScope(const CudaEventScope&) = delete;

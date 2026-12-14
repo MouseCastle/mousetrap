@@ -111,6 +111,10 @@ export function parseNsysStatsCsv(csvText) {
   const syncMemcpyApiUs = +apiRows
     .filter(x => /^cudaMemcpy(?:2D|3D|Peer)?(?:_v\d+)?$/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const allocInitUs = +apiRows
+    .filter(x => /^cuda(?:Malloc|Free|HostAlloc)|^cuCtxCreate|^cuLibraryLoad/i.test(x.name))
+    .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const steadyApiUs = +Math.max(0, totalApiUs - allocInitUs).toFixed(2);
 
   const totalGpuKernelUs = +kernRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const totalKernelInstances = kernRows.reduce((a, x) => a + x.count, 0);
@@ -131,9 +135,17 @@ export function parseNsysStatsCsv(csvText) {
   const graphRebuildSharePct = totalApiUs > 0 ? +((graphRebuildUs / totalApiUs) * 100).toFixed(1) : 0;
   const transferShareOfGpuPct = gpuTotalUs > 0 ? +((crossBusTransferUs / gpuTotalUs) * 100).toFixed(1) : 0;
 
+  const allocInitSharePct = totalApiUs > 0 ? +((allocInitUs / totalApiUs) * 100).toFixed(1) : 0;
+  const syncShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncApiUs / steadyApiUs) * 100).toFixed(1) : syncShareOfApiPct;
+  const launchShareOfSteadyApiPct = steadyApiUs > 0 ? +((launchApiUs / steadyApiUs) * 100).toFixed(1) : launchShareOfApiPct;
+
   const findings = [];
-  if (syncShareOfApiPct >= 30 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
-    findings.push(`Host sync bottleneck: cuda*Synchronize spent ${syncApiUs} us (${syncShareOfApiPct}% of CUDA API time vs ${totalGpuKernelUs} us GPU kernel time).`);
+  if (allocInitSharePct >= 50 && allocInitUs > totalGpuKernelUs * 2) {
+    findings.push(`Cold context/allocation init dominates raw API time: cudaMalloc/Free/init took ${allocInitUs} us (${allocInitSharePct}% of API time); steady-state API (excl. alloc/init) is ${steadyApiUs} us (sync ${syncShareOfSteadyApiPct}%, launch ${launchShareOfSteadyApiPct}%).`);
+  }
+  if (syncShareOfApiPct >= 30 || syncShareOfSteadyApiPct >= 30 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
+    const ratioNote = totalGpuKernelUs > 0 ? `, ${(syncApiUs / totalGpuKernelUs).toFixed(1)}x GPU kernel time` : '';
+    findings.push(`Host sync bottleneck: cuda*Synchronize spent ${syncApiUs} us (${syncShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncShareOfSteadyApiPct}% steady-state` : ''}${ratioNote}).`);
   }
   if (graphRebuildUs > 0 && (graphRebuildSharePct >= 10 || graphRebuildUs > launchApiUs)) {
     findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildSharePct}% of API time); check dynamic shape/cluster-dim changes invalidating graph cache.`);
@@ -180,10 +192,14 @@ export function parseNsysStatsCsv(csvText) {
     findings,
     apiSummary: {
       totalApiUs,
+      allocInitUs,
+      steadyApiUs,
       syncApiUs,
       syncShareOfApiPct,
+      syncShareOfSteadyApiPct,
       launchApiUs,
       launchShareOfApiPct,
+      launchShareOfSteadyApiPct,
       graphRebuildUs,
       graphRebuildSharePct,
       syncMemcpyApiUs

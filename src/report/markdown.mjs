@@ -146,10 +146,17 @@ export function formatCudaMarkdown(report) {
   out.push('');
   out.push('| Kernel | Profile | Regs (Spill S/L) | Smem (Static+Dyn) | Occupancy (Limiter) | PTX Mix (TC / Mem / Sync) | Verdict |');
   out.push('|---|---|---|---:|---|---|---|');
+  const shortCounts = new Map();
   for (const k of shownKernels) {
-    const label = k.shortName && k.shortName !== k.kernelName && k.kernelName.length > 48
-      ? `${k.shortName} (\`${k.kernelName.slice(0, 28)}...\`)`
-      : `\`${k.kernelName}\``;
+    const sn = k.shortName || k.kernelName;
+    shortCounts.set(sn, (shortCounts.get(sn) || 0) + 1);
+  }
+  for (const k of shownKernels) {
+    const sn = k.shortName || k.kernelName;
+    const needsDisambig = (shortCounts.get(sn) || 0) > 1 && sn !== k.kernelName;
+    const label = needsDisambig
+      ? `\`${sn}\` (\`${k.kernelName.slice(0, 28)}...\`)`
+      : `\`${sn}\``;
     const regsStr = k.registers != null
       ? `${k.registers} (${k.spillStores}B/${k.spillLoads}B)`
       : `n/a (local ${k.memory?.ldLocal || 0}/${k.memory?.stLocal || 0})`;

@@ -13,7 +13,7 @@ export function parseCsvRows(text) {
   let row = [];
   let field = '';
   let inQuotes = false;
-  const src = String(text || '').replace(/\r\n/g, '\n');
+  const src = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
 
   for (let i = 0; i < src.length; i++) {
     const ch = src[i];
