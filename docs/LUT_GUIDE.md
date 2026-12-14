@@ -97,7 +97,7 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `posArg0CalledMethodInFunc`: Matches when the variable passed as `posArg0` (or RHS of `aug_assign`) had the specified method called in the same function.
 - `anyOf`: Array of sub-match objects (OR-combined).
 
-### Optional Metadata (Forward-Compatible with Op-Chain Analysis)
+### Op-Chain Fast-Route Metadata (Optional)
 
 - `domain`: `"host-py" | "host-native" | "device-gpu" | "serialized"`
 - `effect`: `"alloc_copy" | "view" | "inplace" | "sync"`
@@ -125,4 +125,5 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
    run.attach_equivalence(eq)
    ```
    Save IR JSON with `--out base.json` / `--out head.json` and run `node src/cli.mjs diff base.json head.json`. Even if the candidate is 10x faster, `mousetrap diff` rejects any `INPUT_MUTATION_VIOLATION`, `CONTRACT_MISMATCH`, `VALUE_DRIFT`, or `DOWNSTREAM_DRIFT` as **`SEMANTIC_DRIFT`** (exit code `2`).
+   > For C++17 benchmarks, the exact same `verify_equivalence()` / `verify_buffers()` / `run.attach_equivalence()` gate is built into [`include/mousetrap_probe.h`](../include/mousetrap_probe.h).
 

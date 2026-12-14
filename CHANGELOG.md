@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.3.0 (2026-12-14)
+
+- **Architecture & Cross-Platform Cleanup (`src/adapters/native/`, `src/adapters/python/`, `src/core/engine.mjs`)**:
+  - Split native hardware/compiler adapters (`msvc`, `clang`, `gcc`, `cuda`, `ncu`, `nsys`) from Python adapters, extracted `src/core/engine.mjs`, and upgraded `src/mcp/server.mjs` to auto-detect NDJSON and header-order-independent `Content-Length` framing with Windows UTF-8 BOM stripping and dynamic `package.json` version reporting.
+- **Nsight & CUDA Probe Accuracy Fixes**:
+  - `nsys.mjs`: Unified steady-state verdict classification with cold-init (`cudaMalloc`/context init) separation so steady-state sync/launch bottlenecks are never masked by one-time startup cost.
+  - `ncu.mjs`: Separated raw `launch__occupancy_limit_warps` from `sm__maximum_warps_per_active_cycle_pct` and normalized `Kbyte`/`byte` shared memory units across long and wide CSV formats.
+  - `include/mousetrap_probe.h`: Added pooled, non-serializing `cuda_async_scope()` + `reserve_cuda_events()` + `flush_cuda_events()` for multi-stream overlap measurement without per-iteration `cudaEventSynchronize` stalls.
+- **Library-Agnostic Python Analysis & Declarative Project LUT (`mousetrap-lut/1`)**:
+  - Built zero-dependency Python 3 AST scanner (`src/adapters/python/py_ast_scan.py` + `ast-scan.mjs` Windows/Linux/macOS resolver skipping Windows Store stubs + pure-JS fallback) with zero hardcoded third-party library names in core.
+  - Built declarative JSON LUT engine (`src/adapters/python/lut.mjs`) supporting `--lut <file.json>`, automatic `.mousetrap.lut.json` / `mousetrap.lut.json` project discovery, `cli.mjs init-lut`, starter templates (`templates/lut/{minimal,pytorch,data-etl}.lut.json`), and authoring spec (`docs/LUT_GUIDE.md`).
+- **Profiler-First Python Adapters & Zero-Dep CPU Profiling**:
+  - Added `torch.profiler` Kineto Chrome Trace (`kineto.mjs`), `torch._dynamo.explain()` / `TORCH_LOGS` (`dynamo.mjs`), `scalene --json` & `py-spy` Speedscope JSON (`cpu-prof.mjs`), built-in stdlib `cProfile` (`--profile-cpu` / `--cprofile`), and `include/mousetrap_probe.py` stage probe fusion with `<5%` cold suppression (`PY_NON_CRITICAL_COLD`) and `PY_NATIVE_KERNEL_HANDOFF`.
+- **Service Op-Chain Fast-Route & Runtime Semantic Equivalence Gate (C++17 & Python)**:
+  - Added library-agnostic Def-Use Op-Chain Fast-Route analyzer (`src/analyzer/python-chain.mjs`: `CHAIN_DOMAIN_PINGPONG`, `CHAIN_REDUNDANT_COPY`, `CHAIN_MULTI_HOP_ROUTE`) with static in-place safety pre-checks (`BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
+  - Added header-only C++17 (`include/mousetrap_probe.h`) and Python (`include/mousetrap_probe.py`) `verify_equivalence()` / `attach_equivalence()` gates verifying input immutability (`INPUT_MUTATION_VIOLATION`), structural/type contract (`CONTRACT_MISMATCH`), exact/`rtol`+`atol`/`topk` values (`VALUE_DRIFT`), and downstream parity (`DOWNSTREAM_DRIFT`), integrated into `mousetrap diff` (`SEMANTIC_DRIFT`, exit code `2`).
+
 ## v0.2.0 (2026-12-14)
 
 - Upgraded normalized IR schema to **`mousetrap-ir/0.3`**.

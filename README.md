@@ -1,7 +1,7 @@
 # MouseTrap
 
 > Zero-dependency, cross-platform **mechanical bottleneck analysis engine** for engineers and AI coding agents (`CLI` + `MCP` + `--export-html`).  
-> Targets **C/C++, CUDA / PTX / Nsight (`ncu`/`nsys`), and Python (AST + 6-Trait Mechanical LUT + Kineto / `torch._dynamo` / Scalene / `py-spy`)** through a unified IR (`mousetrap-ir/0.3`).
+> Targets **C/C++, CUDA / PTX / Nsight (`ncu`/`nsys`), and Python (AST + declarative project LUT `mousetrap-lut/1` + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` + Op-Chain Fast-Route + Runtime Equivalence Gate)** through a unified IR (`mousetrap-ir/0.3`).
 
 **MouseTrap** bridges the gap between raw compiler output and runtime measurements without installing heavyweight external profilers (VTune/Advisor/Tracy). It feeds compact, factual diagnosis directly to humans or coding agents so optimization stops guessing and targets the real bottleneck.
 
@@ -12,8 +12,9 @@
 - **Compiler Fact × Runtime Truth in One Pass**: Combines real compiler vectorization diagnostics (`/Qvec-report:2`, `-Rpass-analysis`, `-fopt-info-vec`), generated assembly (`/FAs`, `-S -fverbose-asm`, `ptxas`), and low-overhead thread timing (`computeUs` + `waitUs` + `wallUs`).
 - **Exact Root-Cause Pinpointing**: When auto-vectorization fails (e.g., MSVC `C5002:1105`, Clang FP-reorder, GCC reduction), MouseTrap locates the exact offending source line inside the loop body.
 - **Multi-Domain & Dual-Roofline Classification**: Automatically separates `SIMD_BLOCKED`, `MEMORY_BW_BOUND` (including shared DRAM bus pressure & decode-regime HBM limits), `TENSOR_COMPUTE_BOUND`, `GPU_LAUNCH_BOUND`, `GPU_SYNC_STALL`, `COMM_EXPOSED_BOUND` (PCIe/NVLink overlap), `SYNC_LOCK_BOUND`, `NUMA_REMOTE_BOUND`, `PCIE_BAR_BOUND`, and `COMPUTE_BOUND`.
-- **Wasted-Effort Guard (`NON_CRITICAL_IDLE`)**: Flags non-critical threads that spend time waiting on another stage so you don't waste hours optimizing a stage that yields `~0%` wall-time gain.
-- **Agent-Native MCP Server + Static HTML Export**: Exposes `mousetrap_analyze`, `mousetrap_static_scan`, and `mousetrap_diff` over stdio JSON-RPC 2.0, plus `--export-html` for shareable single-file reports.
+- **Wasted-Effort Guard (`NON_CRITICAL_IDLE` / `PY_NON_CRITICAL_COLD`)**: Flags non-critical threads and `<5%` cold Python sites so you don't waste hours optimizing stages that yield `~0%` wall-time gain.
+- **Runtime Semantic Equivalence Gate (`SEMANTIC_DRIFT`)**: Both C++17 ([`include/mousetrap_probe.h`](./include/mousetrap_probe.h)) and Python ([`include/mousetrap_probe.py`](./include/mousetrap_probe.py)) ship zero-dependency `verify_equivalence()` helpers checking input immutability (catches unsafe in-place buffer mutation), output contract, numerical `rtol`/`atol` + `topk`, and downstream parity—automatically failing `mousetrap diff` with exit code `2` on any drift.
+- **Agent-Native MCP Server + Static HTML Export**: Exposes `mousetrap_analyze`, `mousetrap_static_scan`, and `mousetrap_diff` over stdio JSON-RPC 2.0 (NDJSON + `Content-Length`), plus `--export-html` for shareable single-file reports.
 
 ---
 
@@ -26,7 +27,7 @@
 | **macOS** | Apple Clang (`clang++`) | `-Rpass=loop-vectorize` / `-Rpass-analysis` | `-S -fverbose-asm` (**Apple Silicon ARM64 NEON** / `x86_64`) |
 | **GPU (Static)** | NVIDIA CUDA (`nvcc` / `.ptx`) | `-Xptxas -v` (registers, spills, smem, barriers) | `-ptx -lineinfo` / direct `.ptx` (Tensor Core `mma`/`wgmma`, `cp.async`/TMA, `dp4a`/`cvt`, 4-factor arch occupancy) |
 | **GPU (Profiler)** | Nsight Compute (`ncu --csv`) / Nsight Systems (`nsys stats --format csv`) | Hardware counters + Host-GPU timeline | SM/Tensor/DRAM %, L1/L2 hit, global sectors/req, bank conflicts, warp stalls, launch/sync/transfer timeline |
-| **Python (AST + LUT + Profilers)** | Python 3 `ast` (zero-dep + pure-JS fallback) + Kineto / `torch._dynamo` / Scalene / `py-spy` | 6-Trait Mechanical LUT + `torch.compile` graph breaks/recompiles | Profiler-first `<5%` cold guard (`PY_NON_CRITICAL_COLD`), implicit GPU sync, launch overhead, pageable copy, `PY_NATIVE_KERNEL_HANDOFF` -> `.cu`/`.ptx`/`ncu` |
+| **Python (AST + Project LUT + Profilers)** | Library-agnostic Python 3 `ast` (+ JS fallback) + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` (`--profile-cpu`) | Declarative project JSON LUT (`mousetrap-lut/1`, zero hardcoded libs in core; `init-lut`) + Op-Chain Fast-Route & static in-place safety | Profiler-first `<5%` cold guard (`PY_NON_CRITICAL_COLD`), implicit GPU sync, launch overhead, pageable copy, `PY_NATIVE_KERNEL_HANDOFF` -> `.cu`/`.ptx`/`ncu` |
 
 ---
 
@@ -64,7 +65,7 @@ node src/cli.mjs analyze model.py --dynamo-log explain.log
 node src/cli.mjs analyze etl.py --scalene scalene.json
 node src/cli.mjs analyze pyspy_speedscope.json
 
-# 7. Compare two saved IR snapshots (exits with code 2 on vectorization regression)
+# 7. Compare two saved IR snapshots (exits with code 2 on vectorization regression or SEMANTIC_DRIFT)
 node src/cli.mjs diff build/base.json build/head.json
 ```
 
@@ -107,17 +108,18 @@ mousetrap::emit_json();
 
 ---
 
-## Honest Boundary: Static PTX vs Runtime Profilers (`ncu` / `nsys`)
+## Honest Boundary: Static Analysis vs Runtime Profilers & Equivalence Gate
 
-MouseTrap separates what static compilation can prove from what requires hardware counters, instead of guessing runtime metrics from PTX regexes:
+MouseTrap separates what static analysis can prove from what requires hardware counters or runtime verification, instead of guessing runtime behavior from regexes:
 
 | Layer | Guaranteed Mechanical Facts | Requires Next Layer |
 | :--- | :--- | :--- |
 | **Static CUDA / PTX** (`nvcc` or `.ptx`) | Exact `ptxas` registers, spill bytes, static smem, `.reqntid`/`.maxntid`, 4-factor arch occupancy + `limitingFactor`, Tensor Core (`mma`/`wgmma`), `cp.async`/TMA, `dp4a`/`cvt` dequant density, vectorized vs scalar global loads | Dynamic smem size (if not passed via `--dynamic-smem`), actual global coalescing sectors/req, L1/L2 hit rate, smem bank conflicts, warp stalls |
 | **Nsight Compute** (`ncu --csv`, `--ncu-csv`) | SM/Tensor/DRAM throughput %, L1/L2 hit %, global load sectors/request, smem bank conflicts, achieved occupancy, top warp stall reason (`long_scoreboard`, `short_scoreboard`, `barrier`, `math_pipe_throttle`) | Host-side launch gaps, cross-stream sync barriers, CUDA Graph re-instantiation, PCIe/NVLink overlap |
-| **Nsight Systems** (`nsys stats --format csv`) | Host CUDA API sync/launch breakdown, tiny-kernel launch overhead (`GPU_LAUNCH_BOUND`), `cudaStreamSynchronize` stalls (`GPU_SYNC_STALL`), `cudaGraphInstantiate` rebuilds, H2D/D2H/P2P transfer share | Per-kernel microarchitectural stalls (`ncu`) |
-| **Python Static** (`.py --static`, `--lut`) | Library-agnostic Python AST + user/project declarative JSON LUT (`mousetrap-lut/1`, zero hardcoded library rules in core; see `docs/LUT_GUIDE.md`) | Actual wall-time share & GPU idle gap (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`) |
+| **Nsight Systems** (`nsys stats --format csv`) | Host CUDA API sync/launch breakdown (with cold `cudaMalloc` init separated from steady state), tiny-kernel launch overhead (`GPU_LAUNCH_BOUND`), `cudaStreamSynchronize` stalls (`GPU_SYNC_STALL`), `cudaGraphInstantiate` rebuilds, H2D/D2H/P2P transfer share | Per-kernel microarchitectural stalls (`ncu`) |
+| **Python Static & Op-Chain** (`.py --static`, `--lut`) | Library-agnostic Python AST + project declarative JSON LUT (`mousetrap-lut/1`, zero hardcoded library rules in core; see [`docs/LUT_GUIDE.md`](./docs/LUT_GUIDE.md)) + Def-Use Op-Chain Fast-Route & static in-place safety pre-check (`BLOCK_SIDE_EFFECT` / `BLOCK_LIVE_OUT_ALIAS` / `WARN_PARAM_ALIAS`) | Actual wall-time share (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`) + runtime equivalence proof |
 | **Python + Profilers** (`--profile-cpu`, `--kineto`, `--dynamo-log`, `--scalene`, `--pyspy`, `--cprofile`) | Works even with zero LUT: profiler-confirmed hot lines (`>=5%` wall), `<5%` cold suppression (`PY_NON_CRITICAL_COLD`), `corr`-linked CUDA sync/launch/pageable H2D, `torch.compile` graph breaks/recompiles, and `PY_NATIVE_KERNEL_HANDOFF` into C++/CUDA/NCU | Kernel microarchitecture (`ncu` / PTX) once handed off to native |
+| **Runtime Equivalence Gate** (`mousetrap_probe.h` / `mousetrap_probe.py` + `diff`) | Input immutability (`INPUT_MUTATION_VIOLATION`), output structure/type/shape/dtype/device contract (`CONTRACT_MISMATCH`), exact/`rtol`+`atol`/`topk` values (`VALUE_DRIFT`), downstream parity (`DOWNSTREAM_DRIFT`) -> `SEMANTIC_DRIFT` exit code `2` | Representative service/edge-case test inputs supplied by the caller |
 
 ---
 
@@ -143,9 +145,9 @@ Example MCP client config:
 ```
 
 Exposed tools:
-- `mousetrap_analyze` — Analyze `.cpp` (compile + execute), `.cu`/`.ptx` (static CUDA/PTX + optional `--ncu-csv`/`--nsys-csv` fusion), or direct `ncu`/`nsys` `.csv` exports and return compact Markdown diagnosis.
-- `mousetrap_static_scan` — Compile-only static SIMD/root-cause/lock/struct or CUDA/PTX audit without execution.
-- `mousetrap_diff` — Compare two IR snapshots for speedup, bottleneck shifts, and vectorization regressions.
+- `mousetrap_analyze` — Analyze `.cpp` (compile + execute), `.cu`/`.ptx` (static CUDA/PTX + optional `ncuCsvPath`/`nsysCsvPath`), direct `ncu`/`nsys` `.csv` exports, or `.py` / profiler traces (`kinetoPath`, `dynamoLogPath`, `scalenePath`, `pyspyPath`, `cprofilePath`, `profileCpu`, `lutPaths`) and return compact Markdown diagnosis.
+- `mousetrap_static_scan` — Compile-only C++/CUDA/PTX static audit or Python AST + declarative LUT (`lutPaths`) + Op-Chain Fast-Route scan without execution.
+- `mousetrap_diff` — Compare two saved IR snapshots for wall-time speedup, bottleneck shifts, vectorization regressions, and `SEMANTIC_DRIFT` equivalence gate failures.
 
 ---
 
@@ -153,15 +155,16 @@ Exposed tools:
 
 MouseTrap's normalized IR (`mousetrap-ir/0.3`) decouples **language/toolchain/profiler adapters** from **bottleneck diagnosis** so new languages and hardware domains plug into the same Roofline, critical-path, and MCP pipeline:
 
-- **Now (`v0.3` on `feat/python-support`)**: C/C++ (MSVC, Clang/Apple Clang, GCC), CUDA/PTX (`nvcc`/`ptxas`/direct `.ptx` inference kernels), Nsight Compute (`ncu --csv`) & Nsight Systems (`nsys stats --format csv`), Python AST + 6-Trait Mechanical LUT + `torch.profiler` Kineto / `torch._dynamo` / Scalene / `py-spy` adapters + `include/mousetrap_probe.py`, GPU presets (`l4`, `rtx4090`, `a100`, `h100`, `b200`), Dual-Roofline + Host-GPU/NVLink overlap classification, CLI + stdio MCP (NDJSON + Content-Length) + static HTML export.
+- **Now (`v0.3.0`)**: C/C++ (MSVC, Clang/Apple Clang, GCC), CUDA/PTX (`nvcc`/`ptxas`/direct `.ptx` inference kernels), Nsight Compute (`ncu --csv`) & Nsight Systems (`nsys stats --format csv`), library-agnostic Python AST + declarative project LUT (`mousetrap-lut/1`, `init-lut`, starter templates) + Op-Chain Fast-Route & static in-place safety pre-check + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` (`--profile-cpu`) adapters, C++17 & Python Runtime Semantic Equivalence Gates (`include/mousetrap_probe.h` & `include/mousetrap_probe.py`), GPU presets (`l4`, `rtx4090`, `a100`, `h100`, `b200`), Dual-Roofline + Host-GPU/NVLink overlap classification, CLI + stdio MCP (NDJSON + `Content-Length`) + static HTML export.
 - **Planned**:
   - **Rust & Additional Native Toolchains**: Rust (`rustc --emit=asm` / LLVM remarks) and automated host STREAM bandwidth calibration.
   - **Multi-GPU Collective Overlap**: Distributed NCCL trace window correlation across ranks (AllReduce/AllGather compute overlap).
 
 ---
 
-## Related Project
+## Related Projects
 
+- **[MousePeek](https://github.com/MouseCastle/mousepeek)** — Bounded 3-step code navigation, structural AST search, and symbol-diff CLI + MCP server for AI coding agents.
 - **MouseLens** — Companion educational/tutorial micro-visualization tool for learning how C++/CUDA loops map to SIMD lanes, cache lines, and warps.
 
 ## License
