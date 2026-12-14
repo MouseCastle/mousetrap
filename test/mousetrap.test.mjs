@@ -11,6 +11,9 @@ import { runAnalysis } from '../src/mcp/server.mjs';
 import { parseClangRemarks, parseUnixAsmForFunction } from '../src/adapters/clang.mjs';
 import { parseGccRemarks } from '../src/adapters/gcc.mjs';
 import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/cuda.mjs';
+import { parseNcuCsv } from '../src/adapters/ncu.mjs';
+import { parseNsysStatsCsv } from '../src/adapters/nsys.mjs';
+import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
 import { analyzeRun } from '../src/analyzer/critical-path.mjs';
 
@@ -46,7 +49,7 @@ try {
       outJsonPath: jsonOut,
       exportHtmlPath: htmlOut
     });
-    assert.equal(report.schema, 'mousetrap-ir/0.2');
+    assert.equal(report.schema, 'mousetrap-ir/0.3');
     assert.equal(report.runs.length, 2);
     const stReduce = report.runs[0].stages.find(s => s.id === 'gamma_reduce_slow');
     assert.equal(stReduce.diagnosis.verdict, 'SIMD_BLOCKED');
@@ -410,6 +413,165 @@ try {
     assert.equal(k.memory.ldMatrix, 1);
     // ptxas reported 0B spill -> must NOT misclassify pre-SROA PTX st.local as GPU_REG_SPILL
     assert.notEqual(k.verdict, 'GPU_REG_SPILL');
+  });
+
+  // 11. IR v0.3 Host-GPU stalls, PCIe/NVLink overlap guardrails, and Dual-Roofline (Decode vs Prefill)
+  test('11. IR v0.3 Host-GPU (GPU_SYNC_STALL, GPU_LAUNCH_BOUND), NVLink overlap guardrail, and A100 Dual-Roofline', () => {
+    const a100 = resolveGpuPreset('a100');
+    const ceilings = buildDomainCeilings({ gpuPreset: a100 });
+    assert.equal(ceilings['device-vram'], 2039);
+    assert.equal(ceilings.nvlink, 300);
+
+    const runSync = analyzeRun({
+      run: {
+        id: 'HostSyncStall',
+        wallUs: 200,
+        stages: [{ id: 'decode_step', role: 'GPU · Decode', thread: 'T1', us: 180, memoryDomain: 'device-vram', hostLaunchUs: 10, gpuKernelUs: 90, syncWaitUs: 80 }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runSync.stages[0].diagnosis.verdict, 'GPU_SYNC_STALL');
+
+    const runLaunch = analyzeRun({
+      run: {
+        id: 'TinyKernelLaunch',
+        wallUs: 100,
+        stages: [{ id: 'rmsnorm_rope', role: 'GPU · Norm', thread: 'T1', us: 80, memoryDomain: 'device-vram', hostLaunchUs: 55, gpuKernelUs: 12, syncWaitUs: 0, gpuIdleGapUs: 30 }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runLaunch.stages[0].diagnosis.verdict, 'GPU_LAUNCH_BOUND');
+
+    const runCommExposed = analyzeRun({
+      run: {
+        id: 'NvlinkExposed',
+        wallUs: 100,
+        stages: [{ id: 'peer_allreduce', role: 'GPU · AllReduce', thread: 'T1', us: 100, memoryDomain: 'nvlink', commDomain: 'nvlink', transferUs: 60, exposedTransferUs: 50 }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runCommExposed.stages[0].diagnosis.verdict, 'COMM_EXPOSED_BOUND');
+
+    const runCommHidden = analyzeRun({
+      run: {
+        id: 'NvlinkOverlapped',
+        wallUs: 100,
+        stages: [{ id: 'peer_overlapped', role: 'GPU · AsyncCopy', thread: 'T1', us: 100, memoryDomain: 'nvlink', commDomain: 'nvlink', transferUs: 50, overlapPct: 92 }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runCommHidden.stages[0].diagnosis.verdict, 'NON_CRITICAL_IDLE');
+    assert.equal(runCommHidden.stages[0].diagnosis.wastedEffort, true);
+
+    // Dual-Roofline on A100 (2039 GB/s HBM, 312 TFLOPS FP16 Tensor -> ridge ~153 FLOP/B)
+    const runDecode = analyzeRun({
+      run: {
+        id: 'DecodeGemv',
+        wallUs: 100,
+        stages: [{
+          id: 'q4_gemv', role: 'GPU · DecodeGEMV', thread: 'T1', us: 100, memoryDomain: 'device-vram',
+          gpuKernelUs: 100, bytesPerIter: 160_000_000, flopsPerIter: 320_000_000, usesTensorCore: true
+        }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runDecode.stages[0].diagnosis.verdict, 'MEMORY_BW_BOUND');
+
+    const runPrefill = analyzeRun({
+      run: {
+        id: 'PrefillGemm',
+        wallUs: 100,
+        stages: [{
+          id: 'fp16_gemm', role: 'GPU · PrefillGEMM', thread: 'T1', us: 100, memoryDomain: 'device-vram',
+          gpuKernelUs: 100, bytesPerIter: 50_000_000, flopsPerIter: 22_000_000_000, usesTensorCore: true
+        }]
+      },
+      fnFactsMap: new Map(), structsMap: new Map(), domainCeilings: ceilings, gpuPreset: a100
+    });
+    assert.equal(runPrefill.stages[0].diagnosis.verdict, 'TENSOR_COMPUTE_BOUND');
+  });
+
+  // 12. Nsight Compute (ncu --csv) ingestion + PTX+NCU fusion + HTML export
+  test('12. Nsight Compute (ncu --csv) parser, bottleneck classification, and PTX+NCU fusion', () => {
+    const ncuCsv = [
+      '==PROF== Connected to process 1234',
+      '"ID","Kernel Name","Block Size","Grid Size","Metric Name","Metric Unit","Metric Value"',
+      '"0","void flash_attn_ext_f16<128>(const half*, half*)","(128,1,1)","(64,1,1)","gpu__time_duration.sum","us","245.6"',
+      '"0","void flash_attn_ext_f16<128>(const half*, half*)","(128,1,1)","(64,1,1)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","72.4"',
+      '"0","void flash_attn_ext_f16<128>(const half*, half*)","(128,1,1)","(64,1,1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","38.2"',
+      '"0","void flash_attn_ext_f16<128>(const half*, half*)","(128,1,1)","(64,1,1)","sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active","%","68.5"',
+      '"0","void flash_attn_ext_f16<128>(const half*, half*)","(128,1,1)","(64,1,1)","smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active.ratio","","2.4"',
+      '"1","void q4_gemv_decode(const char*, float*)","(256,1,1)","(128,1,1)","gpu__time_duration.sum","us","110.2"',
+      '"1","void q4_gemv_decode(const char*, float*)","(256,1,1)","(128,1,1)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","28.0"',
+      '"1","void q4_gemv_decode(const char*, float*)","(256,1,1)","(128,1,1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","84.5"',
+      '"1","void q4_gemv_decode(const char*, float*)","(256,1,1)","(128,1,1)","l1tex__t_sector_hit_rate.pct","%","18.2"',
+      '"1","void q4_gemv_decode(const char*, float*)","(256,1,1)","(128,1,1)","lts__t_sector_hit_rate.pct","%","42.0"',
+      '"2","void gather_scatter_bad(const float*, float*)","(256,1,1)","(64,1,1)","gpu__time_duration.sum","us","95.0"',
+      '"2","void gather_scatter_bad(const float*, float*)","(256,1,1)","(64,1,1)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio","","24.0"',
+      '"2","void gather_scatter_bad(const float*, float*)","(256,1,1)","(64,1,1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","52.0"',
+      '"3","void smem_transpose_bad(const float*, float*)","(256,1,1)","(64,1,1)","gpu__time_duration.sum","us","60.0"',
+      '"3","void smem_transpose_bad(const float*, float*)","(256,1,1)","(64,1,1)","l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum","","128,000"',
+      '"3","void smem_transpose_bad(const float*, float*)","(256,1,1)","(64,1,1)","smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active.ratio","","4.8"'
+    ].join('\n');
+
+    const ncuPath = path.join(TMP_BUILD, 'sample_ncu.csv');
+    const htmlPath = path.join(TMP_BUILD, 'ncu_report.html');
+    fs.writeFileSync(ncuPath, ncuCsv, 'utf8');
+
+    const parsed = parseNcuCsv(ncuCsv);
+    assert.equal(parsed.length, 4);
+    assert.equal(parsed[0].verdict, 'NCU_TENSOR_COMPUTE_BOUND');
+    assert.equal(parsed[1].verdict, 'NCU_DRAM_BW_BOUND');
+    assert.equal(parsed[2].verdict, 'NCU_UNCOALESCED_GLOBAL');
+    assert.equal(parsed[3].verdict, 'NCU_SMEM_BANK_CONFLICT');
+
+    const { report, markdown } = runAnalysis({ sourcePath: ncuPath, exportHtmlPath: htmlPath });
+    assert.equal(report.mode, 'ncu');
+    assert.equal(report.schema, 'mousetrap-ir/0.3');
+    assert.match(markdown, /NCU_TENSOR_COMPUTE_BOUND/);
+    assert.match(markdown, /NCU_DRAM_BW_BOUND/);
+    assert.ok(fs.existsSync(htmlPath) && fs.readFileSync(htmlPath, 'utf8').includes('NCU_UNCOALESCED_GLOBAL'));
+  });
+
+  // 13. Nsight Systems (nsys stats --format csv) Host-GPU timeline diagnosis
+  test('13. Nsight Systems (nsys stats --format csv) multi-section timeline diagnosis', () => {
+    const nsysLaunchCsv = [
+      'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+      '62.0,6200000,1000,6200,6000,5000,12000,500,cudaLaunchKernel',
+      '28.0,2800000,20,140000,130000,100000,200000,10000,cudaStreamSynchronize',
+      '10.0,1000000,10,100000,100000,80000,120000,5000,cudaMemcpyAsync',
+      '',
+      'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+      '55.0,5500000,600,9166,9000,8000,12000,400,rms_norm_f32',
+      '45.0,4500000,400,11250,11000,10000,15000,500,rope_neox_f32',
+      '',
+      'Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation',
+      '100.0,500000,10,50000,50000,40000,60000,2000,[CUDA memcpy Host-to-Device]'
+    ].join('\n');
+
+    const nsysPath = path.join(TMP_BUILD, 'sample_nsys.csv');
+    const htmlPath = path.join(TMP_BUILD, 'nsys_report.html');
+    fs.writeFileSync(nsysPath, nsysLaunchCsv, 'utf8');
+
+    const res = parseNsysStatsCsv(nsysLaunchCsv);
+    assert.equal(res.verdict, 'GPU_LAUNCH_BOUND');
+    assert.equal(res.kernelSummary.totalKernelInstances, 1000);
+    assert.equal(res.kernelSummary.avgKernelUs, 10);
+
+    const { report, markdown } = runAnalysis({ sourcePath: nsysPath, exportHtmlPath: htmlPath });
+    assert.equal(report.mode, 'nsys');
+    assert.equal(report.verdict, 'GPU_LAUNCH_BOUND');
+    assert.match(markdown, /CUDA Graphs|fuse/);
+    assert.ok(fs.existsSync(htmlPath) && fs.readFileSync(htmlPath, 'utf8').includes('GPU_LAUNCH_BOUND'));
+
+    // Also test CUDA Graph re-instantiation hotspot (like ggml-cuda.cu:3260)
+    const graphRebuildCsv = [
+      'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+      '75.0,15000000,5,3000000,cudaGraphInstantiate',
+      '25.0,5000000,500,10000,cudaGraphLaunch'
+    ].join('\n');
+    const grRes = parseNsysStatsCsv(graphRebuildCsv);
+    assert.equal(grRes.verdict, 'CUDA_GRAPH_REINSTANTIATE');
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

@@ -148,13 +148,59 @@ function renderCudaSection(report) {
     </section>`;
 }
 
+function renderNcuSection(report) {
+  const rows = (report.kernels || []).map(k => `
+      <tr>
+        <td class="mono"><strong>${esc(k.shortName || k.kernelName)}</strong></td>
+        <td class="num">${k.durationUs ?? '-'} μs</td>
+        <td class="num">${k.smThroughputPct ?? '-'}%</td>
+        <td class="num">${k.dramThroughputPct ?? '-'}%</td>
+        <td class="num">${k.tensorPipePct ?? '-'}%</td>
+        <td class="mono">${esc(k.topStall ? `${k.topStall.reason} (${k.topStall.value})` : '-')}</td>
+        <td><span class="badge ${badgeClass(k.verdict)}">${esc(k.verdict)}</span></td>
+      </tr>`).join('\n');
+  return `
+    <section class="card">
+      <h2>Nsight Compute (ncu) Hardware Counters (${report.totalDurationUs ?? 0} μs total)</h2>
+      <table>
+        <thead><tr><th>Kernel</th><th class="num">Duration</th><th class="num">SM %</th><th class="num">DRAM %</th><th class="num">Tensor %</th><th>Top Stall</th><th>Verdict</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </section>`;
+}
+
+function renderNsysSection(report) {
+  const a = report.apiSummary || {};
+  const k = report.kernelSummary || {};
+  const m = report.memSummary || {};
+  const items = (report.findings || []).map(f => `<li>${esc(f)}</li>`).join('\n');
+  return `
+    <section class="card">
+      <h2>Nsight Systems (nsys) Timeline · <span class="badge ${badgeClass(report.verdict)}">${esc(report.verdict)}</span></h2>
+      <div class="kpis">
+        <div class="kpi"><span class="kl">CUDA API Sync</span><span class="kv">${a.syncApiUs ?? 0} μs (${a.syncShareOfApiPct ?? 0}%)</span></div>
+        <div class="kpi"><span class="kl">Launch API</span><span class="kv">${a.launchApiUs ?? 0} μs (avg kern ${k.avgKernelUs ?? '-'} μs)</span></div>
+        <div class="kpi"><span class="kl">Cross-Bus Xfer</span><span class="kv">${m.crossBusTransferUs ?? 0} μs (${m.transferShareOfGpuPct ?? 0}%)</span></div>
+      </div>
+      <p><strong>Action:</strong> ${esc(report.action)}</p>
+      ${items ? `<ul>${items}</ul>` : ''}
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
-  const bodyContent = report.mode === 'cuda'
-    ? renderCudaSection(report)
-    : (report.mode === 'static'
-      ? `<section class="card"><h2>Static Compiler Analysis</h2><pre>${esc(JSON.stringify(report.functions, null, 2))}</pre></section>`
-      : `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`);
+  let bodyContent = '';
+  if (report.mode === 'ncu') bodyContent = renderNcuSection(report);
+  else if (report.mode === 'nsys') bodyContent = renderNsysSection(report);
+  else if (report.mode === 'cuda') {
+    bodyContent = renderCudaSection(report)
+      + (report.ncu ? renderNcuSection(report.ncu) : '')
+      + (report.nsys ? renderNsysSection(report.nsys) : '');
+  } else if (report.mode === 'static') {
+    bodyContent = `<section class="card"><h2>Static Compiler Analysis</h2><pre>${esc(JSON.stringify(report.functions, null, 2))}</pre></section>`;
+  } else {
+    bodyContent = `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
+  }
 
   return `<!doctype html>
 <html lang="ko">
@@ -219,7 +265,7 @@ export function renderExportHtml(report) {
 <div class="wrap">
   <header>
     <h1>MouseTrap · Bottleneck Export Report</h1>
-    <div class="meta">${esc(report.sourceFile)} · ${esc(report.toolchain.compiler)} ${esc(report.toolchain.version)} (${esc(report.toolchain.arch)}) · ${esc(report.generatedAt)}</div>
+    <div class="meta">${esc(report.sourceFile)} · ${esc(report.toolchain ? `${report.toolchain.compiler} ${report.toolchain.version} (${report.toolchain.arch})` : `${report.mode}${report.gpuPreset ? ` / ${report.gpuPreset.name}` : ''}`)} · ${esc(report.generatedAt)}</div>
   </header>
   ${bodyContent}
 </div>

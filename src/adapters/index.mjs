@@ -8,6 +8,8 @@ import { compileMsvc, resolveMsvcToolchain } from './msvc.mjs';
 import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './clang.mjs';
 import { compileGcc, resolveGccToolchain, parseGccRemarks } from './gcc.mjs';
 import { compileCuda, analyzePtxFile, analyzePtxText } from './cuda.mjs';
+import { analyzeNcuCsvFile, parseNcuCsv, fusePtxAndNcu } from './ncu.mjs';
+import { analyzeNsysCsvFile, parseNsysStatsCsv } from './nsys.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -57,4 +59,17 @@ export function isPtxSource(sourcePath) {
   return path.extname(sourcePath).toLowerCase() === '.ptx';
 }
 
-export { compileCuda, analyzePtxFile, analyzePtxText };
+export function isCsvSource(sourcePath) {
+  return path.extname(sourcePath).toLowerCase() === '.csv';
+}
+
+export {
+  compileCuda,
+  analyzePtxFile,
+  analyzePtxText,
+  analyzeNcuCsvFile,
+  parseNcuCsv,
+  fusePtxAndNcu,
+  analyzeNsysCsvFile,
+  parseNsysStatsCsv
+};

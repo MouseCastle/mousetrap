@@ -1,10 +1,13 @@
 /**
- * mousetrap · Mechanical Multi-Domain Roofline & Bottleneck Classifier (IR v0.2)
- * Supports x86_64 (AVX2) + ARM64 (Apple Silicon NEON) and multi-domain bandwidth ceilings:
+ * mousetrap · Mechanical Multi-Domain Roofline & Bottleneck Classifier (IR v0.3)
+ * Supports x86_64 (AVX2), ARM64 (Apple Silicon NEON), GPU presets (L4/RTX4090/A100/H100/B200),
+ * Host-GPU launch/sync stall detection, PCIe/NVLink overlap analysis, and Dual-Roofline
+ * (SIMT FP32 vs Tensor Core FP16/BF16):
  *   - host-dram   (default 48 GB/s, override --peak-bw)
  *   - numa-remote (default 24 GB/s, override --numa-bw; flags cross-socket NUMA access)
- *   - pcie-bar / pcie-dma (default 12 GB/s PCIe Gen3 x16 / Gen4 x8 practical ceiling, override --bar-bw)
- *   - device-vram (default 400 GB/s, override --vram-bw)
+ *   - pcie-bar / pcie-dma (default 12 GB/s practical ceiling, override --bar-bw)
+ *   - nvlink      (default 300 GB/s unidirectional practical ceiling, override --nvlink-bw or --gpu-preset)
+ *   - device-vram (default 400 GB/s, override --vram-bw or --gpu-preset)
  */
 
 export const DEFAULT_PEAK_BW_GBS = 48.0;
@@ -14,8 +17,43 @@ export const DEFAULT_CEILINGS = {
   'numa-remote': 24.0,
   'pcie-bar': 12.0,
   'pcie-dma': 12.0,
+  'nvlink': 300.0,
   'device-vram': 400.0
 };
+
+export const GPU_PRESETS = {
+  l4:      { id: 'l4',      name: 'NVIDIA L4',        arch: 'sm_89',  vramGBs: 300,  nvlinkGBs: null, pcieGBs: 24, simtFp32Tflops: 30.3, tensorFp16Tflops: 121 },
+  rtx4090: { id: 'rtx4090', name: 'NVIDIA RTX 4090',  arch: 'sm_89',  vramGBs: 1008, nvlinkGBs: null, pcieGBs: 26, simtFp32Tflops: 82.6, tensorFp16Tflops: 165 },
+  a100:    { id: 'a100',    name: 'NVIDIA A100 SXM',  arch: 'sm_80',  vramGBs: 2039, nvlinkGBs: 300,  pcieGBs: 26, simtFp32Tflops: 19.5, tensorFp16Tflops: 312 },
+  h100:    { id: 'h100',    name: 'NVIDIA H100 SXM',  arch: 'sm_90',  vramGBs: 3350, nvlinkGBs: 450,  pcieGBs: 52, simtFp32Tflops: 67.0, tensorFp16Tflops: 989 },
+  b200:    { id: 'b200',    name: 'NVIDIA B200 SXM',  arch: 'sm_100', vramGBs: 8000, nvlinkGBs: 900,  pcieGBs: 52, simtFp32Tflops: 80.0, tensorFp16Tflops: 2250 }
+};
+
+export function resolveGpuPreset(presetName) {
+  if (!presetName) return null;
+  const key = String(presetName).trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  return GPU_PRESETS[key] || null;
+}
+
+export function buildDomainCeilings({
+  peakBwGBs = DEFAULT_PEAK_BW_GBS,
+  numaBwGBs = DEFAULT_CEILINGS['numa-remote'],
+  barBwGBs = DEFAULT_CEILINGS['pcie-bar'],
+  vramBwGBs = null,
+  nvlinkBwGBs = null,
+  gpuPreset = null
+} = {}) {
+  const preset = typeof gpuPreset === 'string' ? resolveGpuPreset(gpuPreset) : gpuPreset;
+  return {
+    ...DEFAULT_CEILINGS,
+    'host-dram': peakBwGBs,
+    'numa-remote': numaBwGBs,
+    'pcie-bar': barBwGBs,
+    'pcie-dma': preset?.pcieGBs ?? barBwGBs,
+    'nvlink': nvlinkBwGBs ?? preset?.nvlinkGBs ?? DEFAULT_CEILINGS.nvlink,
+    'device-vram': vramBwGBs ?? preset?.vramGBs ?? DEFAULT_CEILINGS['device-vram']
+  };
+}
 
 export function classifyStage({
   stage,
@@ -28,16 +66,29 @@ export function classifyStage({
   aggregateBwGBs = null,
   totalPipelineBytes = 0,
   peakBwGBs = DEFAULT_PEAK_BW_GBS,
-  domainCeilings = DEFAULT_CEILINGS
+  domainCeilings = DEFAULT_CEILINGS,
+  gpuPreset = null
 }) {
   const us = Number(stage.us || 0);
   const waitUs = stage.waitUs != null ? Number(stage.waitUs) : null;
   const bytesPerIter = stage.bytesPerIter != null ? Number(stage.bytesPerIter) : null;
   const barBytesPerIter = stage.barBytesPerIter != null ? Number(stage.barBytesPerIter) : null;
+  const flopsPerIter = stage.flopsPerIter != null ? Number(stage.flopsPerIter) : null;
   const memoryDomain = stage.memoryDomain || 'host-dram';
   const numaNode = stage.numaNode ?? -1;
   const dataNumaNode = stage.dataNumaNode ?? -1;
   const isCrossNuma = numaNode >= 0 && dataNumaNode >= 0 && numaNode !== dataNumaNode;
+
+  // Optional Host-GPU & Communication overlap telemetry (IR v0.3)
+  const hostLaunchUs = stage.hostLaunchUs != null ? Number(stage.hostLaunchUs) : null;
+  const gpuKernelUs = stage.gpuKernelUs != null ? Number(stage.gpuKernelUs) : null;
+  const syncWaitUs = stage.syncWaitUs != null ? Number(stage.syncWaitUs) : null;
+  const gpuIdleGapUs = stage.gpuIdleGapUs != null ? Number(stage.gpuIdleGapUs) : null;
+  const transferUs = stage.transferUs != null ? Number(stage.transferUs) : null;
+  const exposedTransferUs = stage.exposedTransferUs != null ? Number(stage.exposedTransferUs) : null;
+  const overlapPct = stage.overlapPct != null ? Number(stage.overlapPct) : null;
+  const usesTensorCore = Boolean(stage.usesTensorCore);
+  const preset = typeof gpuPreset === 'string' ? resolveGpuPreset(gpuPreset) : gpuPreset;
 
   const simdLabel = facts?.simdLabel || 'AVX2';
   const maxLanes = facts?.maxLanes || 8;
@@ -47,8 +98,9 @@ export function classifyStage({
     ? peakBwGBs
     : (domainCeilings[memoryDomain] ?? peakBwGBs);
 
-  const effectiveGBs = (bytesPerIter && us > 0)
-    ? +(bytesPerIter / (us * 1000)).toFixed(2)
+  const bwTimeUs = (memoryDomain === 'device-vram' && gpuKernelUs != null && gpuKernelUs > 0) ? gpuKernelUs : us;
+  const effectiveGBs = (bytesPerIter && bwTimeUs > 0)
+    ? +(bytesPerIter / (bwTimeUs * 1000)).toFixed(2)
     : null;
   const barEffectiveGBs = (barBytesPerIter && us > 0)
     ? +(barBytesPerIter / (us * 1000)).toFixed(2)
@@ -104,6 +156,81 @@ export function classifyStage({
     };
   }
 
+  // 2b. GPU_SYNC_STALL (Host blocked on cudaStreamSynchronize / cudaDeviceSynchronize / sync memcpy)
+  const syncDenom = Math.max(us, (gpuKernelUs || 0) + (syncWaitUs || 0));
+  if (syncWaitUs != null && syncWaitUs > 0 && syncDenom > 0 && (syncWaitUs / syncDenom) >= 0.25) {
+    const syncPct = +((syncWaitUs / syncDenom) * 100).toFixed(1);
+    return {
+      verdict: 'GPU_SYNC_STALL',
+      severity: 'critical',
+      memoryDomain,
+      effectiveGBs,
+      barEffectiveGBs,
+      bwPctOfPeak,
+      wastedEffort: false,
+      summary: `Host-GPU sync stall (${syncWaitUs.toFixed(1)} us / ${syncPct}% of stage waiting on stream/device sync)`,
+      action: `Remove intermediate cudaStreamSynchronize/cudaDeviceSynchronize calls, switch pageable copies to pinned cudaMemcpyAsync, and pipeline host work ahead of GPU completion.`
+    };
+  }
+
+  // 2c. GPU_LAUNCH_BOUND (CPU launch overhead / inter-kernel bubbles dominate tiny GPU kernels)
+  if (hostLaunchUs != null && gpuKernelUs != null && (hostLaunchUs + gpuKernelUs) > 0) {
+    const launchRatio = hostLaunchUs / (hostLaunchUs + gpuKernelUs);
+    const bubbleDominated = gpuIdleGapUs != null && gpuIdleGapUs > gpuKernelUs && gpuKernelUs < 25;
+    if ((hostLaunchUs > gpuKernelUs && launchRatio >= 0.45) || bubbleDominated) {
+      return {
+        verdict: 'GPU_LAUNCH_BOUND',
+        severity: 'critical',
+        memoryDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        wastedEffort: false,
+        summary: `Host launch overhead dominates GPU work (host launch ${hostLaunchUs.toFixed(1)} us vs GPU kernel ${gpuKernelUs.toFixed(1)} us${gpuIdleGapUs != null ? `, idle gap ${gpuIdleGapUs.toFixed(1)} us` : ''})`,
+        action: `Capture steady-state decode loop in a CUDA Graph (avoiding cudaGraphExecUpdate fallbacks to cudaGraphInstantiate) or fuse adjacent small kernels.`
+      };
+    }
+  }
+
+  // 2d. PCIe / NVLink Communication Overlap vs Exposed Transfer (IR v0.3)
+  if (transferUs != null && transferUs > 0) {
+    const exposed = exposedTransferUs != null
+      ? exposedTransferUs
+      : (overlapPct != null ? +(transferUs * (1 - overlapPct / 100)).toFixed(2) : transferUs);
+    const effOverlap = overlapPct != null
+      ? +overlapPct.toFixed(1)
+      : +Math.max(0, Math.min(100, (1 - exposed / transferUs) * 100)).toFixed(1);
+    const commDomain = stage.commDomain || (memoryDomain === 'nvlink' ? 'nvlink' : 'pcie-dma');
+
+    if (effOverlap >= 80 && us > 0 && exposed < 0.10 * us) {
+      return {
+        verdict: 'NON_CRITICAL_IDLE',
+        severity: 'info',
+        memoryDomain: commDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        wastedEffort: true,
+        summary: `Communication overlapped (${effOverlap}% hidden behind compute; only ${exposed.toFixed(1)} us exposed on ${commDomain})`,
+        action: `DO NOT optimize transfer first: ${commDomain} copy is already ${effOverlap}% overlapped with compute.`
+      };
+    }
+    if (us > 0 && (exposed / us) >= 0.25) {
+      const exposedPct = +((exposed / us) * 100).toFixed(1);
+      return {
+        verdict: 'COMM_EXPOSED_BOUND',
+        severity: 'critical',
+        memoryDomain: commDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        wastedEffort: false,
+        summary: `Unoverlapped ${commDomain.toUpperCase()} transfer (${exposed.toFixed(1)} us exposed / ${exposedPct}% of stage, overlap ${effOverlap}%)`,
+        action: `Overlap ${commDomain} transfer with compute on a dedicated non-blocking stream, remove immediate cudaStreamSynchronize after cudaMemcpyPeerAsync/Async, or quantize/compress transferred activations.`
+      };
+    }
+  }
+
   // 3. PCIE_BAR_BOUND (PCIe BAR MMIO / DMA saturation)
   const barCeil = domainCeilings['pcie-bar'] ?? 12.0;
   if ((memoryDomain === 'pcie-bar' || memoryDomain === 'pcie-dma' || barEffectiveGBs != null) &&
@@ -132,7 +259,7 @@ export function classifyStage({
       barEffectiveGBs,
       bwPctOfPeak,
       wastedEffort: false,
-      summary: `Cross-NUMA memory access (exec node ${numaNode} -> data node ${dataNumaNode}${effectiveGBs != null ? ` · ${effectiveGBs} GB/s` : ''})`,
+      summary: `Cross-NUMA memory access (exec node ${numaNode} -> data node ${dataNumaNode}${effectiveGBs != null ? ` (${effectiveGBs} GB/s)` : ''})`,
       action: `First-touch allocate buffers on node ${numaNode} or pin thread ${stage.thread} to node ${dataNumaNode} to eliminate cross-socket interconnect penalty.`
     };
   }
@@ -152,6 +279,50 @@ export function classifyStage({
     };
   }
 
+  // 5b. GPU Dual-Roofline (device-vram: Decode HBM-BW vs Prefill Tensor Core vs SIMT Compute)
+  if (memoryDomain === 'device-vram' && flopsPerIter != null && flopsPerIter > 0 && bytesPerIter != null && bytesPerIter > 0 && bwTimeUs > 0) {
+    const ai = +(flopsPerIter / bytesPerIter).toFixed(2);
+    const achievedTflops = +(flopsPerIter / (bwTimeUs * 1e6)).toFixed(2);
+    const peakTflops = usesTensorCore
+      ? (preset?.tensorFp16Tflops ?? 312)
+      : (preset?.simtFp32Tflops ?? 30);
+    const ridgeAI = +((peakTflops * 1000) / domainPeak).toFixed(1);
+    const computePct = +Math.min(100, (achievedTflops / peakTflops) * 100).toFixed(1);
+
+    if (ai < ridgeAI * 0.7 && bwPctOfPeak != null && bwPctOfPeak >= 55) {
+      return {
+        verdict: 'MEMORY_BW_BOUND',
+        severity: 'high',
+        memoryDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        arithmeticIntensity: ai,
+        ridgeAI,
+        achievedTflops,
+        wastedEffort: false,
+        summary: `GPU HBM BW bound (AI ${ai} FLOP/B < ridge ${ridgeAI}; ${effectiveGBs} GB/s, ${bwPctOfPeak}% of ${domainPeak} GB/s${preset ? ` ${preset.name}` : ''})`,
+        action: `Decode-regime memory bound: quantize weights/KV cache (INT4/FP8), increase batch size to raise AI, or fuse memory-bound passes; extra FLOPS tweaks will not improve wall time.`
+      };
+    }
+    if (usesTensorCore && computePct >= 50) {
+      return {
+        verdict: 'TENSOR_COMPUTE_BOUND',
+        severity: 'medium',
+        memoryDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        arithmeticIntensity: ai,
+        ridgeAI,
+        achievedTflops,
+        wastedEffort: false,
+        summary: `Tensor Core compute bound (${achievedTflops} TFLOPS / ${computePct}% of ${peakTflops} TFLOPS peak, AI ${ai} FLOP/B >= ridge ${ridgeAI})`,
+        action: `Prefill-regime Tensor Core saturated: reduce algorithmic FLOPs (sparsity, FP8/FP4 MMA, FlashAttention tiling) or keep MMA pipeline fed via cp.async/TMA.`
+      };
+    }
+  }
+
   // 6. SIMD_BLOCKED (check stage's own effectiveGBs so scalar C5002 loops are never masked by neighbor threads)
   const ownBwPct = effectiveGBs != null ? (effectiveGBs / domainPeak) * 100 : null;
   if (!vectorized && facts?.vecRemark && !facts.vecRemark.vectorized && (ownBwPct == null || ownBwPct < 80)) {
@@ -165,16 +336,16 @@ export function classifyStage({
       barEffectiveGBs,
       bwPctOfPeak,
       wastedEffort: false,
-      summary: `Scalar 1/${maxLanes} (${vecTag}, ${facts.vecRemark.category}) @ ${locStr}${effectiveGBs != null ? ` · ${effectiveGBs} GB/s` : ''}`,
+      summary: `Scalar 1/${maxLanes} (${vecTag}, ${facts.vecRemark.category}) @ ${locStr}${effectiveGBs != null ? ` (${effectiveGBs} GB/s)` : ''}`,
       action: rc ? rc.fixPattern : `Resolve ${vecTag} to unlock ${simdLabel} ${maxLanes}-wide SIMD.`
     };
   }
 
   // 7. MEMORY_BW_BOUND
-  if (mem.memUtilPct < 50 || (vectorized && bwPctOfPeak != null && bwPctOfPeak >= 65)) {
+  if (mem.memUtilPct < 50 || ((vectorized || memoryDomain === 'device-vram') && bwPctOfPeak != null && bwPctOfPeak >= 65)) {
     const isCacheWaste = mem.memUtilPct < 50;
     const sharedBusNote = (!isCacheWaste && aggregateBwGBs != null && aggregateBwGBs > (effectiveGBs || 0) * 1.15)
-      ? ` · shared DRAM bus ${aggregateBwGBs} GB/s across concurrent threads`
+      ? ` (shared DRAM bus ${aggregateBwGBs} GB/s across concurrent threads)`
       : '';
     return {
       verdict: 'MEMORY_BW_BOUND',
@@ -186,10 +357,10 @@ export function classifyStage({
       wastedEffort: false,
       summary: isCacheWaste
         ? `Cache-line waste (${mem.memUtilPct}% util, stride ${mem.strideBytes}B${mem.aosStruct ? ` via ${mem.aosStruct}` : ''})`
-        : `Memory BW saturated (${vecTag}, ${simdLabel} ${lanes}/${maxLanes} · ${effectiveGBs} GB/s stage${sharedBusNote}, ~${bwPctOfPeak}% of ${domainPeak} GB/s peak)`,
+        : `Memory BW saturated (${memoryDomain === 'device-vram' ? 'device-vram' : `${vecTag}, ${simdLabel} ${lanes}/${maxLanes}`}, ${effectiveGBs} GB/s stage${sharedBusNote}, ~${bwPctOfPeak}% of ${domainPeak} GB/s peak)`,
       action: isCacheWaste
         ? `Convert strided/AoS layout to contiguous SoA so each 64B cache line carries 100% useful data.`
-        : `Already ${simdLabel}-vectorized at memory ceiling — arithmetic/division tweaks yield ~0% gain. Reduce bytes moved (fuse passes, narrow dtype, or 1D broadcast constant refs).`
+        : `At memory ceiling — arithmetic/division tweaks yield ~0% gain. Reduce bytes moved (fuse passes, narrow dtype, or 1D broadcast constant refs).`
     };
   }
 
@@ -202,7 +373,7 @@ export function classifyStage({
     barEffectiveGBs,
     bwPctOfPeak,
     wastedEffort: false,
-    summary: `Compute/latency bound (${vecTag}, ${simdLabel} ${lanes}/${maxLanes}${asm.divs ? `, ${asm.divs} div ops` : ''}${effectiveGBs != null ? ` · ${effectiveGBs} GB/s` : ''})`,
+    summary: `Compute/latency bound (${vecTag}, ${simdLabel} ${lanes}/${maxLanes}${asm.divs ? `, ${asm.divs} div ops` : ''}${effectiveGBs != null ? ` (${effectiveGBs} GB/s)` : ''})`,
     action: asm.divs > 0
       ? `Replace repeated divisions with precomputed reciprocal multiplication or approximate rcp.`
       : `Break loop-carried dependency chains via multi-accumulator unrolling or algorithmic reduction.`

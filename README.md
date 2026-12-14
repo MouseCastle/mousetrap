@@ -1,7 +1,7 @@
 # MouseTrap
 
 > Zero-dependency, cross-platform **mechanical bottleneck analysis engine** for engineers and AI coding agents (`CLI` + `MCP` + `--export-html`).  
-> Currently targets **C/C++ & CUDA** first, designed with a language- and hardware-extensible IR (`mousetrap-ir/0.2`) to expand into **Python (native C/C++ extension & binding chains), Rust, NUMA, and PCIe BAR/DMA**.
+> Currently targets **C/C++ & CUDA / PTX / Nsight (`ncu`/`nsys`)** first, designed with a language- and hardware-extensible IR (`mousetrap-ir/0.3`) to expand into **Python (native C/C++ extension & binding chains), Rust, NUMA, NVLink, and PCIe BAR/DMA**.
 
 **MouseTrap** bridges the gap between raw compiler output and runtime measurements without installing heavyweight external profilers (VTune/Advisor/Tracy). It feeds compact, factual diagnosis directly to humans or coding agents so optimization stops guessing and targets the real bottleneck.
 
@@ -11,7 +11,7 @@
 
 - **Compiler Fact × Runtime Truth in One Pass**: Combines real compiler vectorization diagnostics (`/Qvec-report:2`, `-Rpass-analysis`, `-fopt-info-vec`), generated assembly (`/FAs`, `-S -fverbose-asm`, `ptxas`), and low-overhead thread timing (`computeUs` + `waitUs` + `wallUs`).
 - **Exact Root-Cause Pinpointing**: When auto-vectorization fails (e.g., MSVC `C5002:1105`, Clang FP-reorder, GCC reduction), MouseTrap locates the exact offending source line inside the loop body.
-- **Multi-Domain Roofline Classification**: Automatically separates `SIMD_BLOCKED`, `MEMORY_BW_BOUND` (including shared DRAM bus pressure across concurrent threads), `SYNC_LOCK_BOUND`, `NUMA_REMOTE_BOUND`, `PCIE_BAR_BOUND`, and `COMPUTE_BOUND`.
+- **Multi-Domain & Dual-Roofline Classification**: Automatically separates `SIMD_BLOCKED`, `MEMORY_BW_BOUND` (including shared DRAM bus pressure & decode-regime HBM limits), `TENSOR_COMPUTE_BOUND`, `GPU_LAUNCH_BOUND`, `GPU_SYNC_STALL`, `COMM_EXPOSED_BOUND` (PCIe/NVLink overlap), `SYNC_LOCK_BOUND`, `NUMA_REMOTE_BOUND`, `PCIE_BAR_BOUND`, and `COMPUTE_BOUND`.
 - **Wasted-Effort Guard (`NON_CRITICAL_IDLE`)**: Flags non-critical threads that spend time waiting on another stage so you don't waste hours optimizing a stage that yields `~0%` wall-time gain.
 - **Agent-Native MCP Server + Static HTML Export**: Exposes `mousetrap_analyze`, `mousetrap_static_scan`, and `mousetrap_diff` over stdio JSON-RPC 2.0, plus `--export-html` for shareable single-file reports.
 
@@ -24,7 +24,8 @@
 | **Windows** | MSVC (`cl.exe`) | `/Qvec-report:2` (`C5001` / `C5002:*`) | `/FAs` (`x86_64` AVX2) |
 | **Linux** | Clang (`clang++`) / GCC (`g++`) | `-Rpass=loop-vectorize`, `-fopt-info-vec-*` | `-S -fverbose-asm` (`x86_64` / `ARM64`) |
 | **macOS** | Apple Clang (`clang++`) | `-Rpass=loop-vectorize` / `-Rpass-analysis` | `-S -fverbose-asm` (**Apple Silicon ARM64 NEON** / `x86_64`) |
-| **GPU** | NVIDIA CUDA (`nvcc`) | `-Xptxas -v` (registers, spills, smem) | `-ptx -lineinfo` (coalescing, occupancy, branches) |
+| **GPU (Static)** | NVIDIA CUDA (`nvcc` / `.ptx`) | `-Xptxas -v` (registers, spills, smem, barriers) | `-ptx -lineinfo` / direct `.ptx` (Tensor Core `mma`/`wgmma`, `cp.async`/TMA, `dp4a`/`cvt`, 4-factor arch occupancy) |
+| **GPU (Profiler)** | Nsight Compute (`ncu --csv`) / Nsight Systems (`nsys stats --format csv`) | Hardware counters + Host-GPU timeline | SM/Tensor/DRAM %, L1/L2 hit, global sectors/req, bank conflicts, warp stalls, launch/sync/transfer timeline |
 
 ---
 
@@ -44,10 +45,16 @@ node src/cli.mjs analyze examples/pipeline_bench.cpp \
   --out build/ir.json \
   --export-html build/report.html
 
-# 4. CUDA kernel analysis (requires nvcc)
-node src/cli.mjs analyze examples/kernels_cuda.cu
+# 4. CUDA kernel / standalone PTX analysis (Triton / CUTLASS / llama.cpp)
+node src/cli.mjs analyze examples/kernels_cuda.cu --arch sm_86 --block-dim 256
+node src/cli.mjs analyze kernel.ptx --arch sm_90 --dynamic-smem 98304
 
-# 5. Compare two saved IR snapshots (exits with code 2 on vectorization regression)
+# 5. Nsight Compute / Nsight Systems CSV analysis (or fuse with .cu/.ptx)
+node src/cli.mjs analyze ncu_export.csv --export-html build/ncu.html
+node src/cli.mjs analyze nsys_stats.csv --export-html build/nsys.html
+node src/cli.mjs analyze kernel.ptx --ncu-csv ncu_export.csv --gpu-preset h100
+
+# 6. Compare two saved IR snapshots (exits with code 2 on vectorization regression)
 node src/cli.mjs diff build/base.json build/head.json
 ```
 
@@ -73,9 +80,24 @@ if (iter == warmup) run.mark_measure_start();
 { auto w = s1.wait_scope(iter >= warmup); item = queue.pop(); }
 { auto c = s1.work_scope(iter >= warmup, bytesPerIter); capture_work(item); }
 
+// Optional CUDA event probe (compile with -DMOUSETRAP_ENABLE_CUDA):
+// { auto g = s1.cuda_scope(stream, iter >= warmup, bytesPerIter, flopsPerIter, /*usesTensorCore=*/true); kernel<<<...>>>(); }
+
 run.finish(true);
 mousetrap::emit_json();
 ```
+
+---
+
+## Honest Boundary: Static PTX vs Runtime Profilers (`ncu` / `nsys`)
+
+MouseTrap separates what static compilation can prove from what requires hardware counters, instead of guessing runtime metrics from PTX regexes:
+
+| Layer | Guaranteed Mechanical Facts | Requires Next Layer |
+| :--- | :--- | :--- |
+| **Static CUDA / PTX** (`nvcc` or `.ptx`) | Exact `ptxas` registers, spill bytes, static smem, `.reqntid`/`.maxntid`, 4-factor arch occupancy + `limitingFactor`, Tensor Core (`mma`/`wgmma`), `cp.async`/TMA, `dp4a`/`cvt` dequant density, vectorized vs scalar global loads | Dynamic smem size (if not passed via `--dynamic-smem`), actual global coalescing sectors/req, L1/L2 hit rate, smem bank conflicts, warp stalls |
+| **Nsight Compute** (`ncu --csv`, `--ncu-csv`) | SM/Tensor/DRAM throughput %, L1/L2 hit %, global load sectors/request, smem bank conflicts, achieved occupancy, top warp stall reason (`long_scoreboard`, `short_scoreboard`, `barrier`, `math_pipe_throttle`) | Host-side launch gaps, cross-stream sync barriers, CUDA Graph re-instantiation, PCIe/NVLink overlap |
+| **Nsight Systems** (`nsys stats --format csv`) | Host CUDA API sync/launch breakdown, tiny-kernel launch overhead (`GPU_LAUNCH_BOUND`), `cudaStreamSynchronize` stalls (`GPU_SYNC_STALL`), `cudaGraphInstantiate` rebuilds, H2D/D2H/P2P transfer share | Per-kernel microarchitectural stalls (`ncu`) |
 
 ---
 
@@ -101,21 +123,21 @@ Example MCP client config:
 ```
 
 Exposed tools:
-- `mousetrap_analyze` — Compile, execute, and return compact Markdown bottleneck diagnosis.
-- `mousetrap_static_scan` — Compile-only static SIMD/root-cause/lock/struct layout audit.
+- `mousetrap_analyze` — Analyze `.cpp` (compile + execute), `.cu`/`.ptx` (static CUDA/PTX + optional `--ncu-csv`/`--nsys-csv` fusion), or direct `ncu`/`nsys` `.csv` exports and return compact Markdown diagnosis.
+- `mousetrap_static_scan` — Compile-only static SIMD/root-cause/lock/struct or CUDA/PTX audit without execution.
 - `mousetrap_diff` — Compare two IR snapshots for speedup, bottleneck shifts, and vectorization regressions.
 
 ---
 
 ## Extensibility & Roadmap
 
-MouseTrap's normalized IR (`mousetrap-ir/0.2`) decouples **language/toolchain adapters** from **bottleneck diagnosis** so new languages and hardware domains plug into the same Roofline, critical-path, and MCP pipeline:
+MouseTrap's normalized IR (`mousetrap-ir/0.3`) decouples **language/toolchain/profiler adapters** from **bottleneck diagnosis** so new languages and hardware domains plug into the same Roofline, critical-path, and MCP pipeline:
 
-- **Now (`v0.1`)**: C/C++ (MSVC, Clang/Apple Clang, GCC) & CUDA (`nvcc`/`ptxas`), multi-domain Roofline schema (`host-dram`, `unified`, `numa-remote`, `pcie-bar`/`pcie-dma`, `device-vram`), CLI + stdio MCP + static HTML export.
+- **Now (`v0.2`)**: C/C++ (MSVC, Clang/Apple Clang, GCC), CUDA/PTX (`nvcc`/`ptxas`/direct `.ptx` inference kernels), Nsight Compute (`ncu --csv`) & Nsight Systems (`nsys stats --format csv`) adapters, GPU presets (`l4`, `rtx4090`, `a100`, `h100`, `b200`), Dual-Roofline + Host-GPU/NVLink overlap classification, CLI + stdio MCP + static HTML export.
 - **Planned**:
+  - **PyTorch Profiler & Trace Ingestion**: Direct `chrome_trace.json` ingestion to compute exact stream-level compute/communication overlap windows and Python/C++ dispatch gaps.
   - **Python & Native Bindings**: Stitch Python call stages with their underlying compiled C/C++/CUDA extensions (NumPy, PyTorch, pybind11, Cython, ctypes) to expose hidden GIL, copy, and native-kernel bottlenecks.
   - **Additional Native Toolchains**: Rust (`rustc --emit=asm` / LLVM remarks) and automated host STREAM bandwidth calibration.
-  - **Hardware Topology Collectors**: Automatic OS-level NUMA node affinity tagging and PCIe BAR/DMA transfer instrumentation.
 
 ---
 

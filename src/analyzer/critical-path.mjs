@@ -10,7 +10,8 @@ import { classifyStage, DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS } from './roofline
 export function analyzeRun({
   run, fnFactsMap, structsMap,
   peakBwGBs = DEFAULT_PEAK_BW_GBS,
-  domainCeilings = DEFAULT_CEILINGS
+  domainCeilings = DEFAULT_CEILINGS,
+  gpuPreset = null
 }) {
   const stages = run.stages || [];
   const wallUs = Number(run.wallUs ?? run.totalUs ?? 0);
@@ -89,7 +90,8 @@ export function analyzeRun({
       aggregateBwGBs,
       totalPipelineBytes,
       peakBwGBs,
-      domainCeilings
+      domainCeilings,
+      gpuPreset
     });
 
     // Amdahl wall-saving estimate if this stage's compute were cut by 50%:

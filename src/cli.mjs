@@ -12,12 +12,14 @@ import { runAnalysis, runDiffFiles, startMcpServer } from './mcp/server.mjs';
 import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 
 function usage() {
-  console.log(`MouseTrap v0.2 — Cross-Platform Mechanical C++/CUDA Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight Bottleneck Engine (CLI + MCP)
 
 Usage:
-  node cli.mjs analyze <file.cpp|file.cu|file.ptx> [options]
+  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
+    --profiler <name>      auto | ncu | nsys (for .csv profiler exports)
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
+    --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
     --define|-D <MACRO>    Preprocessor macro define (repeatable)
     --std <ver>            C++ standard for nvcc (default c++17)
@@ -25,10 +27,14 @@ Usage:
     --block-dim <N>        CUDA threads/block override for occupancy model
     --dynamic-smem <bytes> CUDA dynamic shared memory bytes for occupancy model
     --ptxas-log <file>     Optional ptxas -v log paired with a .ptx input
+    --ncu-csv <file>       Optional Nsight Compute (--csv) export to fuse with .cu/.ptx
+    --nsys-csv <file>      Optional Nsight Systems (stats --format csv) export
     --static               Compile-only static scan (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
     --numa-bw <GB/s>       Cross-NUMA remote BW reference (default 24)
     --bar-bw <GB/s>        PCIe BAR/DMA BW reference (default 12)
+    --vram-bw <GB/s>       Device VRAM/HBM peak BW reference
+    --nvlink-bw <GB/s>     NVLink peak BW reference
     --out <file.json>      Save full structured IR JSON
     --export-html <file>   Export static single-file HTML report
     --json                 Print IR JSON to stdout instead of Markdown
@@ -64,14 +70,20 @@ try {
     let std = 'c++17';
     let buildDir = null;
     let compiler = 'auto';
+    let profiler = 'auto';
     let arch = null;
+    let gpuPreset = null;
     let staticOnly = false;
     let peakBwGBs = DEFAULT_PEAK_BW_GBS;
     let numaBwGBs = 24.0;
     let barBwGBs = 12.0;
+    let vramBwGBs = null;
+    let nvlinkBwGBs = null;
     let blockDim = null;
     let dynamicSmemBytes = 0;
     let ptxasLogPath = null;
+    let ncuCsvPath = null;
+    let nsysCsvPath = null;
     let outJsonPath = null;
     let exportHtmlPath = null;
     let asJson = false;
@@ -82,15 +94,21 @@ try {
       else if ((a === '--define' || a === '-D') && args[i + 1]) defines.push(args[++i]);
       else if (a === '--std' && args[i + 1]) std = args[++i];
       else if (a === '--compiler' && args[i + 1]) compiler = args[++i];
+      else if (a === '--profiler' && args[i + 1]) profiler = args[++i];
       else if (a === '--arch' && args[i + 1]) arch = args[++i];
+      else if (a === '--gpu-preset' && args[i + 1]) gpuPreset = args[++i];
       else if (a === '--build-dir' && args[i + 1]) buildDir = args[++i];
       else if (a === '--static') staticOnly = true;
       else if (a === '--peak-bw' && args[i + 1]) peakBwGBs = parseFloat(args[++i]);
       else if (a === '--numa-bw' && args[i + 1]) numaBwGBs = parseFloat(args[++i]);
       else if (a === '--bar-bw' && args[i + 1]) barBwGBs = parseFloat(args[++i]);
+      else if (a === '--vram-bw' && args[i + 1]) vramBwGBs = parseFloat(args[++i]);
+      else if (a === '--nvlink-bw' && args[i + 1]) nvlinkBwGBs = parseFloat(args[++i]);
       else if (a === '--block-dim' && args[i + 1]) blockDim = parseInt(args[++i], 10);
       else if (a === '--dynamic-smem' && args[i + 1]) dynamicSmemBytes = parseInt(args[++i], 10);
       else if (a === '--ptxas-log' && args[i + 1]) ptxasLogPath = args[++i];
+      else if (a === '--ncu-csv' && args[i + 1]) ncuCsvPath = args[++i];
+      else if (a === '--nsys-csv' && args[i + 1]) nsysCsvPath = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
       else if (a === '--json') asJson = true;
@@ -103,13 +121,19 @@ try {
       std,
       buildDir,
       compiler,
+      profiler,
       arch,
+      gpuPreset,
       peakBwGBs,
       numaBwGBs,
       barBwGBs,
+      vramBwGBs,
+      nvlinkBwGBs,
       blockDim,
       dynamicSmemBytes,
       ptxasLogPath,
+      ncuCsvPath,
+      nsysCsvPath,
       staticOnly,
       exportHtmlPath,
       outJsonPath

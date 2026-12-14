@@ -25,6 +25,10 @@
   #define MT_RESTRICT __restrict__
 #endif
 
+#ifdef MOUSETRAP_ENABLE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 namespace mousetrap {
 
 using Clock = std::chrono::steady_clock;
@@ -43,11 +47,20 @@ struct StageMeter {
     int dataNumaNode = -1;
     double compute_us = 0.0;
     double wait_us = 0.0;
+    double host_launch_us = 0.0;
+    double gpu_kernel_us = 0.0;
+    double sync_wait_us = 0.0;
+    double transfer_us = 0.0;
+    double exposed_transfer_us = 0.0;
     uint64_t bytes_total = 0;
     uint64_t bar_bytes_total = 0;
+    uint64_t flops_total = 0;
     uint64_t work_calls = 0;
     uint64_t wait_calls = 0;
     bool has_wait = false;
+    bool has_gpu_timing = false;
+    bool has_transfer_timing = false;
+    bool uses_tensor_core = false;
 
     StageMeter& set_domain(std::string domain) {
         memoryDomain = std::move(domain);
@@ -123,6 +136,68 @@ struct StageMeter {
         wait_us += us;
         wait_calls += 1;
     }
+
+    void record_gpu_launch(double launch_us, double kernel_us, double sync_us = 0.0, uint64_t logical_bytes = 0, uint64_t flops = 0, bool tensor_core = false) {
+        has_gpu_timing = true;
+        host_launch_us += launch_us;
+        gpu_kernel_us += kernel_us;
+        sync_wait_us += sync_us;
+        compute_us += launch_us + kernel_us + sync_us;
+        bytes_total += logical_bytes;
+        flops_total += flops;
+        uses_tensor_core = uses_tensor_core || tensor_core;
+        work_calls += 1;
+    }
+
+    void record_transfer(double total_transfer_us, double exposed_us, uint64_t transfer_bytes = 0) {
+        has_transfer_timing = true;
+        transfer_us += total_transfer_us;
+        exposed_transfer_us += exposed_us;
+        bytes_total += transfer_bytes;
+    }
+
+#ifdef MOUSETRAP_ENABLE_CUDA
+    struct CudaEventScope {
+        StageMeter* m;
+        cudaStream_t stream;
+        bool active;
+        uint64_t bytes;
+        uint64_t flops;
+        bool tensor_core;
+        Clock::time_point host_t0;
+        cudaEvent_t ev_start = nullptr;
+        cudaEvent_t ev_stop = nullptr;
+        CudaEventScope(StageMeter* meter, cudaStream_t s, bool enabled = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false)
+            : m(meter), stream(s), active(enabled), bytes(logical_bytes), flops(op_flops), tensor_core(tc),
+              host_t0(enabled ? Clock::now() : Clock::time_point{}) {
+            if (active) {
+                cudaEventCreate(&ev_start);
+                cudaEventCreate(&ev_stop);
+                cudaEventRecord(ev_start, stream);
+            }
+        }
+        ~CudaEventScope() {
+            if (active) {
+                double launch_us = us_since(host_t0, Clock::now());
+                cudaEventRecord(ev_stop, stream);
+                auto sync_t0 = Clock::now();
+                cudaEventSynchronize(ev_stop);
+                double sync_us = us_since(sync_t0, Clock::now());
+                float gpu_ms = 0.0f;
+                cudaEventElapsedTime(&gpu_ms, ev_start, ev_stop);
+                cudaEventDestroy(ev_start);
+                cudaEventDestroy(ev_stop);
+                m->record_gpu_launch(launch_us, static_cast<double>(gpu_ms) * 1000.0, sync_us, bytes, flops, tensor_core);
+            }
+        }
+        CudaEventScope(const CudaEventScope&) = delete;
+        CudaEventScope& operator=(const CudaEventScope&) = delete;
+    };
+
+    CudaEventScope cuda_scope(cudaStream_t s = nullptr, bool active = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false) {
+        return CudaEventScope(this, s, active, logical_bytes, op_flops, tc);
+    }
+#endif
 };
 
 struct RunSnapshot {
@@ -194,7 +269,17 @@ public:
                     escape_json(st.thread).c_str(),
                     c_us);
                 if (st.has_wait) std::fprintf(out, ", \"waitUs\": %.3f", w_us);
+                if (st.has_gpu_timing) {
+                    std::fprintf(out, ", \"hostLaunchUs\": %.3f, \"gpuKernelUs\": %.3f, \"syncWaitUs\": %.3f",
+                        st.host_launch_us * inv, st.gpu_kernel_us * inv, st.sync_wait_us * inv);
+                }
+                if (st.has_transfer_timing) {
+                    std::fprintf(out, ", \"transferUs\": %.3f, \"exposedTransferUs\": %.3f",
+                        st.transfer_us * inv, st.exposed_transfer_us * inv);
+                }
                 if (st.bytes_total > 0) std::fprintf(out, ", \"bytesPerIter\": %.0f", b_per_iter);
+                if (st.flops_total > 0) std::fprintf(out, ", \"flopsPerIter\": %.0f", static_cast<double>(st.flops_total) * inv);
+                if (st.uses_tensor_core) std::fprintf(out, ", \"usesTensorCore\": true");
                 if (st.bar_bytes_total > 0) std::fprintf(out, ", \"barBytesPerIter\": %.0f", bar_per_iter);
                 if (st.memoryDomain != "host-dram") {
                     std::fprintf(out, ", \"memoryDomain\": \"%s\"", escape_json(st.memoryDomain).c_str());

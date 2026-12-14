@@ -200,10 +200,73 @@ export function formatCudaMarkdown(report) {
     for (const u of uniqueUnc) out.push(`- ${u}`);
     out.push('');
   }
+  if (report.ncu) {
+    out.push(formatNcuMarkdown({ ...report.ncu, sourceFile: `${report.sourceFile} + ncu` }));
+  }
+  if (report.nsys) {
+    out.push(formatNsysMarkdown({ ...report.nsys, sourceFile: `${report.sourceFile} + nsys` }));
+  }
+  return out.join('\n');
+}
+
+export function formatNcuMarkdown(report) {
+  const out = [];
+  out.push(`# MouseTrap Nsight Compute (ncu) Analysis: \`${report.sourceFile}\``);
+  out.push(`- **Kernels**: ${(report.kernels || []).length} | **Total GPU Duration**: ${report.totalDurationUs ?? 0} us`);
+  out.push('');
+  out.push('| Kernel | Duration | SM % | DRAM % | Tensor % | L1/L2 Hit | Sectors/Req | Ach. Occ | Top Stall | Verdict |');
+  out.push('|---|---:|---:|---:|---:|---|---:|---:|---|---|');
+  for (const k of (report.kernels || []).slice(0, 20)) {
+    const l12 = `${k.l1HitPct != null ? `${k.l1HitPct}%` : '-'} / ${k.l2HitPct != null ? `${k.l2HitPct}%` : '-'}`;
+    const stall = k.topStall ? `${k.topStall.reason} (${k.topStall.value})` : '-';
+    const ptxTag = k.staticPtx ? ` [${k.staticPtx.kernelProfile}]` : '';
+    out.push(
+      `| \`${k.shortName || k.kernelName}\`${ptxTag} | ${k.durationUs ?? '-'} us | ${k.smThroughputPct ?? '-'}% | ${k.dramThroughputPct ?? '-'}% | ${k.tensorPipePct ?? '-'}% | ${l12} | ${k.globalLdSectorsPerReq ?? '-'} | ${k.achievedOccupancyPct ?? '-'}% | ${stall} | **${k.verdict}** |`
+    );
+  }
+  out.push('');
+  const withFindings = (report.kernels || []).filter(k => (k.findings || []).length > 0);
+  if (withFindings.length > 0) {
+    out.push('### Hardware Counter Findings');
+    for (const k of withFindings.slice(0, 12)) {
+      for (const f of k.findings) out.push(`- \`${k.shortName || k.kernelName}\`: ${f}`);
+    }
+    out.push('');
+  }
+  return out.join('\n');
+}
+
+export function formatNsysMarkdown(report) {
+  const out = [];
+  const a = report.apiSummary || {};
+  const k = report.kernelSummary || {};
+  const m = report.memSummary || {};
+  out.push(`# MouseTrap Nsight Systems (nsys) Timeline Analysis: \`${report.sourceFile}\``);
+  out.push(`- **Verdict**: **${report.verdict}**`);
+  out.push(`- **Action**: ${report.action}`);
+  out.push(`- **CUDA API**: total ${a.totalApiUs ?? 0} us (sync ${a.syncApiUs ?? 0} us [${a.syncShareOfApiPct ?? 0}%], launch ${a.launchApiUs ?? 0} us [${a.launchShareOfApiPct ?? 0}%], graph rebuild ${a.graphRebuildUs ?? 0} us)`);
+  out.push(`- **GPU Kernels**: total ${k.totalGpuKernelUs ?? 0} us across ${k.totalKernelInstances ?? 0} launches (avg ${k.avgKernelUs ?? '-'} us/kernel)`);
+  out.push(`- **GPU Transfers**: H2D ${m.h2dUs ?? 0} us, D2H ${m.d2hUs ?? 0} us, P2P ${m.p2pUs ?? 0} us, D2D ${m.d2dUs ?? 0} us (cross-bus ${m.transferShareOfGpuPct ?? 0}% of GPU time)`);
+  out.push('');
+  if ((report.findings || []).length > 0) {
+    out.push('### Timeline Findings');
+    for (const f of report.findings) out.push(`- ${f}`);
+    out.push('');
+  }
+  if ((k.topKernels || []).length > 0) {
+    out.push('| Top Kernel | Total Time | Launches | Avg Time |');
+    out.push('|---|---:|---:|---:|');
+    for (const tk of k.topKernels) {
+      out.push(`| \`${tk.shortName || tk.name}\` | ${tk.totalUs} us | ${tk.count} | ${tk.avgUs} us |`);
+    }
+    out.push('');
+  }
   return out.join('\n');
 }
 
 export function formatFullReportMarkdown(report) {
+  if (report.mode === 'ncu') return formatNcuMarkdown(report);
+  if (report.mode === 'nsys') return formatNsysMarkdown(report);
   if (report.mode === 'cuda') return formatCudaMarkdown(report);
   if (report.mode === 'static') return formatStaticMarkdown(report);
   const out = [];
