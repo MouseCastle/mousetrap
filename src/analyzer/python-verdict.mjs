@@ -158,10 +158,15 @@ export function diagnosePython({
   probeRuns = null
 }) {
   const candidates = lutResult?.candidates || [];
+  const lutFiles = lutResult?.loadedFiles || [];
+  const lutRuleCount = lutResult?.ruleCount ?? 0;
   const uncertainty = [];
 
   if (scanResult?.parser === 'js-fallback') {
     uncertainty.push('Python interpreter was not found on PATH; used lightweight JS fallback scanner (pass --python <path> for full Python AST precision).');
+  }
+  if (sourcePath && lutRuleCount === 0) {
+    uncertainty.push('No project LUT file loaded (checked `--lut` and `.mousetrap.lut.json`). Core engine has zero hardcoded library rules; run `node src/cli.mjs init-lut` (see `docs/LUT_GUIDE.md`) to configure project-specific rules.');
   }
   if (cpuProf?.profiler === 'cprofile') {
     uncertainty.push('Stdlib `cProfile` adds deterministic per-call overhead on tight pure-Python loops; use `--scalene` or `--pyspy` for low-overhead production sampling.');
@@ -195,6 +200,8 @@ export function diagnosePython({
         pythonVersion: scanResult?.pythonVersion || null,
         importedLibs: scanResult?.importedLibs || [],
         functionCount: scanResult?.functions?.length || 0,
+        lutFiles,
+        lutRuleCount,
         staticCandidateCount: staticFindings.length,
         confirmedHotCount: 0,
         coldGuardedCount: 0
@@ -577,6 +584,8 @@ export function diagnosePython({
       pythonVersion: scanResult?.pythonVersion || null,
       importedLibs: scanResult?.importedLibs || [],
       functionCount: scanResult?.functions?.length || 0,
+      lutFiles,
+      lutRuleCount,
       staticCandidateCount: candidates.length,
       confirmedHotCount: priorities.length,
       coldGuardedCount: wastedEffortWarnings.length,

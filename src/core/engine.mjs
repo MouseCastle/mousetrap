@@ -23,6 +23,7 @@ import {
   scanPythonFile,
   resolvePythonInterpreter,
   matchPythonLut,
+  loadLutRules,
   analyzeKinetoTraceFile,
   isKinetoTraceObject,
   analyzeDynamoLogFile,
@@ -88,6 +89,7 @@ export function runAnalysis({
   pyspyPath = null,
   cprofilePath = null,
   profileCpu = false,
+  lutPaths = [],
   pythonBin = '',
   profiler = 'auto',
   staticOnly = false,
@@ -181,7 +183,8 @@ export function runAnalysis({
   //   - Otherwise: if script imports `mousetrap_probe`, run it to collect stage metrics; else static scan.
   if (isPythonSource(absSource)) {
     const scanResult = scanPythonFile({ sourcePath: absSource, pythonBin });
-    const lutResult = matchPythonLut(scanResult);
+    const loadedLut = loadLutRules({ lutPaths, sourcePath: absSource, autoDiscover: true });
+    const lutResult = matchPythonLut(scanResult, loadedLut);
 
     if (kinetoPath || dynamoLogPath || scalenePath || pyspyPath || cprofilePath || profileCpu) {
       const kineto = kinetoPath ? analyzeKinetoTraceFile({ tracePath: path.resolve(kinetoPath) }) : null;

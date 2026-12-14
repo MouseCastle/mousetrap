@@ -1,0 +1,343 @@
+{
+  "schema": "mousetrap-lut/1",
+  "name": "pytorch-starter",
+  "description": "Optional PyTorch/DL starter LUT template. Copy into your project as .mousetrap.lut.json or pass via --lut and customize for your stack.",
+  "rules": [
+    {
+      "id": "torch.tensor.item",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "high",
+      "domain": "device-gpu",
+      "domainTransition": "device->host",
+      "effect": "sync",
+      "requireLibs": ["torch", "torchvision", "torchaudio", "transformers", "timm", "diffusers", "accelerate", "lightning", "pytorch_lightning", "vllm", "peft"],
+      "requireClassBases": ["Module", "LightningModule", "PreTrainedModel"],
+      "match": {
+        "nodeType": "call",
+        "attrIn": ["item"],
+        "argCount": 0,
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["cudaStreamSynchronize", "cudaDeviceSynchronize", "aten::_local_scalar_dense"],
+      "explanation": "`.item()` transfers a scalar from GPU to CPU and forces an implicit `cudaStreamSynchronize` host stall.",
+      "fixPattern": "Accumulate loss/metrics as GPU tensors inside the loop and call `.item()` once outside the loop (or every N steps)."
+    },
+    {
+      "id": "torch.tensor.tolist",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "high",
+      "domain": "device-gpu",
+      "domainTransition": "device->host",
+      "effect": "sync",
+      "requireLibs": ["torch", "torchvision", "torchaudio", "transformers", "timm", "diffusers", "accelerate", "lightning", "pytorch_lightning", "vllm"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "attrIn": ["tolist"],
+        "argCount": 0,
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["cudaStreamSynchronize", "Memcpy DtoH"],
+      "explanation": "`.tolist()` copies tensor data back to host Python objects, forcing a blocking D2H transfer and sync.",
+      "fixPattern": "Keep computations in vectorized tensor form and defer `.tolist()` until the end of the batch/epoch."
+    },
+    {
+      "id": "torch.tensor.cpu_or_numpy",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "high",
+      "domain": "device-gpu",
+      "domainTransition": "device->host",
+      "effect": "sync",
+      "requireLibs": ["torch", "torchvision", "torchaudio", "transformers", "timm", "diffusers", "accelerate", "lightning", "pytorch_lightning", "vllm"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "attrIn": ["cpu", "numpy"],
+        "argCount": 0,
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["cudaStreamSynchronize", "Memcpy DtoH", "aten::_to_copy"],
+      "explanation": "`.cpu()` / `.numpy()` inside a hot loop or `forward()` stalls the GPU pipeline on synchronous D2H copy.",
+      "fixPattern": "Keep intermediate tensors on GPU or copy asynchronously into pinned host buffers (`non_blocking=True`) outside hot steps."
+    },
+    {
+      "id": "torch.nonzero_or_unique",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "sync",
+      "match": {
+        "nodeType": "call",
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] },
+        "anyOf": [
+          { "resolvedCalleeRegex": "^torch\\.(?:nonzero|unique|unique_consecutive)$" },
+          { "wildcardCalleeIn": { "lib": "torch", "names": ["nonzero", "unique", "unique_consecutive"] } },
+          { "attrIn": ["nonzero"] }
+        ]
+      },
+      "requireLibs": ["torch"],
+      "confirmedBy": ["cudaStreamSynchronize", "aten::nonzero", "aten::_unique"],
+      "explanation": "`torch.nonzero()` / `torch.unique()` has data-dependent output shape, forcing host-GPU synchronization.",
+      "fixPattern": "Replace dynamic-shape `nonzero()` with fixed-shape masked ops (`torch.where(cond, a, b)`) where possible."
+    },
+    {
+      "id": "torch.cuda.synchronize",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "sync",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "anyOf": [
+          { "resolvedCalleeIn": ["torch.cuda.synchronize"] },
+          { "attrIn": ["synchronize"], "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] } }
+        ]
+      },
+      "confirmedBy": ["cudaDeviceSynchronize", "cudaStreamSynchronize", "cudaEventSynchronize"],
+      "explanation": "Explicit `synchronize()` inside a loop serializes host dispatch and GPU execution.",
+      "fixPattern": "Remove per-iteration `synchronize()` calls; record CUDA events asynchronously and sync once after the measured window."
+    },
+    {
+      "id": "torch.boolean_mask_index",
+      "lib": "torch",
+      "trait": "IMPLICIT_GPU_SYNC",
+      "severity": "medium",
+      "domain": "device-gpu",
+      "effect": "sync",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "subscript",
+        "sliceKind": "compare_mask",
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["cudaStreamSynchronize", "aten::nonzero", "aten::index"],
+      "explanation": "Boolean mask indexing (`tensor[tensor > 0]`) internally calls `nonzero()` with dynamic output length, causing implicit GPU sync.",
+      "fixPattern": "Use fixed-shape `torch.where(mask, tensor, fill_value)` or pre-masked reductions to keep shapes static and async."
+    },
+    {
+      "id": "torch.to_blocking_h2d",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "high",
+      "domain": "host-py",
+      "domainTransition": "host->device",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch", "torchvision", "transformers", "timm", "diffusers", "accelerate", "lightning", "pytorch_lightning", "vllm"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] },
+        "kwargNotEquals": { "non_blocking": "true" },
+        "anyOf": [
+          { "attrIn": ["cuda"] },
+          { "attrIn": ["to"], "arg0OrKwargRegex": { "kwarg": "device", "pattern": "cuda|gpu|device" } }
+        ]
+      },
+      "confirmedBy": ["Memcpy HtoD", "cudaMemcpy", "aten::_to_copy"],
+      "explanation": "`.to(device)` / `.cuda()` without `non_blocking=True` blocks host execution on synchronous/pageable H2D transfer.",
+      "fixPattern": "Use `DataLoader(..., pin_memory=True)` paired with `.to(device, non_blocking=True)` to overlap H2D copy with GPU compute."
+    },
+    {
+      "id": "torch.eval_without_no_grad",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "minLoopDepth": 1,
+        "ownerCalledMethodInFunc": "eval",
+        "funcNotCallingMethod": "backward",
+        "notInContexts": ["no_grad", "inference_mode", "set_grad_enabled(False)"]
+      },
+      "confirmedBy": ["aten::empty", "cudaMalloc"],
+      "explanation": "Model inference loop after `.eval()` runs without `torch.no_grad()` or `torch.inference_mode()`, building unneeded autograd graphs and wasting VRAM/compute.",
+      "fixPattern": "Wrap the evaluation loop in `with torch.inference_mode():` (or `@torch.inference_mode()` / `with torch.no_grad():`)."
+    },
+    {
+      "id": "torch.loss_graph_retention",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "match": {
+        "minLoopDepth": 1,
+        "posArg0CalledMethodInFunc": "backward",
+        "anyOf": [
+          { "nodeType": "aug_assign", "attrIn": ["+="] },
+          { "nodeType": "call", "attrIn": ["append"], "argCount": 1 }
+        ]
+      },
+      "confirmedBy": ["cudaMalloc"],
+      "explanation": "Accumulating a backward-tracked loss tensor directly (`+= loss` / `.append(loss)`) inside a loop retains the entire autograd graph across steps, causing OOM and allocator thrash.",
+      "fixPattern": "Detach before accumulating (`total_loss += loss.detach()`) and call `.item()` only outside the inner loop."
+    },
+    {
+      "id": "torch.contiguous_in_hot",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "medium",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "attrIn": ["contiguous"],
+        "argCount": 0,
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["aten::copy_", "aten::contiguous"],
+      "explanation": "`.contiguous()` allocates a fresh tensor and executes a full device memory copy whenever input is non-contiguous.",
+      "fixPattern": "Prefer `.reshape()` or keep tensors in native memory layout (`channels_last` / contiguous once before the loop)."
+    },
+    {
+      "id": "torch.clone_in_hot",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "medium",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "attrIn": ["clone"],
+        "argCount": 0,
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
+      },
+      "confirmedBy": ["aten::clone", "aten::copy_"],
+      "explanation": "`.clone()` triggers full VRAM allocation and D2D copy on every iteration.",
+      "fixPattern": "Eliminate defensive `.clone()` calls unless required by autograd in-place version checks."
+    },
+    {
+      "id": "torch.tensor_copy_ctor",
+      "lib": "torch",
+      "trait": "HIDDEN_COPY_LAYOUT",
+      "severity": "medium",
+      "domain": "host-py",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] },
+        "anyOf": [
+          { "resolvedCalleeIn": ["torch.tensor"] },
+          { "wildcardCalleeIn": { "lib": "torch", "names": ["tensor"] } }
+        ]
+      },
+      "confirmedBy": ["aten::copy_", "Memcpy HtoD"],
+      "explanation": "`torch.tensor(...)` always allocates and copies data from Python/NumPy/Tensor input inside the hot loop.",
+      "fixPattern": "Use `torch.as_tensor()` / `torch.from_numpy()` (zero-copy view) or hoist constant tensor creation out of the loop."
+    },
+    {
+      "id": "torch.cat_stack_in_loop",
+      "lib": "torch",
+      "trait": "LOOP_ALLOC_DISPATCH",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "minLoopDepth": 1,
+        "anyOf": [
+          { "resolvedCalleeRegex": "^torch\\.(?:cat|concat|concatenate|stack)$" },
+          { "wildcardCalleeIn": { "lib": "torch", "names": ["cat", "concat", "concatenate", "stack"] } }
+        ]
+      },
+      "confirmedBy": ["cudaLaunchKernel", "aten::cat", "aten::stack"],
+      "explanation": "Calling `torch.cat` / `torch.stack` inside a loop causes O(N^2) reallocation/copy traffic and repeated small kernel launches.",
+      "fixPattern": "Collect tensors in a Python list and call `torch.cat`/`torch.stack` once after the loop, or write into a pre-allocated buffer."
+    },
+    {
+      "id": "torch.alloc_in_loop",
+      "lib": "torch",
+      "trait": "LOOP_ALLOC_DISPATCH",
+      "severity": "medium",
+      "domain": "device-gpu",
+      "effect": "alloc_copy",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "minLoopDepth": 1,
+        "anyOf": [
+          { "resolvedCalleeRegex": "^torch\\.(?:zeros|ones|empty|full|randn|rand|arange|linspace)$" },
+          { "wildcardCalleeIn": { "lib": "torch", "names": ["zeros", "ones", "empty", "full", "randn", "rand", "arange", "linspace"] } }
+        ]
+      },
+      "confirmedBy": ["cudaLaunchKernel", "cudaMalloc", "aten::empty", "aten::zeros"],
+      "explanation": "Allocating fresh tensors (`torch.zeros`/`empty`/`arange`) inside a loop adds allocator and tiny-kernel launch overhead.",
+      "fixPattern": "Pre-allocate reusable scratch buffers outside the loop and reset with `.zero_()` / in-place ops (or capture in a CUDA Graph)."
+    },
+    {
+      "id": "torch.compile.branch_tensor_cond",
+      "lib": "torch",
+      "trait": "GRAPH_BREAK_BLOCKER",
+      "severity": "high",
+      "domain": "device-gpu",
+      "effect": "sync",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "inMethodNames": ["forward"],
+        "inBranch": true,
+        "attrIn": ["sum", "any", "all", "mean", "max", "min", "item", "numel"]
+      },
+      "confirmedBy": ["graph_break", "cudaStreamSynchronize"],
+      "explanation": "Data-dependent tensor condition inside `if`/`while` in `forward()` causes a `torch.compile` graph break and implicit sync.",
+      "fixPattern": "Rewrite branchless using `torch.where(cond, true_branch, false_branch)` or `torch.cond` to keep a single compiled graph."
+    },
+    {
+      "id": "torch.compile.print_or_log_in_forward",
+      "lib": "torch",
+      "trait": "GRAPH_BREAK_BLOCKER",
+      "severity": "medium",
+      "domain": "host-py",
+      "effect": "sync",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "inMethodNames": ["forward"],
+        "anyOf": [
+          { "resolvedCalleeIn": ["print"] },
+          { "resolvedCalleeRegex": "^logging\\." }
+        ]
+      },
+      "confirmedBy": ["graph_break"],
+      "explanation": "`print()` / `logging.*` inside `forward()` triggers a `torch._dynamo` graph break and host I/O overhead.",
+      "fixPattern": "Remove `print()`/`logging` from `forward()` or guard with `if not torch.compiler.is_compiling():`."
+    },
+    {
+      "id": "torch.compile.numpy_in_forward",
+      "lib": "torch",
+      "trait": "GRAPH_BREAK_BLOCKER",
+      "severity": "high",
+      "domain": "host-native",
+      "effect": "sync",
+      "requireLibs": ["torch"],
+      "requireClassBases": ["Module", "LightningModule"],
+      "match": {
+        "nodeType": "call",
+        "inMethodNames": ["forward"],
+        "resolvedCalleeRegex": "^numpy\\."
+      },
+      "confirmedBy": ["graph_break", "cudaStreamSynchronize"],
+      "explanation": "Calling NumPy ops inside `nn.Module.forward()` breaks `torch.compile` fusion and forces CPU fallback.",
+      "fixPattern": "Replace NumPy operations inside `forward()` with equivalent `torch.*` tensor ops."
+    }
+  ]
+}

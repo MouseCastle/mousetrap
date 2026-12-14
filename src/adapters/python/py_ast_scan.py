@@ -1,32 +1,23 @@
 #!/usr/bin/env python3
 """
-mousetrap · Zero-Dependency Cross-Platform Python AST Scanner
-Uses Python's built-in `ast` module to extract import aliases, wildcard imports,
-class inheritance, function/method spans, no_grad/inference_mode context,
-loop depths, call sites, boolean-mask subscripts, scalar index loops,
-and data-dependent branch conditions as JSON.
+mousetrap · Zero-Dependency Cross-Platform Library-Agnostic Python AST Scanner
+Uses Python's built-in `ast` module to extract purely structural Python facts:
+  - imports, imported top-level modules, wildcard imports
+  - classes and base classes
+  - function/method spans, decorators, enclosing class bases
+  - per-function method calls by receiver variable (for contextual rules)
+  - call sites (resolved callee, attr, owner, kwargs, args, loopDepth, inBranch, activeWith)
+  - subscript sites (owner, attr, sliceKind: compare_mask | subscript, loopDepth)
+  - for-loop sites (iter callee, isRangeLen, hasSubscriptArith)
+  - augmented assignment sites inside loops (op, target, value, loopDepth)
+
+Contains ZERO hardcoded third-party library names; all library/project rules live
+in external declarative LUT JSON files (`mousetrap-lut/1`).
 Works identically on Windows, Linux, and macOS (UTF-8 enforced).
 """
 import ast
 import json
 import sys
-
-
-TORCH_MODULE_BASES = {
-    "Module",
-    "LightningModule",
-    "PreTrainedModel",
-    "ModelMixin",
-    "ScriptModule",
-}
-
-NO_GRAD_NAMES = {
-    "no_grad",
-    "inference_mode",
-    "torch.no_grad",
-    "torch.inference_mode",
-    "torch.autograd.no_grad",
-}
 
 
 def literal_preview(node):
@@ -63,21 +54,16 @@ def resolve_callee(raw, imports):
     return raw
 
 
-def is_no_grad_expr(expr, imports):
+def with_expr_name(expr, imports):
     if isinstance(expr, ast.Call):
         raw = dotted_name(expr.func) or ""
         resolved = resolve_callee(raw, imports)
-        if raw in NO_GRAD_NAMES or resolved in NO_GRAD_NAMES:
-            return True
-        if raw.endswith(".no_grad") or raw.endswith(".inference_mode"):
-            return True
-        if resolved.endswith("set_grad_enabled") and expr.args:
-            if isinstance(expr.args[0], ast.Constant) and expr.args[0].value is False:
-                return True
-        return False
+        # Preserve bool arg preview when present (e.g. set_grad_enabled(False))
+        if expr.args and isinstance(expr.args[0], ast.Constant) and isinstance(expr.args[0].value, bool):
+            return f"{resolved or raw}({expr.args[0].value})"
+        return resolved or raw
     raw = dotted_name(expr) or ""
-    resolved = resolve_callee(raw, imports)
-    return raw in NO_GRAD_NAMES or resolved in NO_GRAD_NAMES
+    return resolve_callee(raw, imports) or raw
 
 
 def is_range_len_call(node):
@@ -98,7 +84,6 @@ def has_subscript_arithmetic(stmts, loop_var):
     """Return True if loop body performs arithmetic on subscripted elements indexed by loop_var."""
     if not loop_var:
         return False
-    found_arith_sub = False
 
     def uses_loop_var_subscript(node):
         for child in ast.walk(node):
@@ -112,15 +97,38 @@ def has_subscript_arithmetic(stmts, loop_var):
         for child in ast.walk(st):
             if isinstance(child, ast.AugAssign) and isinstance(child.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Pow)):
                 if uses_loop_var_subscript(child.value) or uses_loop_var_subscript(child.target):
-                    found_arith_sub = True
-                    break
+                    return True
             elif isinstance(child, ast.BinOp) and isinstance(child.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Pow)):
                 if uses_loop_var_subscript(child.left) or uses_loop_var_subscript(child.right):
-                    found_arith_sub = True
-                    break
-        if found_arith_sub:
-            break
-    return found_arith_sub
+                    return True
+    return False
+
+
+def collect_func_receiver_methods(node):
+    """Map receiver variable name -> sorted list of zero/any-arg method attrs called on it in this function."""
+    methods_by_owner = {}
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
+            owner = dotted_name(child.func.value)
+            if owner:
+                methods_by_owner.setdefault(owner, set()).add(child.func.attr)
+    return {k: sorted(v) for k, v in methods_by_owner.items()}
+
+
+def aug_op_name(op):
+    mapping = {
+        ast.Add: "+=",
+        ast.Sub: "-=",
+        ast.Mult: "*=",
+        ast.Div: "/=",
+        ast.FloorDiv: "//=",
+        ast.Mod: "%=",
+        ast.Pow: "**=",
+    }
+    for cls, sym in mapping.items():
+        if isinstance(op, cls):
+            return sym
+    return type(op).__name__
 
 
 class Scanner(ast.NodeVisitor):
@@ -129,17 +137,30 @@ class Scanner(ast.NodeVisitor):
         self.imports = {}
         self.imported_libs = set()
         self.wildcard_libs = set()
-        self.has_torch_module_class = False
+        self.class_bases_all = set()
         self.functions = []
         self.sites = []
         self.class_stack = []
         self.fn_stack = []
         self.loop_depth = 0
         self.in_branch_test = False
-        self.no_grad_depth = 0
+        self.with_stack = []
 
     def _current_fn(self):
         return self.fn_stack[-1] if self.fn_stack else None
+
+    def _current_class_bases(self):
+        bases = []
+        for c in self.class_stack:
+            bases.extend(c["bases"])
+        return bases
+
+    def _active_contexts(self):
+        fn = self._current_fn()
+        ctxs = list(self.with_stack)
+        if fn and fn.get("resolvedDecorators"):
+            ctxs.extend(fn["resolvedDecorators"])
+        return ctxs
 
     def _code_at(self, lineno):
         if 1 <= lineno <= len(self.lines):
@@ -171,158 +192,44 @@ class Scanner(ast.NodeVisitor):
 
     def visit_ClassDef(self, node):
         bases = []
-        is_ml_module = False
         for b in node.bases:
             bname = dotted_name(b) or ""
             if bname:
+                resolved = resolve_callee(bname, self.imports)
                 bases.append(bname)
-                tail = bname.split(".")[-1]
-                if tail in TORCH_MODULE_BASES:
-                    is_ml_module = True
-                    self.has_torch_module_class = True
-        self.class_stack.append({"name": node.name, "bases": bases, "isMlModule": is_ml_module})
+                if resolved and resolved != bname:
+                    bases.append(resolved)
+                self.class_bases_all.add(bname)
+                self.class_bases_all.add(bname.split(".")[-1])
+                if resolved:
+                    self.class_bases_all.add(resolved)
+        self.class_stack.append({"name": node.name, "bases": bases})
         self.generic_visit(node)
         self.class_stack.pop()
-
-    def _analyze_fn_patterns(self, node, fn_info, has_no_grad_decorator):
-        """Detect AST-exact beginner PyTorch traps inside a single function body:
-        1. `model.eval()` followed by a loop calling `model(...)` without `no_grad`/`inference_mode`.
-        2. `<loss>.backward()` in same function + loop accumulating `<loss>` (`+= loss` or `.append(loss)`) without `.detach()`/`.item()`.
-        """
-        eval_models = set()
-        eval_line = None
-        backward_vars = set()
-
-        for child in ast.walk(node):
-            if isinstance(child, ast.Call) and isinstance(child.func, ast.Attribute):
-                if child.func.attr == "eval" and len(child.args) == 0:
-                    owner = dotted_name(child.func.value)
-                    if owner:
-                        eval_models.add(owner)
-                        if eval_line is None:
-                            eval_line = child.lineno
-                elif child.func.attr == "backward":
-                    owner = dotted_name(child.func.value)
-                    if owner:
-                        backward_vars.add(owner)
-
-        if not eval_models and not backward_vars:
-            return
-
-        # Walk statements tracking with-no_grad depth and loop depth locally
-        def walk_block(stmts, l_depth, ng_depth):
-            for st in stmts:
-                if isinstance(st, (ast.With, ast.AsyncWith)):
-                    enters_ng = any(is_no_grad_expr(it.context_expr, self.imports) for it in st.items)
-                    walk_block(st.body, l_depth, ng_depth + (1 if enters_ng else 0))
-                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
-                    walk_block(st.body, l_depth + 1, ng_depth)
-                    walk_block(st.orelse, l_depth, ng_depth)
-                elif isinstance(st, ast.If):
-                    walk_block(st.body, l_depth, ng_depth)
-                    walk_block(st.orelse, l_depth, ng_depth)
-                elif isinstance(st, ast.Try):
-                    walk_block(st.body, l_depth, ng_depth)
-                    for h in st.handlers:
-                        walk_block(h.body, l_depth, ng_depth)
-                    walk_block(st.orelse, l_depth, ng_depth)
-                    walk_block(st.finalbody, l_depth, ng_depth)
-                else:
-                    if l_depth >= 1 and ng_depth == 0 and eval_models and not backward_vars:
-                        for sub in ast.walk(st):
-                            if isinstance(sub, ast.Call):
-                                callee = dotted_name(sub.func) or ""
-                                if callee in eval_models:
-                                    self.sites.append({
-                                        "nodeType": "eval_without_nograd",
-                                        "line": sub.lineno,
-                                        "endLine": getattr(sub, "end_lineno", sub.lineno),
-                                        "func": fn_info["qualname"],
-                                        "inForward": bool(fn_info["isForward"]),
-                                        "loopDepth": l_depth,
-                                        "inBranch": False,
-                                        "inNoGrad": False,
-                                        "rawCallee": f"{callee}()",
-                                        "resolvedCallee": f"torch.eval_no_grad.{callee}",
-                                        "attr": "eval_without_nograd",
-                                        "keywords": {},
-                                        "posArg0": None,
-                                        "argCount": len(sub.args),
-                                        "code": self._code_at(sub.lineno),
-                                    })
-                                    break
-                    if l_depth >= 1 and backward_vars:
-                        if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add):
-                            rhs = dotted_name(st.value)
-                            if rhs in backward_vars:
-                                self.sites.append({
-                                    "nodeType": "grad_graph_retention",
-                                    "line": st.lineno,
-                                    "endLine": getattr(st, "end_lineno", st.lineno),
-                                    "func": fn_info["qualname"],
-                                    "inForward": bool(fn_info["isForward"]),
-                                    "loopDepth": l_depth,
-                                    "inBranch": False,
-                                    "inNoGrad": ng_depth > 0,
-                                    "rawCallee": f"+= {rhs}",
-                                    "resolvedCallee": f"torch.autograd.retain.{rhs}",
-                                    "attr": "grad_graph_retention",
-                                    "keywords": {},
-                                    "posArg0": rhs,
-                                    "argCount": 1,
-                                    "code": self._code_at(st.lineno),
-                                })
-                        for sub in ast.walk(st):
-                            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == "append" and len(sub.args) == 1:
-                                arg_name = dotted_name(sub.args[0])
-                                if arg_name in backward_vars:
-                                    self.sites.append({
-                                        "nodeType": "grad_graph_retention",
-                                        "line": sub.lineno,
-                                        "endLine": getattr(sub, "end_lineno", sub.lineno),
-                                        "func": fn_info["qualname"],
-                                        "inForward": bool(fn_info["isForward"]),
-                                        "loopDepth": l_depth,
-                                        "inBranch": False,
-                                        "inNoGrad": ng_depth > 0,
-                                        "rawCallee": f".append({arg_name})",
-                                        "resolvedCallee": f"torch.autograd.retain.{arg_name}",
-                                        "attr": "grad_graph_retention",
-                                        "keywords": {},
-                                        "posArg0": arg_name,
-                                        "argCount": 1,
-                                        "code": self._code_at(sub.lineno),
-                                    })
-
-        walk_block(node.body, 0, 1 if has_no_grad_decorator else 0)
 
     def _visit_func(self, node, is_async=False):
         cls_prefix = ".".join(c["name"] for c in self.class_stack)
         qualname = f"{cls_prefix}.{node.name}" if cls_prefix else node.name
         kind = "method" if self.class_stack else "func"
-        decorators = [literal_preview(d) or "" for d in node.decorator_list]
-        has_ng_dec = any(is_no_grad_expr(d, self.imports) for d in node.decorator_list)
-        in_ml_class = any(c["isMlModule"] for c in self.class_stack)
-        # Only treat `forward` (or `__call__` on an nn.Module/ML subclass) as PyTorch forward pass
-        is_forward = (node.name == "forward") or (node.name == "__call__" and in_ml_class)
+        raw_decs = [literal_preview(d) or "" for d in node.decorator_list]
+        resolved_decs = [with_expr_name(d, self.imports) for d in node.decorator_list]
+        receiver_methods = collect_func_receiver_methods(node)
         fn_info = {
             "name": node.name,
             "qualname": qualname,
             "kind": kind,
             "isAsync": is_async,
-            "isForward": is_forward,
-            "decorators": [d for d in decorators if d],
+            "className": cls_prefix or None,
+            "classBases": self._current_class_bases(),
+            "decorators": [d for d in raw_decs if d],
+            "resolvedDecorators": [d for d in resolved_decs if d],
+            "receiverMethods": receiver_methods,
             "startLine": node.lineno,
             "endLine": getattr(node, "end_lineno", node.lineno),
         }
         self.functions.append(fn_info)
         self.fn_stack.append(fn_info)
-        if has_ng_dec:
-            self.no_grad_depth += 1
-        self._analyze_fn_patterns(node, fn_info, has_ng_dec)
         self.generic_visit(node)
-        if has_ng_dec:
-            self.no_grad_depth -= 1
         self.fn_stack.pop()
 
     def visit_FunctionDef(self, node):
@@ -332,12 +239,15 @@ class Scanner(ast.NodeVisitor):
         self._visit_func(node, is_async=True)
 
     def _visit_with(self, node):
-        enters_ng = any(is_no_grad_expr(it.context_expr, self.imports) for it in node.items)
-        if enters_ng:
-            self.no_grad_depth += 1
+        pushed = []
+        for it in node.items:
+            name = with_expr_name(it.context_expr, self.imports)
+            if name:
+                self.with_stack.append(name)
+                pushed.append(name)
         self.generic_visit(node)
-        if enters_ng:
-            self.no_grad_depth -= 1
+        for _ in pushed:
+            self.with_stack.pop()
 
     def visit_With(self, node):
         self._visit_with(node)
@@ -350,42 +260,30 @@ class Scanner(ast.NodeVisitor):
         if isinstance(node, (ast.For, ast.AsyncFor)):
             iter_raw = dotted_name(node.iter.func) if isinstance(node.iter, ast.Call) else dotted_name(node.iter)
             iter_resolved = resolve_callee(iter_raw, self.imports) if iter_raw else ""
+            loop_var = node.target.id if isinstance(node.target, ast.Name) else None
+            range_len = is_range_len_call(node.iter)
+            sub_arith = range_len and has_subscript_arithmetic(node.body, loop_var)
             self.sites.append({
                 "nodeType": "for_loop",
                 "line": node.lineno,
                 "endLine": getattr(node, "end_lineno", node.lineno),
                 "func": fn["qualname"] if fn else "<module>",
-                "inForward": bool(fn["isForward"]) if fn else False,
+                "funcName": fn["name"] if fn else "<module>",
+                "classBases": fn["classBases"] if fn else [],
                 "loopDepth": self.loop_depth + 1,
                 "inBranch": False,
-                "inNoGrad": self.no_grad_depth > 0,
+                "activeContexts": self._active_contexts(),
                 "rawCallee": iter_raw or "",
                 "resolvedCallee": iter_resolved,
+                "owner": "",
                 "attr": "",
                 "keywords": {},
-                "posArg0": None,
+                "posArg0": loop_var,
                 "argCount": 0,
+                "isRangeLen": range_len,
+                "hasSubscriptArith": sub_arith,
                 "code": self._code_at(node.lineno),
             })
-            loop_var = node.target.id if isinstance(node.target, ast.Name) else None
-            if is_range_len_call(node.iter) and has_subscript_arithmetic(node.body, loop_var):
-                self.sites.append({
-                    "nodeType": "scalar_index_loop",
-                    "line": node.lineno,
-                    "endLine": getattr(node, "end_lineno", node.lineno),
-                    "func": fn["qualname"] if fn else "<module>",
-                    "inForward": bool(fn["isForward"]) if fn else False,
-                    "loopDepth": self.loop_depth + 1,
-                    "inBranch": False,
-                    "inNoGrad": self.no_grad_depth > 0,
-                    "rawCallee": "range(len(...))",
-                    "resolvedCallee": "python.scalar_index_loop",
-                    "attr": "scalar_index_loop",
-                    "keywords": {},
-                    "posArg0": loop_var,
-                    "argCount": 1,
-                    "code": self._code_at(node.lineno),
-                })
         self.loop_depth += 1
         self.generic_visit(node)
         self.loop_depth -= 1
@@ -448,10 +346,37 @@ class Scanner(ast.NodeVisitor):
         for stmt in node.orelse:
             self.visit(stmt)
 
+    def visit_AugAssign(self, node):
+        if self.loop_depth >= 1:
+            fn = self._current_fn()
+            rhs_name = dotted_name(node.value) or ""
+            lhs_name = dotted_name(node.target) or ""
+            self.sites.append({
+                "nodeType": "aug_assign",
+                "line": node.lineno,
+                "endLine": getattr(node, "end_lineno", node.lineno),
+                "func": fn["qualname"] if fn else "<module>",
+                "funcName": fn["name"] if fn else "<module>",
+                "classBases": fn["classBases"] if fn else [],
+                "loopDepth": self.loop_depth,
+                "inBranch": self.in_branch_test,
+                "activeContexts": self._active_contexts(),
+                "rawCallee": lhs_name,
+                "resolvedCallee": lhs_name,
+                "owner": lhs_name,
+                "attr": aug_op_name(node.op),
+                "keywords": {},
+                "posArg0": rhs_name or None,
+                "argCount": 1 if rhs_name else 0,
+                "code": self._code_at(node.lineno),
+            })
+        self.generic_visit(node)
+
     def visit_Call(self, node):
         fn = self._current_fn()
         raw = dotted_name(node.func) or ""
         attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        owner = dotted_name(node.func.value) if isinstance(node.func, ast.Attribute) else (raw if not attr else "")
         resolved = resolve_callee(raw, self.imports) if raw else (f".{attr}" if attr else "")
         kwargs = {}
         for kw in node.keywords:
@@ -463,12 +388,14 @@ class Scanner(ast.NodeVisitor):
             "line": node.lineno,
             "endLine": getattr(node, "end_lineno", node.lineno),
             "func": fn["qualname"] if fn else "<module>",
-            "inForward": bool(fn["isForward"]) if fn else False,
+            "funcName": fn["name"] if fn else "<module>",
+            "classBases": fn["classBases"] if fn else [],
             "loopDepth": self.loop_depth,
             "inBranch": self.in_branch_test,
-            "inNoGrad": self.no_grad_depth > 0,
+            "activeContexts": self._active_contexts(),
             "rawCallee": raw or (f".{attr}" if attr else ""),
             "resolvedCallee": resolved,
+            "owner": owner or "",
             "attr": attr,
             "keywords": kwargs,
             "posArg0": pos0,
@@ -480,25 +407,29 @@ class Scanner(ast.NodeVisitor):
     def visit_Subscript(self, node):
         fn = self._current_fn()
         sl = node.slice
-        # Flag boolean-mask indexing (x[x > 0], x[~mask], x[a & b]) — NEVER negative integer index x[-1]!
         val_name = dotted_name(node.value) or ""
+        val_attr = node.value.attr if isinstance(node.value, ast.Attribute) else ""
+        # Boolean mask slice: comparison (x[x > 0]), BoolOp (x[a and b]), or bitwise/logical invert (x[~mask])
+        # Never matches negative integer index x[-1] (UnaryOp with USub)
         is_compare_mask = isinstance(sl, (ast.Compare, ast.BoolOp)) or (
             isinstance(sl, ast.UnaryOp) and isinstance(sl.op, (ast.Invert, ast.Not))
         )
-        is_pandas_idx = val_name.endswith(".iloc") or val_name.endswith(".loc") or val_name.endswith(".iat") or val_name.endswith(".at")
-        if is_compare_mask or (is_pandas_idx and self.loop_depth >= 1):
+        if is_compare_mask or (val_attr and self.loop_depth >= 1):
             self.sites.append({
                 "nodeType": "subscript",
                 "line": node.lineno,
                 "endLine": getattr(node, "end_lineno", node.lineno),
                 "func": fn["qualname"] if fn else "<module>",
-                "inForward": bool(fn["isForward"]) if fn else False,
+                "funcName": fn["name"] if fn else "<module>",
+                "classBases": fn["classBases"] if fn else [],
                 "loopDepth": self.loop_depth,
                 "inBranch": self.in_branch_test,
-                "inNoGrad": self.no_grad_depth > 0,
+                "activeContexts": self._active_contexts(),
                 "rawCallee": val_name,
                 "resolvedCallee": resolve_callee(val_name, self.imports) if val_name else "",
-                "attr": "compare_mask" if is_compare_mask else val_name.split(".")[-1],
+                "owner": val_name,
+                "attr": val_attr,
+                "sliceKind": "compare_mask" if is_compare_mask else "index",
                 "keywords": {},
                 "posArg0": None,
                 "argCount": 0,
@@ -537,7 +468,7 @@ def main():
         "imports": scanner.imports,
         "importedLibs": sorted(scanner.imported_libs),
         "wildcardLibs": sorted(scanner.wildcard_libs),
-        "hasTorchModuleClass": scanner.has_torch_module_class,
+        "classBases": sorted(scanner.class_bases_all),
         "functions": scanner.functions,
         "sites": scanner.sites,
     }))

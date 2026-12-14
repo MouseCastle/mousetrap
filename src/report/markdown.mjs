@@ -294,6 +294,7 @@ export function formatPythonMarkdown(report) {
   out.push(
     `- **Verdict**: **${report.verdict}** (\`${report.confidence}\`)` +
     ` | **Parser**: ${s.parser || '-'}${s.pythonVersion ? ` (${s.pythonVersion})` : ''}` +
+    (s.lutRuleCount != null ? ` | **LUT**: ${s.lutRuleCount > 0 ? `${s.lutRuleCount} rules (${(s.lutFiles || []).length} file${(s.lutFiles || []).length === 1 ? '' : 's'})` : 'none (profiler/AST only)'}` : '') +
     (s.traceWallUs != null ? ` | **Trace Wall**: ${s.traceWallUs} us | **GPU Util**: ${s.gpuUtilizationPct ?? 0}% (idle gap ${s.gpuIdleGapUs ?? 0} us)` : '')
   );
   out.push(`- **Action**: ${report.action}`);

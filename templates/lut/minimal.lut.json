@@ -1,0 +1,40 @@
+{
+  "schema": "mousetrap-lut/1",
+  "name": "project-custom-lut",
+  "description": "Minimal starter LUT template. Copy to your project root as .mousetrap.lut.json and replace with your service/SDK hot-path rules.",
+  "rules": [
+    {
+      "id": "service.sync_rpc_in_loop",
+      "lib": "my_sdk",
+      "trait": "SERIAL_HOST_IO_GIL",
+      "severity": "high",
+      "domain": "host-py",
+      "effect": "sync",
+      "requireLibs": ["my_sdk"],
+      "match": {
+        "nodeType": "call",
+        "resolvedCalleeIn": ["my_sdk.fetch_item", "my_sdk.sync_rpc"],
+        "minLoopDepth": 1
+      },
+      "confirmedBy": ["python_self_time", "gpu_idle_gap"],
+      "explanation": "Synchronous per-item RPC call inside a loop serializes network latency across every element.",
+      "fixPattern": "Batch IDs before the loop and invoke `my_sdk.fetch_batch(ids)` once."
+    },
+    {
+      "id": "service.redundant_serialize_in_loop",
+      "lib": "python",
+      "trait": "SERIAL_HOST_IO_GIL",
+      "severity": "medium",
+      "domain": "serialized",
+      "effect": "alloc_copy",
+      "match": {
+        "nodeType": "call",
+        "resolvedCalleeRegex": "^(?:json\\.(?:loads|dumps)|pickle\\.(?:loads|dumps))$",
+        "minLoopDepth": 1
+      },
+      "confirmedBy": ["python_self_time", "gpu_idle_gap"],
+      "explanation": "Repeated synchronous serialization inside a loop holds the GIL and adds host CPU overhead.",
+      "fixPattern": "Pre-parse outside the hot loop, batch payloads, or switch to a native parser (`orjson`/`msgspec`)."
+    }
+  ]
+}

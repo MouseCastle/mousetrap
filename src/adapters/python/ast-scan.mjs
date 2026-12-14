@@ -106,11 +106,11 @@ export function fallbackJsPythonScan(srcText) {
   const imports = {};
   const importedLibs = new Set();
   const wildcardLibs = new Set();
-  let hasTorchModuleClass = false;
+  const classBasesAll = new Set();
   const functions = [];
   const sites = [];
 
-  const scopeStack = []; // { kind: 'class'|'func'|'loop', name, indent, isForward }
+  const scopeStack = []; // { kind: 'class'|'func'|'loop', name, indent, bases }
 
   const resolveCallee = (raw) => {
     const parts = raw.split('.');
@@ -154,29 +154,35 @@ export function fallbackJsPythonScan(srcText) {
 
     const clsM = trimmed.match(/^class\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/);
     if (clsM) {
-      const basesStr = clsM[2] || '';
-      const isMlModule = /\b(?:Module|LightningModule|PreTrainedModel|ModelMixin|ScriptModule)\b/.test(basesStr);
-      if (isMlModule) hasTorchModuleClass = true;
-      scopeStack.push({ kind: 'class', name: clsM[1], indent, isMlModule });
+      const bases = (clsM[2] || '').split(',').map(s => s.trim()).filter(Boolean);
+      for (const b of bases) {
+        classBasesAll.add(b);
+        const tail = b.split('.').pop();
+        if (tail) classBasesAll.add(tail);
+      }
+      scopeStack.push({ kind: 'class', name: clsM[1], indent, bases });
       continue;
     }
     const defM = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
     if (defM) {
       const classes = scopeStack.filter(s => s.kind === 'class');
       const qualname = classes.length ? `${classes.map(c => c.name).join('.')}.${defM[1]}` : defM[1];
-      const inMlClass = classes.some(c => c.isMlModule);
+      const classBases = classes.flatMap(c => c.bases || []);
       const fnRef = {
         name: defM[1],
         qualname,
         kind: classes.length ? 'method' : 'func',
         isAsync: trimmed.startsWith('async '),
-        isForward: defM[1] === 'forward' || (defM[1] === '__call__' && inMlClass),
+        className: classes.length ? classes.map(c => c.name).join('.') : null,
+        classBases,
         decorators: [],
+        resolvedDecorators: [],
+        receiverMethods: {},
         startLine: lineNo,
         endLine: lines.length
       };
       functions.push(fnRef);
-      scopeStack.push({ kind: 'func', name: qualname, indent, isForward: fnRef.isForward, fnRef });
+      scopeStack.push({ kind: 'func', name: qualname, funcName: defM[1], indent, classBases, fnRef });
       continue;
     }
 
@@ -194,15 +200,20 @@ export function fallbackJsPythonScan(srcText) {
           line: lineNo,
           endLine: lineNo,
           func: curFn ? curFn.name : '<module>',
-          inForward: Boolean(curFn?.isForward),
+          funcName: curFn ? curFn.funcName : '<module>',
+          classBases: curFn ? curFn.classBases : [],
           loopDepth: loopDepth + 1,
           inBranch: false,
+          activeContexts: [],
           rawCallee: '',
           resolvedCallee: '',
+          owner: '',
           attr: '',
           keywords: {},
           posArg0: null,
           argCount: 0,
+          isRangeLen: /\brange\s*\(\s*len\s*\(/.test(trimmed),
+          hasSubscriptArith: false,
           code: trimmed
         });
       }
@@ -217,6 +228,7 @@ export function fallbackJsPythonScan(srcText) {
       const argStr = m[2] || '';
       const dotIdx = raw.lastIndexOf('.');
       const attr = dotIdx >= 0 ? raw.slice(dotIdx + 1) : '';
+      const owner = dotIdx >= 0 ? raw.slice(0, dotIdx) : raw;
       const keywords = {};
       for (const kw of argStr.matchAll(/([A-Za-z_]\w*)\s*=\s*([^,]+)/g)) {
         keywords[kw[1]] = kw[2].trim().replace(/^['"]|['"]$/g, '');
@@ -228,11 +240,14 @@ export function fallbackJsPythonScan(srcText) {
         line: lineNo,
         endLine: lineNo,
         func: curFn ? curFn.name : '<module>',
-        inForward: Boolean(curFn?.isForward),
+        funcName: curFn ? curFn.funcName : '<module>',
+        classBases: curFn ? curFn.classBases : [],
         loopDepth: effLoopDepth,
         inBranch,
+        activeContexts: [],
         rawCallee: raw,
         resolvedCallee: resolveCallee(raw),
+        owner,
         attr,
         keywords,
         posArg0,
@@ -254,7 +269,7 @@ export function fallbackJsPythonScan(srcText) {
     imports,
     importedLibs: [...importedLibs].sort(),
     wildcardLibs: [...wildcardLibs].sort(),
-    hasTorchModuleClass,
+    classBases: [...classBasesAll].sort(),
     functions,
     sites
   };

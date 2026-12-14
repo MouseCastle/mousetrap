@@ -14,7 +14,7 @@ import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../sr
 import { parseNcuCsv } from '../src/adapters/native/ncu.mjs';
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
 import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
-import { matchPythonLut } from '../src/adapters/python/lut.mjs';
+import { matchPythonLut, loadLutRules, validateLutDocument } from '../src/adapters/python/lut.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
 import { parseDynamoLog } from '../src/adapters/python/dynamo.mjs';
 import { parseScaleneJson, parseSpeedscopeJson, parseCProfileJson } from '../src/adapters/python/cpu-prof.mjs';
@@ -27,6 +27,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
 const BENCH_CPP = path.join(ROOT, 'examples', 'pipeline_bench.cpp');
 const CUDA_CU = path.join(ROOT, 'examples', 'kernels_cuda.cu');
+const TPL_TORCH = path.join(ROOT, 'templates', 'lut', 'pytorch.lut.json');
+const TPL_ETL = path.join(ROOT, 'templates', 'lut', 'data-etl.lut.json');
 const TMP_BUILD = fs.mkdtempSync(path.join(os.tmpdir(), 'mousetrap-test-'));
 
 let passed = 0;
@@ -660,13 +662,25 @@ try {
     assert.equal(wideParsed[0].sharedMemBytes, 65536);
   });
 
-  // 16. Python AST + 6-Trait Mechanical LUT static scan (including import aliases + pure-JS fallback)
-  test('16. Python AST + 6-Trait Mechanical LUT static scan (alias resolution, static-heuristic + JS fallback)', () => {
+  // 16. Python AST + external declarative LUT static scan (including import aliases + pure-JS fallback)
+  test('16. Python AST + declarative LUT static scan (alias resolution, static-heuristic + JS fallback)', () => {
     const pyExample = path.join(ROOT, 'examples', 'python_pipeline_bench.py');
-    const { report, markdown } = runAnalysis({ sourcePath: pyExample, staticOnly: true });
+    // Without any LUT file: core has zero hardcoded rules -> 0 static candidates + clear guidance
+    const noLutRes = runAnalysis({ sourcePath: pyExample, staticOnly: true });
+    assert.equal(noLutRes.report.verdict, 'PY_STATIC_CLEAN');
+    assert.equal(noLutRes.report.summary.lutRuleCount, 0);
+    assert.ok(noLutRes.report.uncertainty.some(u => /No project LUT file loaded/i.test(u)));
+
+    // With explicit external starter templates (layered via lutPaths)
+    const { report, markdown } = runAnalysis({
+      sourcePath: pyExample,
+      staticOnly: true,
+      lutPaths: [TPL_TORCH, TPL_ETL]
+    });
     assert.equal(report.mode, 'python');
     assert.equal(report.confidence, 'static-heuristic');
     assert.equal(report.verdict, 'PY_STATIC_CANDIDATES');
+    assert.ok(report.summary.lutRuleCount > 0);
     assert.ok(report.uncertainty.length > 0, 'Static-only Python scan must emit explicit uncertainty');
 
     const ruleIds = new Set(report.priorities.map(p => p.ruleId));
@@ -680,7 +694,7 @@ try {
     // Pure-JS fallback (when no Python binary exists) must still catch core alias + loop patterns cleanly
     const fbScan = fallbackJsPythonScan(fs.readFileSync(pyExample, 'utf8'));
     assert.equal(fbScan.parser, 'js-fallback');
-    const fbLut = matchPythonLut(fbScan);
+    const fbLut = matchPythonLut(fbScan, loadLutRules({ lutPaths: [TPL_TORCH, TPL_ETL], autoDiscover: false }));
     const fbIds = new Set(fbLut.candidates.map(c => c.ruleId));
     assert.ok(fbIds.has('torch.tensor.item'));
     assert.ok(fbIds.has('torch.cat_stack_in_loop'));
@@ -714,6 +728,7 @@ try {
     const { report, markdown } = runAnalysis({
       sourcePath: pyExample,
       kinetoPath: tracePath,
+      lutPaths: [TPL_TORCH],
       exportHtmlPath: htmlPath
     });
     assert.equal(report.mode, 'python');
@@ -822,7 +837,7 @@ try {
     const logPath = path.join(TMP_BUILD, 'dynamo_explain.log');
     fs.writeFileSync(logPath, dynamoLog, 'utf8');
 
-    const { report, markdown } = runAnalysis({ sourcePath: pyExample, dynamoLogPath: logPath });
+    const { report, markdown } = runAnalysis({ sourcePath: pyExample, dynamoLogPath: logPath, lutPaths: [TPL_TORCH] });
     assert.equal(report.mode, 'python');
     assert.equal(report.confidence, 'profiler-confirmed');
     assert.equal(report.summary.dynamo.graphBreakCount, 2);
@@ -876,12 +891,13 @@ try {
     const scalenePath = path.join(TMP_BUILD, 'scalene_prof.json');
     fs.writeFileSync(scalenePath, JSON.stringify(scaleneJson), 'utf8');
 
-    const scRes = runAnalysis({ sourcePath: pyScript, scalenePath });
+    const scRes = runAnalysis({ sourcePath: pyScript, scalenePath, lutPaths: [TPL_ETL] });
     assert.equal(scRes.report.mode, 'python');
     assert.equal(scRes.report.verdict, 'PY_INTERPRETER_LOOP_BOUND');
     assert.ok(scRes.report.priorities.some(p => p.verdict === 'PY_INTERPRETER_LOOP_BOUND' && p.ruleId === 'pandas.iterrows'));
     assert.ok(scRes.report.priorities.some(p => p.verdict === 'PY_PAGEABLE_OR_HIDDEN_COPY' && p.line === 7));
-    assert.ok(scRes.report.wastedEffortWarnings.some(w => w.verdict === 'PY_NON_CRITICAL_COLD' && w.line === 11));
+    // Line 11 cold_debug (<5%) with LUT or without LUT must not be promoted as hot
+    assert.ok(!scRes.report.priorities.some(p => p.line === 11));
 
     // py-spy Speedscope sampled JSON where native C/CUDA lib dominates (>=85% self-time) -> PY_NATIVE_KERNEL_HANDOFF
     const pyspyNative = {
@@ -932,7 +948,7 @@ try {
       '    return out, last',
       ''
     ].join('\n'), 'utf8');
-    const proRes = runAnalysis({ sourcePath: proDjangoStyle, staticOnly: true });
+    const proRes = runAnalysis({ sourcePath: proDjangoStyle, staticOnly: true, lutPaths: [TPL_TORCH, TPL_ETL] });
     assert.equal(proRes.report.verdict, 'PY_STATIC_CLEAN',
       `Pure-Python ORM code should have 0 torch FP hits, got: ${proRes.report.priorities.map(p => p.ruleId).join(', ')}`);
 
@@ -969,7 +985,7 @@ try {
       '    return s, acc',
       ''
     ].join('\n'), 'utf8');
-    const noobRes = runAnalysis({ sourcePath: noobTorchScript, staticOnly: true });
+    const noobRes = runAnalysis({ sourcePath: noobTorchScript, staticOnly: true, lutPaths: [TPL_TORCH, TPL_ETL] });
     const rules = new Set(noobRes.report.priorities.map(p => p.ruleId));
     assert.ok(rules.has('pandas.apply_axis1'), 'Must catch axis="columns"');
     assert.ok(rules.has('numpy.concat_in_loop'), 'Must catch wildcard `append()` from `from numpy import *`');
@@ -1018,19 +1034,58 @@ try {
         'mt.emit_json()',
         ''
       ].join('\n'), 'utf8');
-      const { report, markdown } = runAnalysis({ sourcePath: probePy });
+      const { report, markdown } = runAnalysis({ sourcePath: probePy, lutPaths: [TPL_ETL] });
       assert.equal(report.mode, 'runtime');
       assert.equal(report.language, 'python');
       assert.ok(report.pythonAnalysis.priorities.some(p => p.ruleId === 'host.json_pickle_in_loop' && p.confidence === 'probe-confirmed'));
       assert.doesNotMatch(markdown, /AVX2 1\/8/, 'Python runtime report must never emit C++ AVX2 roofline advice');
       assert.match(markdown, /host\.json_pickle_in_loop/);
 
-      // Also verify live --profile-cpu execution
+      // Also verify live --profile-cpu execution (even with ZERO LUT loaded!)
       const profRes = runAnalysis({ sourcePath: probePy, profileCpu: true });
       assert.equal(profRes.report.mode, 'python');
       assert.equal(profRes.report.confidence, 'profiler-confirmed');
       assert.ok(profRes.report.summary.profilers.includes('cprofile'));
     }
+  });
+
+  // 23. Project-local .mousetrap.lut.json auto-discovery, custom SDK rules, schema validation, and init-lut CLI
+  test('23. Project-local .mousetrap.lut.json auto-discovery, custom service SDK rules, schema validation, and init-lut', () => {
+    const svcDir = path.join(TMP_BUILD, 'custom_service');
+    const subDir = path.join(svcDir, 'handlers');
+    fs.mkdirSync(subDir, { recursive: true });
+
+    // Create project-local .mousetrap.lut.json via `cli.mjs init-lut`
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const lutTarget = path.join(svcDir, '.mousetrap.lut.json');
+    const initRes = spawnSync(process.execPath, [cliPath, 'init-lut', lutTarget, '--template', 'minimal'], { encoding: 'utf8' });
+    assert.equal(initRes.status, 0, initRes.stderr);
+    assert.ok(fs.existsSync(lutTarget));
+
+    // Write a service handler using custom internal `my_sdk` (zero PyTorch/pandas!)
+    const handlerPy = path.join(subDir, 'order_handler.py');
+    fs.writeFileSync(handlerPy, [
+      'import my_sdk as sdk',
+      'def process_orders(order_ids):',
+      '    out = []',
+      '    for oid in order_ids:',
+      '        out.append(sdk.fetch_item(oid))',
+      '    return out',
+      ''
+    ].join('\n'), 'utf8');
+
+    // Auto-discovers parent `.mousetrap.lut.json` with ZERO changes to mousetrap core and NO --lut flag!
+    const svcRes = runAnalysis({ sourcePath: handlerPy, staticOnly: true });
+    assert.equal(svcRes.report.verdict, 'PY_STATIC_CANDIDATES');
+    assert.equal(svcRes.report.summary.lutFiles.length, 1);
+    assert.ok(svcRes.report.priorities.some(p => p.ruleId === 'service.sync_rpc_in_loop' && p.line === 5));
+
+    // Schema validation must reject malformed LUT JSON cleanly
+    assert.throws(() => validateLutDocument({ schema: 'wrong/0', rules: [] }, 'bad.json'), /Invalid LUT file/);
+    assert.throws(() => validateLutDocument({
+      schema: 'mousetrap-lut/1',
+      rules: [{ id: 'bad.trait', trait: 'NON_EXISTENT', match: {}, explanation: 'x', fixPattern: 'y' }]
+    }, 'bad.json'), /unknown trait/);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

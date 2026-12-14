@@ -8,9 +8,15 @@
  *   mousetrap diff <base.json> <head.json> [--json]
  *   mousetrap mcp
  */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runAnalysis, runDiffFiles } from './core/engine.mjs';
 import { startMcpServer } from './mcp/server.mjs';
 import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 
 function usage() {
   console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
@@ -36,6 +42,7 @@ Usage:
     --pyspy <file.json>    Optional py-spy Speedscope JSON profile to fuse with .py
     --cprofile <file.json> Optional mousetrap-cprofile/1 JSON profile to fuse with .py
     --profile-cpu          Run .py under zero-dependency stdlib cProfile and fuse with AST + LUT
+    --lut <file.json>      Declarative project LUT JSON file (repeatable; auto-discovers .mousetrap.lut.json)
     --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
     --static               Static scan only (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
@@ -48,6 +55,7 @@ Usage:
     --json                 Print IR JSON to stdout instead of Markdown
 
   node cli.mjs diff <base.json> <head.json> [--json]
+  node cli.mjs init-lut [outPath] [--template minimal|pytorch|data-etl] [--force]
   node cli.mjs mcp         Start stdio JSON-RPC 2.0 MCP server`);
 }
 
@@ -62,6 +70,30 @@ if (!cmd || cmd === '-h' || cmd === '--help') {
 try {
   if (cmd === 'mcp') {
     startMcpServer();
+  } else if (cmd === 'init-lut') {
+    let outPath = '.mousetrap.lut.json';
+    let templateName = 'minimal';
+    let force = false;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--template' && args[i + 1]) templateName = args[++i];
+      else if (a === '--force') force = true;
+      else if (!a.startsWith('-')) outPath = a;
+    }
+    const tplPath = path.join(LUT_TEMPLATES_DIR, `${templateName}.lut.json`);
+    if (!fs.existsSync(tplPath)) {
+      const avail = fs.existsSync(LUT_TEMPLATES_DIR)
+        ? fs.readdirSync(LUT_TEMPLATES_DIR).filter(f => f.endsWith('.lut.json')).map(f => f.replace(/\.lut\.json$/, ''))
+        : [];
+      throw new Error(`Unknown LUT template "${templateName}" (available: ${avail.join(', ')})`);
+    }
+    const absOut = path.resolve(outPath);
+    if (fs.existsSync(absOut) && !force) {
+      throw new Error(`Target LUT file already exists: ${absOut} (pass --force to overwrite)`);
+    }
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.copyFileSync(tplPath, absOut);
+    console.log(`[mousetrap] Created ${absOut} from template "${templateName}" (see docs/LUT_GUIDE.md).`);
   } else if (cmd === 'diff') {
     const base = args[1];
     const head = args[2];
@@ -98,6 +130,7 @@ try {
     let pyspyPath = null;
     let cprofilePath = null;
     let profileCpu = false;
+    const lutPaths = [];
     let pythonBin = '';
     let outJsonPath = null;
     let exportHtmlPath = null;
@@ -130,6 +163,7 @@ try {
       else if ((a === '--pyspy' || a === '--py-spy') && args[i + 1]) pyspyPath = args[++i];
       else if (a === '--cprofile' && args[i + 1]) cprofilePath = args[++i];
       else if (a === '--profile-cpu') profileCpu = true;
+      else if (a === '--lut' && args[i + 1]) lutPaths.push(args[++i]);
       else if (a === '--python' && args[i + 1]) pythonBin = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
@@ -162,6 +196,7 @@ try {
       pyspyPath,
       cprofilePath,
       profileCpu,
+      lutPaths,
       pythonBin,
       staticOnly,
       exportHtmlPath,

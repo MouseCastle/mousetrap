@@ -1,0 +1,112 @@
+# MouseTrap Python LUT Authoring Guide (`mousetrap-lut/1`)
+
+MouseTrap's core engine contains **zero hardcoded third-party library rules** for Python.
+Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._dynamo`, Scalene, `py-spy`, stdlib `cProfile`, `mousetrap_probe.py`) run out of the box on any codebase, and each project supplies its own **declarative JSON LUT** without modifying MouseTrap itself.
+
+---
+
+## Quick Setup (Per Project)
+
+1. Generate a starter `.mousetrap.lut.json` in your project root:
+   ```bash
+   # Blank custom service/SDK skeleton
+   node path/to/mousetrap/src/cli.mjs init-lut .mousetrap.lut.json --template minimal
+
+   # Optional domain starter templates (customize freely for your codebase)
+   node path/to/mousetrap/src/cli.mjs init-lut .mousetrap.lut.json --template pytorch
+   node path/to/mousetrap/src/cli.mjs init-lut .mousetrap.lut.json --template data-etl
+   ```
+2. Run MouseTrap — it automatically discovers `.mousetrap.lut.json` (or `mousetrap.lut.json`) walking up from the target `.py` file to the git root, or accepts one or more explicit `--lut <file.json>` paths:
+   ```bash
+   node src/cli.mjs analyze service/pipeline.py --profile-cpu
+   node src/cli.mjs analyze model.py --kineto trace.json --lut .mousetrap.lut.json
+   node src/cli.mjs analyze pipeline.py --lut rules/sdk.lut.json --lut rules/etl.lut.json
+   ```
+
+---
+
+## Schema Reference (`mousetrap-lut/1`)
+
+```json
+{
+  "schema": "mousetrap-lut/1",
+  "name": "my-service-rules",
+  "description": "Mechanical cost rules for my service/framework",
+  "rules": [
+    {
+      "id": "my_sdk.blocking_call_in_loop",
+      "lib": "my_sdk",
+      "trait": "SERIAL_HOST_IO_GIL",
+      "severity": "high",
+      "domain": "host-py",
+      "effect": "sync",
+      "domainTransition": "host->device",
+      "requireLibs": ["my_sdk"],
+      "requireClassBases": [],
+      "allowIfNoImports": false,
+      "match": {
+        "nodeType": "call",
+        "resolvedCalleeIn": ["my_sdk.fetch"],
+        "minLoopDepth": 1
+      },
+      "confirmedBy": ["python_self_time", "gpu_idle_gap"],
+      "explanation": "Why this call is mechanically expensive in the matched context.",
+      "fixPattern": "Concrete 1-line replacement pattern."
+    }
+  ]
+}
+```
+
+### Mechanical Cost Traits (`trait`, required)
+
+| Trait | Mechanical Cost Class | Verdict Mapping |
+| :--- | :--- | :--- |
+| `IMPLICIT_GPU_SYNC` | Device-to-host synchronization / pipeline bubble | `PY_IMPLICIT_GPU_SYNC` |
+| `HIDDEN_COPY_LAYOUT` | Redundant copy, layout materialization, blocking transfer, unintended state retention | `PY_PAGEABLE_OR_HIDDEN_COPY` |
+| `LOOP_ALLOC_DISPATCH` | Per-iteration allocation, O(N^2) buffer growth, tiny dispatch flood | `PY_LAUNCH_OVERHEAD` |
+| `GRAPH_BREAK_BLOCKER` | Compiler/tracer graph break or recompile blocker | `PY_GRAPH_BREAK` |
+| `PY_ROW_LOOP` | Pure-Python interpreter row/element iteration | `PY_INTERPRETER_LOOP_BOUND` |
+| `SERIAL_HOST_IO_GIL` | Synchronous host I/O, serialization, or GIL contention | `PY_CPU_STARVATION` |
+
+### File-Level Context Gates (optional, prevents cross-project false positives)
+
+- `requireLibs`: Rule activates only if the scanned `.py` file imports at least one listed top-level module.
+- `requireClassBases`: Rule activates if the file defines a class inheriting one of these base names (OR-combined with `requireLibs`).
+- `allowIfNoImports`: If `true`, also activates on standalone snippets with zero import statements.
+
+### Site-Level `match` Predicates (all specified fields are AND-combined)
+
+- `nodeType`: `"call" | "subscript" | "for_loop" | "aug_assign"` (or array of types)
+- `resolvedCalleeIn` / `resolvedCalleeRegex`: Matches alias-resolved callee (e.g., `import my_sdk as sdk; sdk.run()` -> `"my_sdk.run"`).
+- `rawCalleeIn`: Matches unaliased raw callee text.
+- `wildcardCalleeIn`: `{ "lib": "<module>", "names": ["fn1", "fn2"] }` — matches bare calls when `from <module> import *` is present.
+- `attrIn` / `attrRegex`: Matches attribute name on a call/subscript/aug-assign (e.g., `"item"`, `"apply"`, `"iloc"`, `"+="`).
+- `argCount` / `minArgCount` / `maxArgCount`: Positional argument count constraints.
+- `minLoopDepth` / `maxLoopDepth`: Enclosing loop/comprehension depth (comprehension outermost iterables are evaluated at outer depth).
+- `inMethodNames` / `inMethodClassBases`: Restrict to methods with given names (and optional class bases).
+- `hotContext`: `{ "minLoopDepth": 1, "methodNames": ["forward"], "methodClassBases": ["Module"] }` — matches inside a loop OR inside a named hot method.
+- `inBranch`: `true` if the site sits inside an `if`/`elif`/`while` condition test expression.
+- `notInContexts`: Array of `with` context manager or decorator names that must NOT be active around the site (matches exact or dotted suffix, e.g., `"no_grad"`).
+- `kwargRegex`: `{ "<kwarg>": "<regex>" }` (case-insensitive).
+- `kwargNotEquals`: `{ "<kwarg>": "<value>" }` (case-insensitive).
+- `arg0OrKwargRegex`: `{ "kwarg": "<name>", "pattern": "<regex>" }` — matches positional arg 0 or named kwarg.
+- `sliceKind`: `"compare_mask" | "index"` for `subscript` sites (`x[-1]` is `"index"`, never `"compare_mask"`).
+- `isRangeLen` / `hasSubscriptArith`: Structural booleans on `for_loop` sites (`for i in range(len(x)): s += x[i] * y[i]`).
+- `ownerCalledMethodInFunc`: Matches when the receiver variable (`site.owner`) had the specified method called anywhere in the same function.
+- `funcNotCallingMethod`: Matches when NO variable in the same function called the specified method.
+- `posArg0CalledMethodInFunc`: Matches when the variable passed as `posArg0` (or RHS of `aug_assign`) had the specified method called in the same function.
+- `anyOf`: Array of sub-match objects (OR-combined).
+
+### Optional Metadata (Forward-Compatible with Op-Chain Analysis)
+
+- `domain`: `"host-py" | "host-native" | "device-gpu" | "serialized"`
+- `effect`: `"alloc_copy" | "view" | "inplace" | "sync"`
+- `domainTransition`: `"host->device" | "device->host" | "copy" | "view" | "inplace" | "sync"`
+
+---
+
+## Recommended Baseline Workflow
+
+1. **Measure first (no LUT edits required)**: Run `--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `mousetrap_probe.py` to capture the real critical path.
+2. **Add only observed project rules**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` so MouseTrap explains *why* hot sites are slow and suppresses `<5%` cold lines (`PY_NON_CRITICAL_COLD`).
+3. **Diff every change**: Save IR JSON with `--out base.json` / `--out head.json` and gate regressions via `mousetrap diff`.

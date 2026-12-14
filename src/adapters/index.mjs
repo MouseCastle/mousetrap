@@ -11,7 +11,14 @@ import { compileCuda, analyzePtxFile, analyzePtxText } from './native/cuda.mjs';
 import { analyzeNcuCsvFile, parseNcuCsv, fusePtxAndNcu } from './native/ncu.mjs';
 import { analyzeNsysCsvFile, parseNsysStatsCsv } from './native/nsys.mjs';
 import { scanPythonFile, resolvePythonInterpreter, fallbackJsPythonScan } from './python/ast-scan.mjs';
-import { matchPythonLut, PYTHON_TRAIT_LUT } from './python/lut.mjs';
+import {
+  matchPythonLut,
+  loadLutRules,
+  validateLutDocument,
+  discoverProjectLutFiles,
+  LUT_SCHEMA_VERSION,
+  VALID_TRAITS
+} from './python/lut.mjs';
 import { parseKinetoTrace, analyzeKinetoTraceFile, isKinetoTraceObject } from './python/kineto.mjs';
 import { parseDynamoLog, analyzeDynamoLogFile, isDynamoLogText } from './python/dynamo.mjs';
 import {
@@ -102,7 +109,11 @@ export {
   resolvePythonInterpreter,
   fallbackJsPythonScan,
   matchPythonLut,
-  PYTHON_TRAIT_LUT,
+  loadLutRules,
+  validateLutDocument,
+  discoverProjectLutFiles,
+  LUT_SCHEMA_VERSION,
+  VALID_TRAITS,
   parseKinetoTrace,
   analyzeKinetoTraceFile,
   isKinetoTraceObject,

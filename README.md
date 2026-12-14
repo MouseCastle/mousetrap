@@ -55,9 +55,10 @@ node src/cli.mjs analyze ncu_export.csv --export-html build/ncu.html
 node src/cli.mjs analyze nsys_stats.csv --export-html build/nsys.html
 node src/cli.mjs analyze kernel.ptx --ncu-csv ncu_export.csv --gpu-preset h100
 
-# 6. Python AST + Mechanical Trait LUT + Profiler fusion (Kineto / torch._dynamo / Scalene / py-spy / stdlib cProfile)
-node src/cli.mjs analyze examples/python_pipeline_bench.py --static
-node src/cli.mjs analyze etl.py --profile-cpu
+# 6. Python: zero-hardcoding Profiler-First + project-local declarative LUT (`.mousetrap.lut.json` / `--lut`)
+node src/cli.mjs init-lut .mousetrap.lut.json --template minimal   # or: pytorch | data-etl (see docs/LUT_GUIDE.md)
+node src/cli.mjs analyze examples/python_pipeline_bench.py --static --lut templates/lut/pytorch.lut.json
+node src/cli.mjs analyze etl.py --profile-cpu --lut templates/lut/data-etl.lut.json
 node src/cli.mjs analyze model.py --kineto trace.json --export-html build/py_kineto.html
 node src/cli.mjs analyze model.py --dynamo-log explain.log
 node src/cli.mjs analyze etl.py --scalene scalene.json
@@ -111,8 +112,8 @@ MouseTrap separates what static compilation can prove from what requires hardwar
 | **Static CUDA / PTX** (`nvcc` or `.ptx`) | Exact `ptxas` registers, spill bytes, static smem, `.reqntid`/`.maxntid`, 4-factor arch occupancy + `limitingFactor`, Tensor Core (`mma`/`wgmma`), `cp.async`/TMA, `dp4a`/`cvt` dequant density, vectorized vs scalar global loads | Dynamic smem size (if not passed via `--dynamic-smem`), actual global coalescing sectors/req, L1/L2 hit rate, smem bank conflicts, warp stalls |
 | **Nsight Compute** (`ncu --csv`, `--ncu-csv`) | SM/Tensor/DRAM throughput %, L1/L2 hit %, global load sectors/request, smem bank conflicts, achieved occupancy, top warp stall reason (`long_scoreboard`, `short_scoreboard`, `barrier`, `math_pipe_throttle`) | Host-side launch gaps, cross-stream sync barriers, CUDA Graph re-instantiation, PCIe/NVLink overlap |
 | **Nsight Systems** (`nsys stats --format csv`) | Host CUDA API sync/launch breakdown, tiny-kernel launch overhead (`GPU_LAUNCH_BOUND`), `cudaStreamSynchronize` stalls (`GPU_SYNC_STALL`), `cudaGraphInstantiate` rebuilds, H2D/D2H/P2P transfer share | Per-kernel microarchitectural stalls (`ncu`) |
-| **Python Static** (`.py --static`) | Alias-resolved Python AST + 6-Trait Mechanical LUT candidates (`static-heuristic` only) | Actual wall-time share & GPU idle gap (`--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`) |
-| **Python + Profilers** (`--profile-cpu`, `--kineto`, `--dynamo-log`, `--scalene`, `--pyspy`, `--cprofile`) | Profiler-confirmed hot lines (`>=5%` wall), `<5%` cold suppression (`PY_NON_CRITICAL_COLD`), `corr`-linked CUDA sync/launch/pageable H2D, `torch.compile` graph breaks/recompiles, and `PY_NATIVE_KERNEL_HANDOFF` into C++/CUDA/NCU | Kernel microarchitecture (`ncu` / PTX) once handed off to native |
+| **Python Static** (`.py --static`, `--lut`) | Library-agnostic Python AST + user/project declarative JSON LUT (`mousetrap-lut/1`, zero hardcoded library rules in core; see `docs/LUT_GUIDE.md`) | Actual wall-time share & GPU idle gap (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`) |
+| **Python + Profilers** (`--profile-cpu`, `--kineto`, `--dynamo-log`, `--scalene`, `--pyspy`, `--cprofile`) | Works even with zero LUT: profiler-confirmed hot lines (`>=5%` wall), `<5%` cold suppression (`PY_NON_CRITICAL_COLD`), `corr`-linked CUDA sync/launch/pageable H2D, `torch.compile` graph breaks/recompiles, and `PY_NATIVE_KERNEL_HANDOFF` into C++/CUDA/NCU | Kernel microarchitecture (`ncu` / PTX) once handed off to native |
 
 ---
 
