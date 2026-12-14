@@ -45,6 +45,8 @@ function extractMetricsFromStdout(stdoutText) {
 export function runAnalysis({
   sourcePath,
   includeDirs = [],
+  defines = [],
+  std = 'c++17',
   buildDir = null,
   compiler = 'auto',
   compilerPath = '',
@@ -87,6 +89,8 @@ export function runAnalysis({
           sourcePath: absSource,
           buildDir: effectiveBuildDir,
           includeDirs: allIncludes,
+          defines,
+          std,
           arch: arch || 'sm_86',
           compilerPath,
           blockDim,

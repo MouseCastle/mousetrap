@@ -377,6 +377,41 @@ try {
     assert.ok(fs.existsSync(htmlPath) && fs.readFileSync(htmlPath, 'utf8').includes('triton_matmul_kernel'));
   });
 
+  // 10. Real-world PTX regressions caught on llama.cpp: bare .entry + nested braces + ptxas 0B spill truth
+  test('10. Real-world PTX regressions: bare .entry, nested inline-asm braces, and ptxas 0B/0B spill ground truth', () => {
+    const nestedPtx = [
+      '.version 8.4',
+      '.target sm_80',
+      '.entry _Z9mul_mat_qILi16EEvPKcPf(.param .u64 a, .param .u64 b)',
+      '.maxntid 128, 1, 1',
+      '{',
+      '  .local .align 4 .b8 __local_depot[16];',
+      '  st.local.u32 [__local_depot], %r1;',
+      '  {',
+      '    // inline asm scope closing brace at col 0 must NOT truncate kernel body',
+      '}',
+      '  ldmatrix.sync.aligned.m8n8.x4.b16 {%r2,%r3,%r4,%r5}, [%rd1];',
+      '  mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%r6,%r7,%r8,%r9}, {%r2,%r3,%r4,%r5}, {%r10,%r11}, {%r6,%r7,%r8,%r9};',
+      '  bar.sync 0;',
+      '  ret;',
+      '}'
+    ].join('\n');
+    const ptxasLog = [
+      "ptxas info    : Compiling entry function '_Z9mul_mat_qILi16EEvPKcPf' for 'sm_80'",
+      'ptxas info    : Used 64 registers, 0 bytes smem, 384 bytes cmem[0]'
+    ].join('\n');
+
+    const res = analyzePtxText({ ptxText: nestedPtx, ptxasLog });
+    assert.equal(res.kernels.length, 1);
+    const k = res.kernels[0];
+    assert.equal(k.shortName, 'mul_mat_q<...>');
+    assert.equal(k.kernelProfile, 'tensor-core-mma');
+    assert.equal(k.compute.tensorCoreMma, 1);
+    assert.equal(k.memory.ldMatrix, 1);
+    // ptxas reported 0B spill -> must NOT misclassify pre-SROA PTX st.local as GPU_REG_SPILL
+    assert.notEqual(k.verdict, 'GPU_REG_SPILL');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

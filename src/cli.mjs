@@ -19,6 +19,8 @@ Usage:
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --include <dir>        Extra include directory (repeatable)
+    --define|-D <MACRO>    Preprocessor macro define (repeatable)
+    --std <ver>            C++ standard for nvcc (default c++17)
     --build-dir <dir>      Build artifacts directory
     --block-dim <N>        CUDA threads/block override for occupancy model
     --dynamic-smem <bytes> CUDA dynamic shared memory bytes for occupancy model
@@ -58,6 +60,8 @@ try {
     const sourcePath = args[1];
     if (!sourcePath) { usage(); process.exit(1); }
     const includeDirs = [];
+    const defines = [];
+    let std = 'c++17';
     let buildDir = null;
     let compiler = 'auto';
     let arch = null;
@@ -75,6 +79,8 @@ try {
     for (let i = 2; i < args.length; i++) {
       const a = args[i];
       if ((a === '--include' || a === '-I') && args[i + 1]) includeDirs.push(args[++i]);
+      else if ((a === '--define' || a === '-D') && args[i + 1]) defines.push(args[++i]);
+      else if (a === '--std' && args[i + 1]) std = args[++i];
       else if (a === '--compiler' && args[i + 1]) compiler = args[++i];
       else if (a === '--arch' && args[i + 1]) arch = args[++i];
       else if (a === '--build-dir' && args[i + 1]) buildDir = args[++i];
@@ -93,6 +99,8 @@ try {
     const { report, markdown } = runAnalysis({
       sourcePath,
       includeDirs,
+      defines,
+      std,
       buildDir,
       compiler,
       arch,

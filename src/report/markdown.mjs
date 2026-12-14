@@ -123,10 +123,33 @@ export function formatCudaMarkdown(report) {
   const out = [];
   out.push(`# MouseTrap CUDA Analysis: \`${report.sourceFile}\``);
   out.push(`- **Toolchain**: ${report.toolchain.compiler} ${report.toolchain.version} (${report.toolchain.arch})`);
+  const verdictRank = {
+    GPU_REG_SPILL: 0,
+    GPU_LOW_OCCUPANCY_REGS: 1,
+    GPU_LOW_OCCUPANCY_SMEM: 1,
+    GPU_LOW_OCCUPANCY_BLOCK: 1,
+    GPU_SCALAR_GLOBAL_LOADS: 2,
+    GPU_SYNC_HEAVY: 2,
+    GPU_TENSOR_TILE_LOW_OCCUPANCY: 3,
+    GPU_STATIC_OK: 4
+  };
+  const sortedKernels = [...report.kernels].sort((a, b) =>
+    (verdictRank[a.verdict] ?? 5) - (verdictRank[b.verdict] ?? 5) ||
+    ((b.spillStores || 0) + (b.spillLoads || 0)) - ((a.spillStores || 0) + (a.spillLoads || 0)) ||
+    (a.occupancyPct ?? 100) - (b.occupancyPct ?? 100)
+  );
+  const maxRows = 20;
+  const shownKernels = sortedKernels.slice(0, maxRows);
+  const hiddenCount = Math.max(0, sortedKernels.length - shownKernels.length);
+
+  out.push(`- **Kernels**: ${report.kernels.length} total${hiddenCount > 0 ? ` (showing top ${shownKernels.length} by risk; ${hiddenCount} omitted)` : ''}`);
   out.push('');
   out.push('| Kernel | Profile | Regs (Spill S/L) | Smem (Static+Dyn) | Occupancy (Limiter) | PTX Mix (TC / Mem / Sync) | Verdict |');
   out.push('|---|---|---|---:|---|---|---|');
-  for (const k of report.kernels) {
+  for (const k of shownKernels) {
+    const label = k.shortName && k.shortName !== k.kernelName && k.kernelName.length > 48
+      ? `${k.shortName} (\`${k.kernelName.slice(0, 28)}...\`)`
+      : `\`${k.kernelName}\``;
     const regsStr = k.registers != null
       ? `${k.registers} (${k.spillStores}B/${k.spillLoads}B)`
       : `n/a (local ${k.memory?.ldLocal || 0}/${k.memory?.stLocal || 0})`;
@@ -158,15 +181,16 @@ export function formatCudaMarkdown(report) {
     if (s.condBranches) syncParts.push(`bra:${s.condBranches}`);
     const mixStr = [tcParts.join(' '), memParts.join(' '), syncParts.join(' ')].filter(Boolean).join(' / ') || '-';
     out.push(
-      `| \`${k.kernelName}\` | ${k.kernelProfile || 'simt-fp32'} | ${regsStr} | ${smemStr} | ${occStr} | ${mixStr} | **${k.verdict}** |`
+      `| ${label} | ${k.kernelProfile || 'simt-fp32'} | ${regsStr} | ${smemStr} | ${occStr} | ${mixStr} | **${k.verdict}** |`
     );
   }
   out.push('');
-  const withFindings = report.kernels.filter(k => (k.findings || []).length > 0);
+  const withFindings = shownKernels.filter(k => (k.findings || []).length > 0);
   if (withFindings.length > 0) {
     out.push('### Mechanical Findings');
-    for (const k of withFindings) {
-      for (const f of k.findings) out.push(`- \`${k.kernelName}\`: ${f}`);
+    for (const k of withFindings.slice(0, 12)) {
+      const fLabel = k.shortName || k.kernelName;
+      for (const f of k.findings) out.push(`- \`${fLabel}\`: ${f}`);
     }
     out.push('');
   }

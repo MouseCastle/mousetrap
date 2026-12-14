@@ -166,15 +166,54 @@ function countGlobalOps(body, opKind) {
   return { scalar, vec };
 }
 
+export function demangleCudaSymbolShort(name) {
+  const s = String(name || '');
+  const m = s.match(/^_Z(?:N)?(\d+)([A-Za-z_]\w*)/);
+  if (!m) return s;
+  const len = parseInt(m[1], 10);
+  const base = m[2].slice(0, len);
+  if (!base) return s;
+  const rest = s.slice(m[0].length - (m[2].length - base.length));
+  const isTpl = rest.startsWith('I');
+  return isTpl ? `${base}<...>` : base;
+}
+
+function findMatchingPtxBrace(text, openIdx) {
+  let depth = 0;
+  let inLineComment = false;
+  let inBlockComment = false;
+  let inStr = false;
+  for (let i = openIdx; i < text.length; i++) {
+    const ch = text[i];
+    const nxt = text[i + 1];
+    if (inLineComment) { if (ch === '\n') inLineComment = false; continue; }
+    if (inBlockComment) { if (ch === '*' && nxt === '/') { inBlockComment = false; i++; } continue; }
+    if (inStr) { if (ch === '\\') { i++; continue; } if (ch === '"') inStr = false; continue; }
+    if (ch === '/' && nxt === '/') { inLineComment = true; i++; continue; }
+    if (ch === '/' && nxt === '*') { inBlockComment = true; i++; continue; }
+    if (ch === '"') { inStr = true; continue; }
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return text.length - 1;
+}
+
 export function parsePtxEntries(ptxText) {
   const txt = String(ptxText || '');
   const header = parsePtxHeader(txt);
   const blocks = new Map();
-  const entryRe = /\.(?:visible\s+)?\.entry\s+([A-Za-z_.$][\w.$]*)\s*\([\s\S]*?^\}/gm;
+  const entryHdrRe = /^[ \t]*(?:\.(?:visible|weak)\s+)?\.entry\s+([A-Za-z_.$][\w.$]*)\s*\(/gm;
   let em;
-  while ((em = entryRe.exec(txt)) !== null) {
+  while ((em = entryHdrRe.exec(txt)) !== null) {
     const kName = em[1];
-    const body = em[0];
+    const openBraceIdx = txt.indexOf('{', entryHdrRe.lastIndex);
+    if (openBraceIdx < 0) continue;
+    const closeBraceIdx = findMatchingPtxBrace(txt, openBraceIdx);
+    const body = txt.slice(em.index, closeBraceIdx + 1);
+    entryHdrRe.lastIndex = closeBraceIdx + 1;
 
     const ldGlob = countGlobalOps(body, 'ld');
     const stGlob = countGlobalOps(body, 'st');
@@ -407,15 +446,18 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     barSync: 0, mbarrier: 0, warpShuffle: 0, atomics: 0, condBranches: 0
   };
 
-  const hasSpill = (spillStores + spillLoads) > 0 || (mem.ldLocal + mem.stLocal) > 0;
+  const hasSpill = ptxasRes ? (spillStores + spillLoads) > 0 : false;
+  const hasPtxLocalOnly = !ptxasRes && (mem.ldLocal + mem.stLocal) > 0;
   const findings = [];
   const uncertainty = [...occ.uncertainty];
 
   if (hasSpill) {
     findings.push(
-      ptxasRes
-        ? `Local register spill detected (${spillStores}B stores / ${spillLoads}B loads, ${registers} regs); spills hit local memory (L1/L2/VRAM).`
-        : `PTX local memory traffic detected (${mem.ldLocal} ld.local / ${mem.stLocal} st.local); indicates register spill or dynamic stack indexing.`
+      `Local register spill detected (${spillStores}B stores / ${spillLoads}B loads, ${registers} regs); spills hit local memory (L1/L2/VRAM).`
+    );
+  } else if (hasPtxLocalOnly) {
+    findings.push(
+      `PTX local memory ops (${mem.ldLocal} ld.local / ${mem.stLocal} st.local) before ptxas optimization; verify actual spill bytes with ptxas -v.`
     );
   }
   if (occ.occupancyPct !== null && occ.occupancyPct < 50) {
@@ -425,12 +467,14 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
       findings.push(`Low theoretical SM occupancy: ${occ.occupancyPct}% (${occ.activeWarpsPerSm}/${occ.maxWarpsPerSm} warps on ${occ.arch}, limited by ${occ.limiters.join(' + ') || occ.limitingFactor}).`);
     }
   }
-  if (mem.ldGlobalScalar >= 4 && mem.ldGlobalVec === 0 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
+  const scalarGlobalIssue = !isTensorCore && mem.ldGlobalScalar >= 4 && mem.ldGlobalVec === 0 && mem.cpAsync === 0 && mem.tmaAsync === 0;
+  if (scalarGlobalIssue) {
     findings.push(`All ${mem.ldGlobalScalar} global loads are scalar (0 v2/v4 or cp.async); check 128-bit vectorized loads (float4 / half8) if accesses are contiguous.`);
   }
   if ((sync.barSync + sync.mbarrier) >= 4 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
     findings.push(`High barrier count (${sync.barSync} bar.sync, ${sync.mbarrier} mbarrier) without cp.async/TMA pipelining; inspect stall_barrier in ncu.`);
   }
+  const tcOpsTotal = (comp.tensorCoreMma || 0) + (comp.tensorCoreWgmma || 0);
   if (comp.cvtOps >= 8 && (comp.dp4aInt8 > 0 || comp.fmaF16Bf16 > 0 || isTensorCore)) {
     findings.push(`High conversion density (${comp.cvtOps} cvt ops alongside low-precision/Tensor ops); watch SIMT dequantization ALU bottleneck.`);
   }
@@ -445,14 +489,17 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     else if (occ.limitingFactor === 'smem') verdict = 'GPU_LOW_OCCUPANCY_SMEM';
     else if (occ.limitingFactor === 'registers') verdict = 'GPU_LOW_OCCUPANCY_REGS';
     else verdict = 'GPU_LOW_OCCUPANCY_BLOCK';
-  } else if (mem.ldGlobalScalar >= 4 && mem.ldGlobalVec === 0 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
+  } else if (scalarGlobalIssue) {
     verdict = 'GPU_SCALAR_GLOBAL_LOADS';
   } else if ((sync.barSync + sync.mbarrier) >= 4 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
     verdict = 'GPU_SYNC_HEAVY';
+  } else if (isTensorCore && comp.cvtOps >= 32 && comp.cvtOps >= tcOpsTotal * 2) {
+    verdict = 'GPU_DEQUANT_ALU_HEAVY';
   }
 
   return {
     kernelName: kName,
+    shortName: demangleCudaSymbolShort(kName),
     kernelProfile,
     registers,
     spillStores,
@@ -517,7 +564,7 @@ export function analyzePtxText({
     ok: true,
     toolchain: {
       compiler: ptxasLog ? 'ptx+ptxas' : 'ptx',
-      version: header.ptxVersion ? `ptx ${header.ptxVersion}` : 'ptx',
+      version: header.ptxVersion || 'unknown',
       isa: 'ptx',
       arch: effectiveArch,
       platform: process.platform
@@ -544,6 +591,9 @@ export function compileCuda({
   sourcePath,
   buildDir,
   includeDirs = [],
+  defines = [],
+  std = 'c++17',
+  nvccFlags = [],
   arch = 'sm_86',
   compilerPath = '',
   blockDim = null,
@@ -568,9 +618,12 @@ export function compileCuda({
   }
 
   const incArgs = includeDirs.map(d => `-I${d}`);
+  const defArgs = defines.map(d => `-D${d}`);
+  const stdArgs = std ? [`-std=${std}`] : [];
+  const extraArgs = ['--extended-lambda', '--expt-relaxed-constexpr', ...nvccFlags];
   const cubinRes = spawnSync(
     tc.bin,
-    ['-O3', `-arch=${arch}`, '-cubin', '-Xptxas', '-v', ...ccbinArgs, ...incArgs, '-o', cubinPath, sourcePath],
+    ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-cubin', '-Xptxas', '-v', ...ccbinArgs, ...incArgs, ...defArgs, '-o', cubinPath, sourcePath],
     { cwd: buildDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
   );
   const ptxasLog = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
@@ -580,7 +633,7 @@ export function compileCuda({
 
   spawnSync(
     tc.bin,
-    ['-O3', `-arch=${arch}`, '-ptx', '-lineinfo', ...ccbinArgs, ...incArgs, '-o', ptxPath, sourcePath],
+    ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-ptx', '-lineinfo', ...ccbinArgs, ...incArgs, ...defArgs, '-o', ptxPath, sourcePath],
     { cwd: buildDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
   );
 
