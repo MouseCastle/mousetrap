@@ -4,7 +4,8 @@
  * while staying immediately readable in terminals and GitHub PRs.
  */
 
-export function formatRunMarkdown(run) {
+export function formatRunMarkdown(run, opts = {}) {
+  const isPython = Boolean(opts.isPython);
   const out = [];
   out.push(`## Run: \`${run.id}\``);
   out.push(
@@ -16,7 +17,22 @@ export function formatRunMarkdown(run) {
   );
   out.push('');
 
-  // Stage table
+  if (isPython) {
+    out.push('| Stage | Thread | Compute | Wait | Eff. BW | Criticality |');
+    out.push('|---|---|---:|---:|---:|---|');
+    for (const st of run.stages) {
+      const bwStr = st.diagnosis.effectiveGBs != null ? `${st.diagnosis.effectiveGBs} GB/s` : '-';
+      const waitStr = st.waitUs != null ? `${st.waitUs} us` : '-';
+      const crit = !st.isCriticalThread ? 'NON_CRITICAL_IDLE' : (st.pctOfCompute < 5 ? 'COLD (<5%)' : 'HOT_CRITICAL');
+      out.push(
+        `| ${st.role} (\`${st.id}\`) | ${st.thread}${st.isCriticalThread ? ' *' : ''} | **${st.us} us** (${st.pctOfCompute}%) | ${waitStr} | ${bwStr} | **${crit}** |`
+      );
+    }
+    out.push('');
+    return out.join('\n');
+  }
+
+  // Stage table (C++ / CUDA roofline)
   out.push('| Stage | Thread | Compute | Wait | SIMD / Remark | Eff. BW | Verdict |');
   out.push('|---|---|---:|---:|---|---:|---|');
   for (const st of run.stages) {
@@ -374,8 +390,12 @@ export function formatFullReportMarkdown(report) {
   if (report.diff) {
     out.push(formatDiffMarkdown(report.diff));
   }
+  const isPython = report.language === 'python';
   for (const run of report.runs) {
-    out.push(formatRunMarkdown(run));
+    out.push(formatRunMarkdown(run, { isPython }));
+  }
+  if (isPython && report.pythonAnalysis) {
+    out.push(formatPythonMarkdown({ ...report.pythonAnalysis, sourceFile: report.sourceFile }));
   }
   return out.join('\n');
 }

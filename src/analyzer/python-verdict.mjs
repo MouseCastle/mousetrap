@@ -154,7 +154,8 @@ export function diagnosePython({
   lutResult = null,
   kineto = null,
   dynamo = null,
-  cpuProf = null
+  cpuProf = null,
+  probeRuns = null
 }) {
   const candidates = lutResult?.candidates || [];
   const uncertainty = [];
@@ -162,8 +163,12 @@ export function diagnosePython({
   if (scanResult?.parser === 'js-fallback') {
     uncertainty.push('Python interpreter was not found on PATH; used lightweight JS fallback scanner (pass --python <path> for full Python AST precision).');
   }
+  if (cpuProf?.profiler === 'cprofile') {
+    uncertainty.push('Stdlib `cProfile` adds deterministic per-call overhead on tight pure-Python loops; use `--scalene` or `--pyspy` for low-overhead production sampling.');
+  }
 
-  const hasProfiler = Boolean(kineto || dynamo || cpuProf);
+  const hasProbeRuns = Array.isArray(probeRuns) && probeRuns.length > 0;
+  const hasProfiler = Boolean(kineto || dynamo || cpuProf || hasProbeRuns);
 
   // Case 1: Static-only scan (no profiler attached) -> static-heuristic only, NEVER claim confirmed hotness
   if (!hasProfiler) {
@@ -378,15 +383,26 @@ export function diagnosePython({
       let evidence;
       let action;
 
+      const hasLoopInFn = Boolean(scanResult?.sites?.some(s =>
+        (s.nodeType === 'for_loop' || s.loopDepth >= 1) &&
+        (s.func === loc.func || s.func.endsWith(`.${loc.func}`))
+      ));
+
       if (loc.copyMbS >= 200 || (lutFirst?.trait === 'HIDDEN_COPY_LAYOUT' && loc.copyMbS >= 50)) {
         verdict = 'PY_PAGEABLE_OR_HIDDEN_COPY';
         evidence = `${cpuProf.profiler} measured ${loc.copyMbS} MB/s memory copy traffic (${loc.wallSharePct}% CPU share)` +
           (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
         action = lutFirst?.fixPattern || 'Eliminate repeated array/tensor copies (`np.asarray`, `torch.as_tensor`, in-place buffer reuse).';
-      } else if (lineNativeRatio >= 0.80 && (loc.pythonPct || 0) < 15) {
+      } else if (
+        (lineNativeRatio >= 0.80 && (loc.pythonPct || 0) < 15) ||
+        (cpuProf.profiler === 'cprofile' && !lutFirst && (
+          (cs.nativeShareOfCpuPct >= 75 && (loc.selfPct || 0) < 35) ||
+          (cs.nativeShareOfCpuPct >= 60 && !hasLoopInFn)
+        ))
+      ) {
         verdict = 'PY_NATIVE_KERNEL_HANDOFF';
         const topNat = cpuProf.topNativeFrames?.[0]?.name || 'native C/C++/CUDA extension';
-        evidence = `${cpuProf.profiler} shows ${(lineNativeRatio * 100).toFixed(0)}% of line time (${loc.nativePct}% native C / ${loc.gpuPct}% GPU vs ${loc.pythonPct}% Python) inside native code (\`${topNat}\`).`;
+        evidence = `${cpuProf.profiler} shows dominant native C/C++/CUDA execution (overall ${cs.nativeShareOfCpuPct}% native vs ${cs.pythonShareOfCpuPct}% Python; line ${loc.nativePct}% native / ${loc.pythonPct}% Python, top native: \`${topNat}\`).`;
         action = `Python overhead is minimal; hand off the underlying native kernel (\`${topNat}\`) to \`mousetrap analyze <.cpp|.cu|.ptx|ncu.csv>\`.`;
       } else if (lutFirst?.trait === 'SERIAL_HOST_IO_GIL') {
         verdict = 'PY_CPU_STARVATION';
@@ -399,13 +415,14 @@ export function diagnosePython({
         action = lutFirst?.fixPattern || 'Vectorize pure-Python loop into NumPy/PyTorch/pandas column ops or move hot loop to C++/Cython/Rust.';
       }
 
+      const reportLine = lutFirst ? lutFirst.line : loc.line;
       priorities.push({
         verdict,
         confidence: 'profiler-confirmed',
         source: cpuProf.profiler,
-        target: `${loc.basename}:${loc.line} (${loc.func})`,
+        target: `${loc.basename}:${reportLine} (${loc.func})`,
         file: loc.file,
-        line: loc.line,
+        line: reportLine,
         func: loc.func,
         wallSharePct: loc.wallSharePct,
         pythonPct: loc.pythonPct,
@@ -437,9 +454,74 @@ export function diagnosePython({
     }
   }
 
+  // 2D. mousetrap_probe.py stage wall-time fusion (no C++ AVX2 assumptions)
+  if (hasProbeRuns) {
+      profilersUsed.push('mousetrap-probe');
+      const activeRun = probeRuns[probeRuns.length - 1];
+      const stages = activeRun?.stages || [];
+      const baseName = path.basename(sourcePath || 'source.py');
+      for (const st of stages) {
+        const sharePct = Number(st.pctOfCompute || 0);
+        const fnMatched = candidates.filter(c => c.func === st.id || c.func.endsWith(`.${st.id}`));
+        for (const c of fnMatched) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
+
+        if (sharePct < HOT_SHARE_THRESHOLD_PCT || !st.isCriticalThread) {
+          if (fnMatched.length > 0) {
+            wastedEffortWarnings.push({
+              verdict: 'PY_NON_CRITICAL_COLD',
+              target: `${baseName}:${fnMatched[0].line} (${st.id})`,
+              line: fnMatched[0].line,
+              wallSharePct: sharePct,
+              ruleId: fnMatched[0].ruleId,
+              reason: `Stage \`${st.role}\` (\`${st.id}\`) accounted for ${sharePct}% of critical-thread time${!st.isCriticalThread ? ' (off critical thread)' : ` (<${HOT_SHARE_THRESHOLD_PCT}%)`} — Wasted-Effort Guard suppressed LUT \`${fnMatched[0].ruleId}\`.`
+            });
+          }
+          continue;
+        }
+
+        if (fnMatched.length > 0) {
+          for (const c of fnMatched) {
+            priorities.push({
+              verdict: traitToVerdict(c.trait),
+              confidence: 'probe-confirmed',
+              source: 'mousetrap-probe',
+              target: `${baseName}:${c.line} (${c.func})`,
+              file: sourcePath,
+              line: c.line,
+              func: c.func,
+              wallSharePct: sharePct,
+              stageUs: st.us,
+              ruleId: c.ruleId,
+              trait: c.trait,
+              code: c.code,
+              evidence: `Stage \`${st.role}\` (\`${st.id}\`) spent ${st.us} us (${sharePct}% of compute) matching LUT \`${c.ruleId}\` (\`${c.callee}\`): ${c.explanation}`,
+              action: c.fixPattern
+            });
+          }
+        } else {
+          priorities.push({
+            verdict: 'PY_INTERPRETER_LOOP_BOUND',
+            confidence: 'probe-confirmed',
+            source: 'mousetrap-probe',
+            target: `${baseName} (${st.id})`,
+            file: sourcePath,
+            line: fnSpans.find(f => f.name === st.id || f.qualname.endsWith(`.${st.id}`))?.startLine || 0,
+            func: st.id,
+            wallSharePct: sharePct,
+            stageUs: st.us,
+            ruleId: null,
+            trait: null,
+            code: null,
+            evidence: `Stage \`${st.role}\` (\`${st.id}\`) spent ${st.us} us (${sharePct}% of compute) with no static LUT anti-patterns detected.`,
+            action: 'Re-run with `--profile-cpu`, `--scalene`, `--pyspy`, or `--kineto` to separate Python bytecode time from native C/BLAS/CUDA kernel execution.'
+          });
+        }
+      }
+  }
+
   // Demote any static LUT candidates that were NOT confirmed on a wall-time profiler critical path
-  // (only when a wall-time profiler — Kineto or Scalene/py-spy — actually ran; Dynamo alone only reports compile breaks)
-  if (kineto || cpuProf) {
+  // (only when a wall-time profiler — Kineto, Scalene/py-spy/cProfile, or mousetrap-probe — actually ran)
+  if (kineto || cpuProf || hasProbeRuns) {
     for (const c of candidates) {
       const key = `${c.ruleId}::${c.line}`;
       if (matchedCandidateKeys.has(key)) continue;

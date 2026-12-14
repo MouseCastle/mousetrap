@@ -18,7 +18,7 @@ function usage() {
 Usage:
   node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv|file.py|trace.json|dynamo.log> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
-    --profiler <name>      auto | ncu | nsys | kineto | dynamo | scalene | py-spy
+    --profiler <name>      auto | ncu | nsys | kineto | dynamo | scalene | py-spy | cprofile
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
@@ -34,6 +34,8 @@ Usage:
     --dynamo-log <file>    Optional torch._dynamo.explain() / TORCH_LOGS output to fuse with .py
     --scalene <file.json>  Optional Scalene JSON profile to fuse with .py
     --pyspy <file.json>    Optional py-spy Speedscope JSON profile to fuse with .py
+    --cprofile <file.json> Optional mousetrap-cprofile/1 JSON profile to fuse with .py
+    --profile-cpu          Run .py under zero-dependency stdlib cProfile and fuse with AST + LUT
     --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
     --static               Static scan only (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
@@ -94,6 +96,8 @@ try {
     let dynamoLogPath = null;
     let scalenePath = null;
     let pyspyPath = null;
+    let cprofilePath = null;
+    let profileCpu = false;
     let pythonBin = '';
     let outJsonPath = null;
     let exportHtmlPath = null;
@@ -124,6 +128,8 @@ try {
       else if (a === '--dynamo-log' && args[i + 1]) dynamoLogPath = args[++i];
       else if (a === '--scalene' && args[i + 1]) scalenePath = args[++i];
       else if ((a === '--pyspy' || a === '--py-spy') && args[i + 1]) pyspyPath = args[++i];
+      else if (a === '--cprofile' && args[i + 1]) cprofilePath = args[++i];
+      else if (a === '--profile-cpu') profileCpu = true;
       else if (a === '--python' && args[i + 1]) pythonBin = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
@@ -154,6 +160,8 @@ try {
       dynamoLogPath,
       scalenePath,
       pyspyPath,
+      cprofilePath,
+      profileCpu,
       pythonBin,
       staticOnly,
       exportHtmlPath,

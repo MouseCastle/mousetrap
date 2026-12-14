@@ -17,9 +17,11 @@ import { parseDynamoLog, analyzeDynamoLogFile, isDynamoLogText } from './python/
 import {
   parseScaleneJson,
   parseSpeedscopeJson,
+  parseCProfileJson,
   analyzeCpuProfFile,
   isScaleneJsonObject,
-  isSpeedscopeJsonObject
+  isSpeedscopeJsonObject,
+  isCProfileJsonObject
 } from './python/cpu-prof.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
@@ -109,7 +111,9 @@ export {
   isDynamoLogText,
   parseScaleneJson,
   parseSpeedscopeJson,
+  parseCProfileJson,
   analyzeCpuProfFile,
   isScaleneJsonObject,
-  isSpeedscopeJsonObject
+  isSpeedscopeJsonObject,
+  isCProfileJsonObject
 };

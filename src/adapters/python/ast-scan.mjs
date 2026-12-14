@@ -105,6 +105,8 @@ export function fallbackJsPythonScan(srcText) {
   const lines = String(srcText || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   const imports = {};
   const importedLibs = new Set();
+  const wildcardLibs = new Set();
+  let hasTorchModuleClass = false;
   const functions = [];
   const sites = [];
 
@@ -136,29 +138,39 @@ export function fallbackJsPythonScan(srcText) {
     }
     const fromM = trimmed.match(/^from\s+([A-Za-z_][\w.]*)\s+import\s+(.+)$/);
     if (fromM) {
-      importedLibs.add(fromM[1].split('.')[0]);
+      const topLib = fromM[1].split('.')[0];
+      importedLibs.add(topLib);
       for (const part of fromM[2].split(',')) {
-        const am = part.trim().match(/^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/);
+        const p = part.trim();
+        if (p === '*') {
+          wildcardLibs.add(topLib);
+          continue;
+        }
+        const am = p.match(/^([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?$/);
         if (am) imports[am[2] || am[1]] = `${fromM[1]}.${am[1]}`;
       }
       continue;
     }
 
-    const clsM = trimmed.match(/^class\s+([A-Za-z_]\w*)/);
+    const clsM = trimmed.match(/^class\s+([A-Za-z_]\w*)(?:\s*\(([^)]*)\))?/);
     if (clsM) {
-      scopeStack.push({ kind: 'class', name: clsM[1], indent });
+      const basesStr = clsM[2] || '';
+      const isMlModule = /\b(?:Module|LightningModule|PreTrainedModel|ModelMixin|ScriptModule)\b/.test(basesStr);
+      if (isMlModule) hasTorchModuleClass = true;
+      scopeStack.push({ kind: 'class', name: clsM[1], indent, isMlModule });
       continue;
     }
     const defM = trimmed.match(/^(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
     if (defM) {
-      const classes = scopeStack.filter(s => s.kind === 'class').map(s => s.name);
-      const qualname = classes.length ? `${classes.join('.')}.${defM[1]}` : defM[1];
+      const classes = scopeStack.filter(s => s.kind === 'class');
+      const qualname = classes.length ? `${classes.map(c => c.name).join('.')}.${defM[1]}` : defM[1];
+      const inMlClass = classes.some(c => c.isMlModule);
       const fnRef = {
         name: defM[1],
         qualname,
         kind: classes.length ? 'method' : 'func',
         isAsync: trimmed.startsWith('async '),
-        isForward: defM[1] === 'forward' || defM[1] === '__call__',
+        isForward: defM[1] === 'forward' || (defM[1] === '__call__' && inMlClass),
         decorators: [],
         startLine: lineNo,
         endLine: lines.length
@@ -241,6 +253,8 @@ export function fallbackJsPythonScan(srcText) {
     lineCount: lines.length,
     imports,
     importedLibs: [...importedLibs].sort(),
+    wildcardLibs: [...wildcardLibs].sort(),
+    hasTorchModuleClass,
     functions,
     sites
   };

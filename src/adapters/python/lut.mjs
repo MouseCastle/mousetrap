@@ -1,20 +1,42 @@
 /**
- * mousetrap · Python Mechanical Trait LUT (6 Traits, ~45 High-Impact Anchors)
- * Maps alias-resolved Python AST call/subscript sites into concrete mechanical cost classes:
+ * mousetrap · Python Mechanical Trait LUT (6 Traits, ~50 High-Impact Anchors)
+ * Maps alias-resolved Python AST call/subscript/pattern sites into concrete mechanical cost classes:
  *   1. IMPLICIT_GPU_SYNC      (.item(), .cpu(), .numpy(), .tolist(), torch.nonzero, mask indexing)
- *   2. HIDDEN_COPY_LAYOUT     (.to('cuda') w/o non_blocking, .contiguous(), torch.tensor(x), .clone())
- *   3. LOOP_ALLOC_DISPATCH    (loop torch.cat/stack/zeros/empty/np.concatenate/pd.concat)
+ *   2. HIDDEN_COPY_LAYOUT     (.to('cuda') w/o non_blocking, .contiguous(), torch.tensor(x), .clone(), eval w/o no_grad, loss graph leak)
+ *   3. LOOP_ALLOC_DISPATCH    (loop torch.cat/stack/zeros/empty/np.concatenate/pd.concat, incl. wildcard imports)
  *   4. GRAPH_BREAK_BLOCKER    (forward() data-dependent branch, print(), numpy/logging in forward)
- *   5. PY_ROW_LOOP            (pandas .iterrows()/.apply(axis=1), loop iloc/loc)
- *   6. SERIAL_HOST_IO_GIL     (loop json.loads/pickle/cv2.imread/PIL.Image.open/re.compile)
+ *   5. PY_ROW_LOOP            (pandas .iterrows()/.apply(axis=1|'columns'), loop iloc/loc, scalar range(len) arithmetic loop)
+ *   6. SERIAL_HOST_IO_GIL     (loop json.loads/pickle/cv2.imread/PIL.Image.open/re.compile/open)
  *
+ * Library-context gating prevents false positives on pure-Python/web codebases (e.g. Django `query.clone()`
+ * or `Middleware.__call__` logging), while still catching both Pro and Noob ML/ETL scripts.
  * Static-only hits are ALWAYS emitted as `static-heuristic` until confirmed by a profiler.
  */
+
+const TORCH_ECOSYSTEM_LIBS = new Set([
+  'torch', 'torchvision', 'torchaudio', 'transformers', 'timm', 'diffusers',
+  'accelerate', 'lightning', 'pytorch_lightning', 'vllm', 'peft', 'bitsandbytes',
+  'triton', 'deepspeed', 'megatron', 'flash_attn', 'xformers'
+]);
+
+const ARRAY_ECOSYSTEM_LIBS = new Set([
+  'numpy', 'scipy', 'cupy', 'jax', 'tensorflow', 'mlx', 'sklearn', 'scikit'
+]);
+
+const PANDAS_ECOSYSTEM_LIBS = new Set([
+  'pandas', 'polars', 'dask', 'modin', 'cudf', 'geopandas'
+]);
 
 function isCudaTarget(site) {
   const a0 = String(site.posArg0 || '').toLowerCase();
   const dev = String(site.keywords?.device || '').toLowerCase();
   return /cuda|gpu|device/.test(a0) || /cuda|gpu|device/.test(dev);
+}
+
+function isExplicitCudaLiteral(site) {
+  const a0 = String(site.posArg0 || '').toLowerCase();
+  const dev = String(site.keywords?.device || '').toLowerCase();
+  return /^cuda(?::\d+)?$/.test(a0) || /^cuda(?::\d+)?$/.test(dev);
 }
 
 function hasNonBlockingTrue(site) {
@@ -23,6 +45,22 @@ function hasNonBlockingTrue(site) {
 
 function isHotContext(site) {
   return site.loopDepth >= 1 || site.inForward;
+}
+
+function buildContext(scanResult) {
+  const imported = new Set(scanResult?.importedLibs || []);
+  const wildcards = new Set(scanResult?.wildcardLibs || []);
+  const hasTorch = Boolean(scanResult?.hasTorchModuleClass) || [...imported].some(l => TORCH_ECOSYSTEM_LIBS.has(l));
+  const hasArray = [...imported].some(l => ARRAY_ECOSYSTEM_LIBS.has(l));
+  const hasPandas = [...imported].some(l => PANDAS_ECOSYSTEM_LIBS.has(l));
+  return {
+    imported,
+    wildcards,
+    hasTorch,
+    hasArray,
+    hasPandas,
+    hasNumeric: hasTorch || hasArray || hasPandas
+  };
 }
 
 export const PYTHON_TRAIT_LUT = [
@@ -36,8 +74,8 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'cudaDeviceSynchronize', 'aten::_local_scalar_dense'],
-    match: (s) => s.nodeType === 'call' && s.attr === 'item' && s.argCount === 0 && isHotContext(s),
-    explanation: '`.item()` transfers a scalar from GPU to CPU and forces an implicit `cudaStreamSynchronize` host stall.',
+    match: (s, ctx) => (ctx.hasTorch || ctx.hasArray) && s.nodeType === 'call' && s.attr === 'item' && s.argCount === 0 && isHotContext(s),
+    explanation: '`.item()` transfers a scalar from GPU/array to Python host and forces an implicit `cudaStreamSynchronize` host stall on GPU tensors.',
     fixPattern: 'Accumulate loss/metrics as GPU tensors inside the loop and call `.item()` once outside the loop (or every N steps).'
   },
   {
@@ -47,8 +85,8 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'Memcpy DtoH'],
-    match: (s) => s.nodeType === 'call' && s.attr === 'tolist' && s.argCount === 0 && isHotContext(s),
-    explanation: '`.tolist()` copies tensor data back to host Python objects, forcing a blocking D2H transfer + sync.',
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.attr === 'tolist' && s.argCount === 0 && isHotContext(s),
+    explanation: '`.tolist()` copies tensor data back to host Python objects, forcing a blocking D2H transfer + sync on GPU.',
     fixPattern: 'Keep computations in vectorized tensor form and defer `.tolist()` until the end of the batch/epoch.'
   },
   {
@@ -58,7 +96,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'Memcpy DtoH', 'aten::_to_copy'],
-    match: (s) => s.nodeType === 'call' && (s.attr === 'cpu' || s.attr === 'numpy') && s.argCount === 0 && isHotContext(s),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && (s.attr === 'cpu' || s.attr === 'numpy') && s.argCount === 0 && isHotContext(s),
     explanation: '`.cpu()` / `.numpy()` inside a hot loop or `forward()` stalls the GPU pipeline on synchronous D2H copy.',
     fixPattern: 'Keep intermediate tensors on GPU or copy asynchronously into pinned host buffers (`non_blocking=True`) outside hot steps.'
   },
@@ -69,7 +107,11 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'aten::nonzero', 'aten::_unique'],
-    match: (s) => s.nodeType === 'call' && (/^torch\.(?:nonzero|unique|unique_consecutive)$/.test(s.resolvedCallee) || s.attr === 'nonzero') && isHotContext(s),
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^torch\.(?:nonzero|unique|unique_consecutive)$/.test(s.resolvedCallee) ||
+      (ctx.wildcards.has('torch') && /^(?:nonzero|unique|unique_consecutive)$/.test(s.rawCallee)) ||
+      (ctx.hasTorch && s.attr === 'nonzero')
+    ) && isHotContext(s),
     explanation: '`torch.nonzero()` / `torch.unique()` has data-dependent output shape, forcing host-GPU synchronization.',
     fixPattern: 'Replace dynamic-shape `nonzero()` with fixed-shape masked ops (`torch.where(cond, a, b)`) where possible.'
   },
@@ -80,7 +122,10 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaDeviceSynchronize', 'cudaStreamSynchronize', 'cudaEventSynchronize'],
-    match: (s) => s.nodeType === 'call' && (/^torch\.cuda\.synchronize$/.test(s.resolvedCallee) || (s.attr === 'synchronize' && isHotContext(s))),
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^torch\.cuda\.synchronize$/.test(s.resolvedCallee) ||
+      (ctx.hasTorch && s.attr === 'synchronize' && isHotContext(s))
+    ),
     explanation: 'Explicit `synchronize()` inside a loop serializes host dispatch and GPU execution.',
     fixPattern: 'Remove per-iteration `synchronize()` calls; record CUDA events asynchronously and sync once after the measured window.'
   },
@@ -91,7 +136,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'aten::nonzero', 'aten::index'],
-    match: (s) => s.nodeType === 'subscript' && s.attr === 'compare_mask' && isHotContext(s),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'subscript' && s.attr === 'compare_mask' && isHotContext(s),
     explanation: 'Boolean mask indexing (`tensor[tensor > 0]`) internally calls `nonzero()` with dynamic output length, causing implicit GPU sync.',
     fixPattern: 'Use fixed-shape `torch.where(mask, tensor, fill_value)` or pre-masked reductions to keep shapes static and async.'
   },
@@ -102,13 +147,16 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['cudaStreamSynchronize', 'aten::equal'],
-    match: (s) => s.nodeType === 'call' && /^torch\.(?:equal|allclose)$/.test(s.resolvedCallee) && isHotContext(s),
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^torch\.(?:equal|allclose)$/.test(s.resolvedCallee) ||
+      (ctx.wildcards.has('torch') && /^(?:equal|allclose)$/.test(s.rawCallee))
+    ) && isHotContext(s),
     explanation: '`torch.equal()` / `torch.allclose()` returns a Python `bool`, synchronizing device to host.',
     fixPattern: 'Remove runtime equality checks from the hot path or guard them behind debug-only flags.'
   },
 
   // =========================================================================
-  // 2. HIDDEN_COPY_LAYOUT — Pageable H2D, redundant copies, layout materialization
+  // 2. HIDDEN_COPY_LAYOUT — Pageable H2D, redundant copies, eval w/o no_grad, autograd leak
   // =========================================================================
   {
     id: 'torch.to_blocking_h2d',
@@ -117,9 +165,35 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['Memcpy HtoD', 'cudaMemcpy', 'aten::_to_copy'],
-    match: (s) => s.nodeType === 'call' && (s.attr === 'to' || s.attr === 'cuda') && isHotContext(s) && (s.attr === 'cuda' || isCudaTarget(s)) && !hasNonBlockingTrue(s),
+    match: (s, ctx) => s.nodeType === 'call' && (s.attr === 'to' || s.attr === 'cuda') && isHotContext(s) && (
+      s.attr === 'cuda' ||
+      (ctx.hasTorch && isCudaTarget(s)) ||
+      isExplicitCudaLiteral(s)
+    ) && !hasNonBlockingTrue(s),
     explanation: '`.to(device)` / `.cuda()` without `non_blocking=True` blocks host execution on synchronous/pageable H2D transfer.',
     fixPattern: 'Use `DataLoader(..., pin_memory=True)` paired with `.to(device, non_blocking=True)` to overlap H2D copy with GPU compute.'
+  },
+  {
+    id: 'torch.eval_without_no_grad',
+    lib: 'torch',
+    trait: 'HIDDEN_COPY_LAYOUT',
+    severity: 'high',
+    contextTrigger: 'eval_loop',
+    confirmedBy: ['aten::empty', 'cudaMalloc', 'autograd'],
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'eval_without_nograd',
+    explanation: 'Model inference loop after `.eval()` runs without `torch.no_grad()` or `torch.inference_mode()`, building unneeded autograd graphs and wasting VRAM/compute.',
+    fixPattern: 'Wrap the evaluation loop in `with torch.inference_mode():` (or `@torch.inference_mode()` / `with torch.no_grad():`).'
+  },
+  {
+    id: 'torch.loss_graph_retention',
+    lib: 'torch',
+    trait: 'HIDDEN_COPY_LAYOUT',
+    severity: 'high',
+    contextTrigger: 'train_loop',
+    confirmedBy: ['cudaMalloc', 'memory'],
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'grad_graph_retention',
+    explanation: 'Accumulating a backward-tracked loss tensor directly (`+= loss` / `.append(loss)`) inside a loop retains the entire autograd graph across steps, causing OOM and allocator thrash.',
+    fixPattern: 'Detach before accumulating (`total_loss += loss.detach()`) and call `.item()` only outside the inner loop.'
   },
   {
     id: 'torch.contiguous_in_hot',
@@ -128,7 +202,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['aten::copy_', 'aten::contiguous'],
-    match: (s) => s.nodeType === 'call' && s.attr === 'contiguous' && s.argCount === 0 && isHotContext(s),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.attr === 'contiguous' && s.argCount === 0 && isHotContext(s),
     explanation: '`.contiguous()` allocates a fresh tensor and executes a full device memory copy whenever input is non-contiguous.',
     fixPattern: 'Prefer `.reshape()` or keep tensors in native memory layout (`channels_last` / contiguous once before the loop).'
   },
@@ -139,7 +213,10 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['aten::copy_', 'Memcpy HtoD'],
-    match: (s) => s.nodeType === 'call' && s.resolvedCallee === 'torch.tensor' && isHotContext(s),
+    match: (s, ctx) => s.nodeType === 'call' && (
+      s.resolvedCallee === 'torch.tensor' ||
+      (ctx.wildcards.has('torch') && s.rawCallee === 'tensor')
+    ) && isHotContext(s),
     explanation: '`torch.tensor(...)` always allocates and copies data from Python/NumPy/Tensor input inside the hot loop.',
     fixPattern: 'Use `torch.as_tensor()` / `torch.from_numpy()` (zero-copy view) or hoist constant tensor creation out of the loop.'
   },
@@ -150,7 +227,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop_or_forward',
     confirmedBy: ['aten::clone', 'aten::copy_'],
-    match: (s) => s.nodeType === 'call' && s.attr === 'clone' && s.argCount === 0 && isHotContext(s),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.attr === 'clone' && s.argCount === 0 && isHotContext(s),
     explanation: '`.clone()` triggers full VRAM allocation and D2D copy on every iteration.',
     fixPattern: 'Eliminate defensive `.clone()` calls unless required by autograd in-place version checks.'
   },
@@ -160,8 +237,11 @@ export const PYTHON_TRAIT_LUT = [
     trait: 'HIDDEN_COPY_LAYOUT',
     severity: 'medium',
     contextTrigger: 'loop',
-    confirmedBy: ['PyArray_CopyInto'],
-    match: (s) => s.nodeType === 'call' && s.resolvedCallee === 'numpy.array' && s.loopDepth >= 1 && String(s.keywords?.copy || '').toLowerCase() !== 'false',
+    confirmedBy: ['PyArray_CopyInto', 'python_self_time'],
+    match: (s, ctx) => s.nodeType === 'call' && (
+      s.resolvedCallee === 'numpy.array' ||
+      (ctx.wildcards.has('numpy') && s.rawCallee === 'array')
+    ) && s.loopDepth >= 1 && String(s.keywords?.copy || '').toLowerCase() !== 'false',
     explanation: '`np.array(...)` defaults to copying input buffers on every loop iteration.',
     fixPattern: 'Use `np.asarray(...)` to avoid unnecessary host copies when input is already an ndarray.'
   },
@@ -176,7 +256,10 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'loop',
     confirmedBy: ['cudaLaunchKernel', 'aten::cat', 'aten::stack'],
-    match: (s) => s.nodeType === 'call' && /^torch\.(?:cat|concat|concatenate|stack)$/.test(s.resolvedCallee) && s.loopDepth >= 1,
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^torch\.(?:cat|concat|concatenate|stack)$/.test(s.resolvedCallee) ||
+      (ctx.wildcards.has('torch') && /^(?:cat|concat|concatenate|stack)$/.test(s.rawCallee))
+    ) && s.loopDepth >= 1,
     explanation: 'Calling `torch.cat` / `torch.stack` inside a loop causes O(N^2) reallocation/copy traffic and repeated small kernel launches.',
     fixPattern: 'Collect tensors in a Python list and call `torch.cat`/`torch.stack` once after the loop, or write into a pre-allocated buffer.'
   },
@@ -187,7 +270,10 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop',
     confirmedBy: ['cudaLaunchKernel', 'cudaMalloc', 'aten::empty', 'aten::zeros'],
-    match: (s) => s.nodeType === 'call' && /^torch\.(?:zeros|ones|empty|full|randn|rand|arange|linspace)$/.test(s.resolvedCallee) && s.loopDepth >= 1,
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^torch\.(?:zeros|ones|empty|full|randn|rand|arange|linspace)$/.test(s.resolvedCallee) ||
+      (ctx.wildcards.has('torch') && /^(?:zeros|ones|empty|full|randn|rand|arange|linspace)$/.test(s.rawCallee))
+    ) && s.loopDepth >= 1,
     explanation: 'Allocating fresh tensors (`torch.zeros`/`empty`/`arange`) inside a loop adds allocator and tiny-kernel launch overhead.',
     fixPattern: 'Pre-allocate reusable scratch buffers outside the loop and reset with `.zero_()` / in-place ops (or capture in a CUDA Graph).'
   },
@@ -197,8 +283,11 @@ export const PYTHON_TRAIT_LUT = [
     trait: 'LOOP_ALLOC_DISPATCH',
     severity: 'high',
     contextTrigger: 'loop',
-    confirmedBy: ['numpy.concatenate'],
-    match: (s) => s.nodeType === 'call' && /^numpy\.(?:concatenate|vstack|hstack|append|stack)$/.test(s.resolvedCallee) && s.loopDepth >= 1,
+    confirmedBy: ['numpy.concatenate', 'python_self_time'],
+    match: (s, ctx) => s.nodeType === 'call' && (
+      /^numpy\.(?:concatenate|vstack|hstack|append|stack)$/.test(s.resolvedCallee) ||
+      (ctx.wildcards.has('numpy') && /^(?:concatenate|vstack|hstack|append|stack)$/.test(s.rawCallee))
+    ) && s.loopDepth >= 1,
     explanation: 'Repeated `np.concatenate`/`np.append` inside a loop reallocates and copies the growing array on every step (O(N^2)).',
     fixPattern: 'Append slices to a Python list and call `np.concatenate` once after the loop, or pre-allocate the output array.'
   },
@@ -208,8 +297,11 @@ export const PYTHON_TRAIT_LUT = [
     trait: 'LOOP_ALLOC_DISPATCH',
     severity: 'high',
     contextTrigger: 'loop',
-    confirmedBy: ['pandas.concat'],
-    match: (s) => s.nodeType === 'call' && s.resolvedCallee === 'pandas.concat' && s.loopDepth >= 1,
+    confirmedBy: ['pandas.concat', 'python_self_time'],
+    match: (s, ctx) => s.nodeType === 'call' && (
+      s.resolvedCallee === 'pandas.concat' ||
+      (ctx.wildcards.has('pandas') && s.rawCallee === 'concat')
+    ) && s.loopDepth >= 1,
     explanation: '`pd.concat()` inside a loop copies all accumulated DataFrame blocks every iteration (O(N^2)).',
     fixPattern: 'Collect DataFrames in a list and invoke `pd.concat(frames)` a single time outside the loop.'
   },
@@ -224,7 +316,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'forward_branch',
     confirmedBy: ['graph_break', 'cudaStreamSynchronize'],
-    match: (s) => s.nodeType === 'call' && s.inForward && s.inBranch && /^(?:sum|any|all|mean|max|min|item|numel)$/.test(s.attr),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.inForward && s.inBranch && /^(?:sum|any|all|mean|max|min|item|numel)$/.test(s.attr),
     explanation: 'Data-dependent tensor condition inside `if`/`while` in `forward()` causes a `torch.compile` graph break and implicit sync.',
     fixPattern: 'Rewrite branchless using `torch.where(cond, true_branch, false_branch)` or `torch.cond` to keep a single compiled graph.'
   },
@@ -235,7 +327,7 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'forward',
     confirmedBy: ['graph_break'],
-    match: (s) => s.nodeType === 'call' && s.inForward && (s.resolvedCallee === 'print' || /^logging\./.test(s.resolvedCallee)),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.inForward && (s.resolvedCallee === 'print' || /^logging\./.test(s.resolvedCallee)),
     explanation: '`print()` / `logging.*` inside `forward()` triggers a `torch._dynamo` graph break and host I/O overhead.',
     fixPattern: 'Remove `print()`/`logging` from `forward()` or guard with `if not torch.compiler.is_compiling():`.'
   },
@@ -246,13 +338,13 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'forward',
     confirmedBy: ['graph_break', 'cudaStreamSynchronize'],
-    match: (s) => s.nodeType === 'call' && s.inForward && /^numpy\./.test(s.resolvedCallee),
+    match: (s, ctx) => ctx.hasTorch && s.nodeType === 'call' && s.inForward && /^numpy\./.test(s.resolvedCallee),
     explanation: 'Calling NumPy ops inside `nn.Module.forward()` breaks `torch.compile` fusion and forces CPU fallback.',
     fixPattern: 'Replace NumPy operations inside `forward()` with equivalent `torch.*` tensor ops.'
   },
 
   // =========================================================================
-  // 5. PY_ROW_LOOP — Pure-Python interpreter row iteration over tabular/array data
+  // 5. PY_ROW_LOOP — Pure-Python interpreter row/element iteration
   // =========================================================================
   {
     id: 'pandas.iterrows',
@@ -272,8 +364,8 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'high',
     contextTrigger: 'any',
     confirmedBy: ['python_self_time'],
-    match: (s) => s.nodeType === 'call' && s.attr === 'apply' && String(s.keywords?.axis || '') === '1',
-    explanation: '`.apply(..., axis=1)` invokes a Python callback once per row with heavy Series boxing overhead.',
+    match: (s, ctx) => (ctx.hasPandas || !ctx.imported.size) && s.nodeType === 'call' && s.attr === 'apply' && /^(?:1|columns)$/i.test(String(s.keywords?.axis || '')),
+    explanation: '`.apply(..., axis=1)` / `axis="columns"` invokes a Python callback once per row with heavy Series boxing overhead.',
     fixPattern: 'Replace row-wise `.apply(axis=1)` with vectorized pandas/NumPy column arithmetic or `np.where` / `np.select`.'
   },
   {
@@ -283,9 +375,20 @@ export const PYTHON_TRAIT_LUT = [
     severity: 'medium',
     contextTrigger: 'loop',
     confirmedBy: ['python_self_time'],
-    match: (s) => s.nodeType === 'subscript' && /^(?:iloc|loc|iat|at)$/.test(s.attr) && s.loopDepth >= 1,
+    match: (s, ctx) => (ctx.hasPandas || !ctx.imported.size) && s.nodeType === 'subscript' && /^(?:iloc|loc|iat|at)$/.test(s.attr) && s.loopDepth >= 1,
     explanation: 'Per-row `df.iloc[i]` / `df.loc[i]` indexing inside a loop pays Python/pandas index dispatch on every element.',
     fixPattern: 'Extract underlying NumPy arrays once before the loop or vectorize the whole column operation.'
+  },
+  {
+    id: 'numpy.scalar_range_loop',
+    lib: 'numpy',
+    trait: 'PY_ROW_LOOP',
+    severity: 'high',
+    contextTrigger: 'loop',
+    confirmedBy: ['python_self_time'],
+    match: (s, ctx) => ctx.hasNumeric && s.nodeType === 'scalar_index_loop',
+    explanation: 'Element-wise `for i in range(len(...)):` scalar arithmetic loop runs in pure Python bytecode instead of vectorized C/BLAS kernels.',
+    fixPattern: 'Vectorize using NumPy/PyTorch array expressions (`np.dot(x, y)`, `x * y`, ufuncs) or compile the loop with Numba/Cython/C++.'
   },
 
   // =========================================================================
@@ -339,12 +442,13 @@ export const PYTHON_TRAIT_LUT = [
 
 export function matchPythonLut(scanResult) {
   const sites = Array.isArray(scanResult?.sites) ? scanResult.sites : [];
+  const ctx = buildContext(scanResult);
   const candidates = [];
   const seenKey = new Set();
 
   for (const site of sites) {
     for (const rule of PYTHON_TRAIT_LUT) {
-      if (!rule.match(site)) continue;
+      if (!rule.match(site, ctx)) continue;
       const dedupKey = `${rule.id}::${site.line}`;
       if (seenKey.has(dedupKey)) continue;
       seenKey.add(dedupKey);

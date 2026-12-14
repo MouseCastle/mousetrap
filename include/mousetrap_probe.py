@@ -251,3 +251,57 @@ def kineto_capture(trace_path: str, with_stack: bool = True, profile_memory: boo
     ) as prof:
         yield prof
     prof.export_chrome_trace(trace_path)
+
+
+def cprofile_to_dict(profiler) -> Dict[str, Any]:
+    """Convert a stdlib `cProfile.Profile` instance to `mousetrap-cprofile/1` JSON dict."""
+    profiler.create_stats()
+    entries: List[Dict[str, Any]] = []
+    total_self_us = 0.0
+    for (filename, lineno, funcname), (cc, nc, tt, ct, _callers) in profiler.stats.items():
+        self_us = float(tt) * 1e6
+        cum_us = float(ct) * 1e6
+        total_self_us += self_us
+        fn_str = str(filename or "")
+        is_native = (
+            fn_str in ("", "~")
+            or funcname.startswith("{built-in")
+            or funcname.startswith("{method ")
+            or funcname.startswith("<built-in")
+        )
+        entries.append({
+            "file": fn_str,
+            "line": int(lineno or 0),
+            "func": str(funcname or "<unknown>"),
+            "calls": int(nc),
+            "primCalls": int(cc),
+            "selfUs": round(self_us, 3),
+            "cumUs": round(cum_us, 3),
+            "isNative": is_native,
+        })
+    entries.sort(key=lambda e: (-e["selfUs"], -e["cumUs"]))
+    return {
+        "schema": "mousetrap-cprofile/1",
+        "totalWallUs": round(total_self_us, 3),
+        "entries": entries,
+    }
+
+
+@contextlib.contextmanager
+def cprofile_capture(out_path: str):
+    """
+    Zero-dependency CPU profiler helper using Python's stdlib `cProfile`.
+    Exports `mousetrap-cprofile/1` JSON ready for:
+      `node src/cli.mjs analyze script.py --cprofile <out_path>`
+    """
+    import cProfile  # noqa: PLC0415
+
+    pr = cProfile.Profile()
+    pr.enable()
+    try:
+        yield pr
+    finally:
+        pr.disable()
+        payload = cprofile_to_dict(pr)
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)

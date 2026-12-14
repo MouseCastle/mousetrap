@@ -28,6 +28,10 @@ export function isSpeedscopeJsonObject(obj) {
   return Boolean(obj && typeof obj === 'object' && obj.shared && Array.isArray(obj.shared.frames) && Array.isArray(obj.profiles));
 }
 
+export function isCProfileJsonObject(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.schema === 'mousetrap-cprofile/1' && Array.isArray(obj.entries));
+}
+
 export function parseScaleneJson(rawJsonOrObj) {
   const data = typeof rawJsonOrObj === 'string'
     ? JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ''))
@@ -269,6 +273,121 @@ export function parseSpeedscopeJson(rawJsonOrObj) {
   };
 }
 
+export function parseCProfileJson(rawJsonOrObj) {
+  const data = typeof rawJsonOrObj === 'string'
+    ? JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ''))
+    : rawJsonOrObj;
+  if (!isCProfileJsonObject(data)) {
+    throw new Error('Unrecognized cProfile JSON format (expected `schema: "mousetrap-cprofile/1"` and `entries`).');
+  }
+
+  const isImportBootstrap = (file, func) => (
+    /^<frozen importlib/.test(file) ||
+    /\/importlib\//.test(file) ||
+    /^<frozen zipimport/.test(file) ||
+    func === '_find_and_load' ||
+    func === '_find_and_load_unlocked' ||
+    func === '_load_unlocked' ||
+    /io\.open_code|marshal\.loads|_imp\.create_dynamic|_imp\.exec_dynamic|nt\.stat|posix\.stat|nt\.listdir|posix\.listdir/.test(func)
+  );
+
+  const rawEntries = data.entries.map(e => {
+    const selfUs = Math.max(0, Number(e.selfUs || 0) || 0);
+    const cumUs = Math.max(selfUs, Number(e.cumUs || 0) || 0);
+    const file = normalizePyFilePath(e.file || '');
+    const func = String(e.func || '<unknown>');
+    const isNative = Boolean(e.isNative) || isNativeFrameFile(file, func) || file === '~';
+    return {
+      file,
+      basename: file && file !== '~' ? path.posix.basename(file) : '',
+      line: Number(e.line || 0) || 0,
+      func,
+      calls: Number(e.calls || 0) || 0,
+      selfUs,
+      cumUs,
+      isNative,
+      isImport: isImportBootstrap(file, func)
+    };
+  });
+
+  const nonImportUs = rawEntries.filter(e => !e.isImport).reduce((s, e) => s + e.selfUs, 0);
+  const entries = nonImportUs >= 1000 ? rawEntries.filter(e => !e.isImport) : rawEntries;
+
+  let totalSelfUs = 0;
+  let pythonSelfUs = 0;
+  let nativeSelfUs = 0;
+  for (const e of entries) {
+    totalSelfUs += e.selfUs;
+    if (e.isNative) nativeSelfUs += e.selfUs;
+    else pythonSelfUs += e.selfUs;
+  }
+
+  const denom = Math.max(1e-9, totalSelfUs || Number(data.totalWallUs || 0) || 1);
+  const pythonShareOfCpuPct = +((pythonSelfUs / denom) * 100).toFixed(1);
+  const nativeShareOfCpuPct = +((nativeSelfUs / denom) * 100).toFixed(1);
+
+  const hotLocations = [];
+  const topNativeFrames = [];
+
+  for (const e of entries) {
+    const selfPct = +((e.selfUs / denom) * 100).toFixed(1);
+    const cumPct = +((e.cumUs / denom) * 100).toFixed(1);
+    if (e.isNative) {
+      if (selfPct >= 1) {
+        topNativeFrames.push({
+          name: e.func,
+          file: e.file,
+          selfPct,
+          totalUs: +e.selfUs.toFixed(2)
+        });
+      }
+      continue;
+    }
+    if (e.func === '<module>' && cumPct >= 95 && selfPct < 5) continue;
+    if (cumPct < 1 && selfPct < 1) continue;
+    // Attribute Python vs native share honestly: if global workload is native-dominated (>=80%)
+    // and this frame's own Python self-time is tiny (<15%), mark its delegated time as native.
+    const nativeDominated = nativeShareOfCpuPct >= 80 && selfPct < 15;
+    const pythonPct = nativeDominated ? selfPct : +((cumPct * (pythonShareOfCpuPct / 100))).toFixed(1);
+    const nativePct = nativeDominated ? Math.max(0, +(cumPct - selfPct).toFixed(1)) : +((cumPct * (nativeShareOfCpuPct / 100))).toFixed(1);
+    hotLocations.push({
+      file: e.file,
+      basename: e.basename,
+      line: e.line,
+      func: e.func,
+      code: '',
+      wallSharePct: cumPct,
+      selfPct,
+      inclusivePct: cumPct,
+      pythonPct,
+      nativePct,
+      sysPct: 0,
+      gpuPct: 0,
+      copyMbS: 0,
+      calls: e.calls,
+      selfUs: +e.selfUs.toFixed(2)
+    });
+  }
+
+  hotLocations.sort((a, b) => b.inclusivePct - a.inclusivePct || b.selfPct - a.selfPct);
+  topNativeFrames.sort((a, b) => b.selfPct - a.selfPct);
+
+  return {
+    ok: true,
+    profiler: 'cprofile',
+    summary: {
+      totalWallUs: +denom.toFixed(2),
+      pythonPct: pythonShareOfCpuPct,
+      nativePct: nativeShareOfCpuPct,
+      pythonShareOfCpuPct,
+      nativeShareOfCpuPct,
+      maxCopyMbS: 0
+    },
+    hotLocations,
+    topNativeFrames: topNativeFrames.slice(0, 8)
+  };
+}
+
 export function analyzeCpuProfFile({ profPath, format = 'auto' }) {
   const raw = fs.readFileSync(path.resolve(profPath), 'utf8');
   const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -278,5 +397,8 @@ export function analyzeCpuProfFile({ profPath, format = 'auto' }) {
   if (format === 'py-spy' || format === 'speedscope' || (format === 'auto' && isSpeedscopeJsonObject(data))) {
     return parseSpeedscopeJson(data);
   }
-  throw new Error(`Unrecognized Python CPU profiler JSON: ${profPath} (expected Scalene JSON or py-spy Speedscope JSON).`);
+  if (format === 'cprofile' || (format === 'auto' && isCProfileJsonObject(data))) {
+    return parseCProfileJson(data);
+  }
+  throw new Error(`Unrecognized Python CPU profiler JSON: ${profPath} (expected Scalene, py-spy Speedscope, or mousetrap-cprofile/1 JSON).`);
 }

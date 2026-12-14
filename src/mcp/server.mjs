@@ -38,6 +38,8 @@ export const TOOLS = [
         dynamoLogPath: { type: 'string', description: 'Optional torch._dynamo.explain() / TORCH_LOGS file path to fuse with a .py file' },
         scalenePath: { type: 'string', description: 'Optional Scalene JSON profile path to fuse with a .py file' },
         pyspyPath: { type: 'string', description: 'Optional py-spy Speedscope JSON profile path to fuse with a .py file' },
+        cprofilePath: { type: 'string', description: 'Optional mousetrap-cprofile/1 JSON profile path to fuse with a .py file' },
+        profileCpu: { type: 'boolean', description: 'If true on a .py input, execute under zero-dependency stdlib cProfile and fuse with Python AST + LUT' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for AST scanning / execution' },
         peakBwGBs: { type: 'number', description: 'Optional host STREAM peak bandwidth reference in GB/s (default 48)' },
         exportHtmlPath: { type: 'string', description: 'Optional path to export a static HTML report' },

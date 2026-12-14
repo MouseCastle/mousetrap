@@ -17,7 +17,7 @@ import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/
 import { matchPythonLut } from '../src/adapters/python/lut.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
 import { parseDynamoLog } from '../src/adapters/python/dynamo.mjs';
-import { parseScaleneJson, parseSpeedscopeJson } from '../src/adapters/python/cpu-prof.mjs';
+import { parseScaleneJson, parseSpeedscopeJson, parseCProfileJson } from '../src/adapters/python/cpu-prof.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
@@ -914,6 +914,123 @@ try {
     assert.equal(evented.summary.pythonShareOfCpuPct, 100);
     assert.equal(evented.hotLocations[0].basename, 'job.py');
     assert.equal(evented.hotLocations[0].selfUs, 150000);
+  });
+
+  // 21. Pro vs Noob Python AST+LUT precision (no [-1]/non-torch false positives; catch noob traps)
+  test('21. Pro vs Noob Python AST+LUT: zero FP on [-1]/non-torch clone/__call__, catches wildcard/eval-no-grad/loss-leak/axis=columns', () => {
+    const proDjangoStyle = path.join(TMP_BUILD, 'pro_orm.py');
+    fs.writeFileSync(proDjangoStyle, [
+      'class QueryMiddleware:',
+      '    def __call__(self, req):',
+      '        print("debug middleware")',
+      '        return req',
+      'def compile_joins(joins, queries):',
+      '    out = []',
+      '    for q in queries:',
+      '        last = joins[-1]',
+      '        out.append(q.clone())',
+      '    return out, last',
+      ''
+    ].join('\n'), 'utf8');
+    const proRes = runAnalysis({ sourcePath: proDjangoStyle, staticOnly: true });
+    assert.equal(proRes.report.verdict, 'PY_STATIC_CLEAN',
+      `Pure-Python ORM code should have 0 torch FP hits, got: ${proRes.report.priorities.map(p => p.ruleId).join(', ')}`);
+
+    const noobTorchScript = path.join(TMP_BUILD, 'noob_ml.py');
+    fs.writeFileSync(noobTorchScript, [
+      'import torch',
+      'from numpy import *',
+      'import pandas as pd',
+      'def train_bad(model, loader, opt):',
+      '    total = 0',
+      '    hist = []',
+      '    for x, y in loader:',
+      '        loss = ((model(x) - y) ** 2).mean()',
+      '        opt.zero_grad()',
+      '        loss.backward()',
+      '        opt.step()',
+      '        total += loss',
+      '        hist.append(loss)',
+      '    return total, hist',
+      'def eval_bad(model, loader):',
+      '    model.eval()',
+      '    preds = []',
+      '    for x, _ in loader:',
+      '        preds.append(model(x))',
+      '    return preds',
+      'def etl_bad(df, x, y):',
+      '    df["w"] = df.apply(lambda r: r["a"] + r["b"], axis="columns")',
+      '    acc = array([])',
+      '    for v in range(10):',
+      '        acc = append(acc, v)',
+      '    s = 0.0',
+      '    for i in range(len(x)):',
+      '        s += x[i] * y[i]',
+      '    return s, acc',
+      ''
+    ].join('\n'), 'utf8');
+    const noobRes = runAnalysis({ sourcePath: noobTorchScript, staticOnly: true });
+    const rules = new Set(noobRes.report.priorities.map(p => p.ruleId));
+    assert.ok(rules.has('pandas.apply_axis1'), 'Must catch axis="columns"');
+    assert.ok(rules.has('numpy.concat_in_loop'), 'Must catch wildcard `append()` from `from numpy import *`');
+    if (noobRes.report.summary.parser === 'python-ast') {
+      assert.ok(rules.has('torch.eval_without_no_grad'), 'Must catch model.eval() loop without torch.no_grad()');
+      assert.ok(rules.has('torch.loss_graph_retention'), 'Must catch += loss / .append(loss) graph retention');
+      assert.ok(rules.has('numpy.scalar_range_loop'), 'Must catch pure-Python range(len) arithmetic loop');
+    }
+  });
+
+  // 22. Zero-dependency cProfile JSON adapter + Python probe runtime fusion (no C++ AVX2 output)
+  test('22. Zero-dependency cProfile adapter (native handoff + hot loop) & Python probe fusion without C++ AVX2', () => {
+    const cprofNative = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: 'D:\\proj\\vec.py', line: 10, func: 'compute', calls: 5, selfUs: 4000, cumUs: 96000, isNative: false },
+        { file: '~', line: 0, func: '{built-in method numpy.core._multiarray_umath.matmul}', calls: 5, selfUs: 92000, cumUs: 92000, isNative: true }
+      ]
+    });
+    assert.equal(cprofNative.profiler, 'cprofile');
+    assert.ok(cprofNative.summary.nativeShareOfCpuPct >= 90);
+    const diagNative = diagnosePython({ cpuProf: cprofNative });
+    assert.equal(diagNative.verdict, 'PY_NATIVE_KERNEL_HANDOFF');
+    assert.ok(diagNative.uncertainty.some(u => /cProfile/i.test(u)));
+
+    const py = resolvePythonInterpreter();
+    if (py) {
+      const probePy = path.join(TMP_BUILD, 'probe_fusion.py');
+      fs.writeFileSync(probePy, [
+        'import json',
+        'import mousetrap_probe as mt',
+        'def hot_stage(items):',
+        '    out = []',
+        '    for s in items:',
+        '        out.append(json.loads(s))',
+        '    return out',
+        'run = mt.Run("PyFuse", warmup_iters=1, measure_iters=2, work_items=50)',
+        's_hot = run.stage("CPU - Parse", "hot_stage", thread="Main")',
+        'payloads = [json.dumps({"i": i}) for i in range(200)]',
+        'run.mark_measure_start()',
+        'for i in range(3):',
+        '    with s_hot.work_scope(i >= 1):',
+        '        hot_stage(payloads)',
+        'run.finish(True)',
+        'mt.emit_json()',
+        ''
+      ].join('\n'), 'utf8');
+      const { report, markdown } = runAnalysis({ sourcePath: probePy });
+      assert.equal(report.mode, 'runtime');
+      assert.equal(report.language, 'python');
+      assert.ok(report.pythonAnalysis.priorities.some(p => p.ruleId === 'host.json_pickle_in_loop' && p.confidence === 'probe-confirmed'));
+      assert.doesNotMatch(markdown, /AVX2 1\/8/, 'Python runtime report must never emit C++ AVX2 roofline advice');
+      assert.match(markdown, /host\.json_pickle_in_loop/);
+
+      // Also verify live --profile-cpu execution
+      const profRes = runAnalysis({ sourcePath: probePy, profileCpu: true });
+      assert.equal(profRes.report.mode, 'python');
+      assert.equal(profRes.report.confidence, 'profiler-confirmed');
+      assert.ok(profRes.report.summary.profilers.includes('cprofile'));
+    }
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

@@ -4,6 +4,7 @@
  * inputs through domain-specific adapters into the normalized MouseTrap IR (`mousetrap-ir/0.3`).
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -28,7 +29,8 @@ import {
   isDynamoLogText,
   analyzeCpuProfFile,
   isScaleneJsonObject,
-  isSpeedscopeJsonObject
+  isSpeedscopeJsonObject,
+  isCProfileJsonObject
 } from '../adapters/index.mjs';
 import { diagnosePython } from '../analyzer/python-verdict.mjs';
 import {
@@ -84,6 +86,8 @@ export function runAnalysis({
   dynamoLogPath = null,
   scalenePath = null,
   pyspyPath = null,
+  cprofilePath = null,
+  profileCpu = false,
   pythonBin = '',
   profiler = 'auto',
   staticOnly = false,
@@ -120,8 +124,8 @@ export function runAnalysis({
     return { report, markdown: formatFullReportMarkdown(report) };
   };
 
-  // Standalone JSON profiler path: Kineto Chrome Trace, Scalene JSON, or py-spy Speedscope JSON
-  if (isJsonSource(absSource) || profiler === 'kineto' || profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope') {
+  // Standalone JSON profiler path: Kineto Chrome Trace, Scalene JSON, py-spy Speedscope JSON, or cProfile JSON
+  if (isJsonSource(absSource) || profiler === 'kineto' || profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope' || profiler === 'cprofile') {
     const rawText = fs.readFileSync(absSource, 'utf8');
     const parsedJson = JSON.parse(rawText.replace(/^\uFEFF/, ''));
     if (profiler === 'kineto' || (profiler === 'auto' && isKinetoTraceObject(parsedJson))) {
@@ -138,7 +142,7 @@ export function runAnalysis({
         ...diag
       });
     }
-    if (profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope' || isScaleneJsonObject(parsedJson) || isSpeedscopeJsonObject(parsedJson)) {
+    if (profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope' || profiler === 'cprofile' || isScaleneJsonObject(parsedJson) || isSpeedscopeJsonObject(parsedJson) || isCProfileJsonObject(parsedJson)) {
       const cpuProf = analyzeCpuProfFile({ profPath: absSource, format: profiler === 'auto' ? 'auto' : profiler });
       const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, cpuProf });
       return emitOutputs({
@@ -152,7 +156,7 @@ export function runAnalysis({
         ...diag
       });
     }
-    throw new Error(`Unrecognized JSON profiler format: ${absSource} (expected Kineto traceEvents, Scalene JSON, or py-spy Speedscope JSON).`);
+    throw new Error(`Unrecognized JSON profiler format: ${absSource} (expected Kineto traceEvents, Scalene JSON, py-spy Speedscope JSON, or mousetrap-cprofile/1 JSON).`);
   }
 
   // Standalone torch._dynamo log path (`analyze explain.txt --profiler dynamo` or auto-detected `.log`/`.txt`)
@@ -179,12 +183,60 @@ export function runAnalysis({
     const scanResult = scanPythonFile({ sourcePath: absSource, pythonBin });
     const lutResult = matchPythonLut(scanResult);
 
-    if (kinetoPath || dynamoLogPath || scalenePath || pyspyPath) {
+    if (kinetoPath || dynamoLogPath || scalenePath || pyspyPath || cprofilePath || profileCpu) {
       const kineto = kinetoPath ? analyzeKinetoTraceFile({ tracePath: path.resolve(kinetoPath) }) : null;
       const dynamo = dynamoLogPath ? analyzeDynamoLogFile({ logPath: path.resolve(dynamoLogPath) }) : null;
-      const cpuProf = scalenePath
-        ? analyzeCpuProfFile({ profPath: path.resolve(scalenePath), format: 'scalene' })
-        : (pyspyPath ? analyzeCpuProfFile({ profPath: path.resolve(pyspyPath), format: 'py-spy' }) : null);
+      let cpuProf = null;
+      if (scalenePath) {
+        cpuProf = analyzeCpuProfFile({ profPath: path.resolve(scalenePath), format: 'scalene' });
+      } else if (pyspyPath) {
+        cpuProf = analyzeCpuProfFile({ profPath: path.resolve(pyspyPath), format: 'py-spy' });
+      } else if (cprofilePath) {
+        cpuProf = analyzeCpuProfFile({ profPath: path.resolve(cprofilePath), format: 'cprofile' });
+      } else if (profileCpu) {
+        const py = resolvePythonInterpreter(pythonBin);
+        if (!py) {
+          throw new Error('`--profile-cpu` requires a Python 3 interpreter (pass --python <path>).');
+        }
+        const tmpProf = path.join(os.tmpdir(), `mousetrap_cprof_${process.pid}_${Date.now()}.json`);
+        const sep = process.platform === 'win32' ? ';' : ':';
+        const env = {
+          ...process.env,
+          PYTHONDONTWRITEBYTECODE: '1',
+          PYTHONIOENCODING: 'utf-8',
+          PYTHONPATH: process.env.PYTHONPATH ? `${PROBE_INCLUDE_DIR}${sep}${process.env.PYTHONPATH}` : PROBE_INCLUDE_DIR
+        };
+        const runner = [
+          'import cProfile, json, os, runpy, sys',
+          'out_p, sc_p = sys.argv[1], sys.argv[2]',
+          'sys.argv = [sc_p]',
+          'sys.path.insert(0, os.path.dirname(os.path.abspath(sc_p)))',
+          'import mousetrap_probe as _mt',
+          'pr = cProfile.Profile()',
+          'pr.enable()',
+          'try:',
+          '    runpy.run_path(sc_p, run_name="__main__")',
+          'finally:',
+          '    pr.disable()',
+          '    with open(out_p, "w", encoding="utf-8") as _f:',
+          '        json.dump(_mt.cprofile_to_dict(pr), _f)'
+        ].join('\n');
+        try {
+          const exec = spawnSync(py.bin, [...py.prefixArgs, '-B', '-c', runner, tmpProf, absSource], {
+            cwd: path.dirname(absSource),
+            env,
+            encoding: 'utf8',
+            maxBuffer: 16 * 1024 * 1024,
+            windowsHide: true
+          });
+          if (exec.status !== 0) {
+            throw new Error(`Python --profile-cpu execution failed (exit ${exec.status}):\n${exec.stderr || exec.stdout}`);
+          }
+          cpuProf = analyzeCpuProfFile({ profPath: tmpProf, format: 'cprofile' });
+        } finally {
+          try { if (fs.existsSync(tmpProf)) fs.unlinkSync(tmpProf); } catch {}
+        }
+      }
       const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto, dynamo, cpuProf });
       const report = {
         schema: 'mousetrap-ir/0.3',
@@ -197,6 +249,8 @@ export function runAnalysis({
         ...(dynamoLogPath ? { dynamoLogPath: path.resolve(dynamoLogPath) } : {}),
         ...(scalenePath ? { scalenePath: path.resolve(scalenePath) } : {}),
         ...(pyspyPath ? { pyspyPath: path.resolve(pyspyPath) } : {}),
+        ...(cprofilePath ? { cprofilePath: path.resolve(cprofilePath) } : {}),
+        ...(profileCpu ? { profileCpu: true } : {}),
         gpuPreset: resolvedPreset,
         ...diag
       };
@@ -236,7 +290,7 @@ export function runAnalysis({
         const autoDiff = analyzedRuns.length >= 2
           ? diffRuns(analyzedRuns[0], analyzedRuns[analyzedRuns.length - 1])
           : null;
-        const staticDiag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto: null });
+        const pyDiag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, probeRuns: analyzedRuns });
         const report = {
           schema: 'mousetrap-ir/0.3',
           mode: 'runtime',
@@ -250,7 +304,8 @@ export function runAnalysis({
           domainCeilings,
           runs: analyzedRuns,
           diff: autoDiff,
-          pythonStatic: staticDiag
+          pythonAnalysis: pyDiag,
+          pythonStatic: pyDiag
         };
         return emitOutputs(report);
       }
