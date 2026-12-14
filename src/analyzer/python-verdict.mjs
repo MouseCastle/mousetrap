@@ -152,7 +152,9 @@ export function diagnosePython({
   sourcePath = null,
   scanResult = null,
   lutResult = null,
-  kineto = null
+  kineto = null,
+  dynamo = null,
+  cpuProf = null
 }) {
   const candidates = lutResult?.candidates || [];
   const uncertainty = [];
@@ -161,9 +163,11 @@ export function diagnosePython({
     uncertainty.push('Python interpreter was not found on PATH; used lightweight JS fallback scanner (pass --python <path> for full Python AST precision).');
   }
 
+  const hasProfiler = Boolean(kineto || dynamo || cpuProf);
+
   // Case 1: Static-only scan (no profiler attached) -> static-heuristic only, NEVER claim confirmed hotness
-  if (!kineto) {
-    uncertainty.push('Static Python AST + LUT scan only: actual wall-time share and GPU idle gaps are unmeasured. Attach `--kineto <trace.json>` (torch.profiler) or run with `mousetrap_probe.py` to confirm hot paths and filter <5% cold lines.');
+  if (!hasProfiler) {
+    uncertainty.push('Static Python AST + LUT scan only: actual wall-time share and GPU idle gaps are unmeasured. Attach `--kineto <trace.json>`, `--dynamo-log <log>`, or `--scalene/--pyspy <prof.json>` (or run with `mousetrap_probe.py`) to confirm hot paths and filter <5% cold lines.');
     const staticFindings = candidates.map(c => ({
       ...c,
       verdict: traitToVerdict(c.trait),
@@ -179,8 +183,8 @@ export function diagnosePython({
       confidence: 'static-heuristic',
       verdict: staticFindings.length > 0 ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN',
       action: staticFindings.length > 0
-        ? 'Confirm which static candidates sit on the critical path (>=5% wall time) using `--kineto <trace.json>` before editing.'
-        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--kineto`) to measure actual hot functions.',
+        ? 'Confirm which static candidates sit on the critical path (>=5% wall time) using `--kineto`, `--dynamo-log`, or `--scalene`/`--pyspy` before editing.'
+        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--kineto`, `--scalene`, `--pyspy`, or `--dynamo-log`) to measure actual hot functions.',
       summary: {
         parser: scanResult?.parser || 'none',
         pythonVersion: scanResult?.pythonVersion || null,
@@ -196,102 +200,266 @@ export function diagnosePython({
     };
   }
 
-  // Case 2: Profiler-first fusion (Kineto critical path -> AST + LUT explanation)
-  const s = kineto.summary;
-  const relevantLocs = sourcePath
-    ? kineto.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
-    : kineto.hotLocations;
-  const locsToJudge = relevantLocs.length > 0 ? relevantLocs : kineto.hotLocations;
-
+  // Case 2: Profiler-first fusion (Kineto / Dynamo / Scalene / py-spy -> AST + LUT explanation)
   const matchedCandidateKeys = new Set();
   const priorities = [];
   const wastedEffortWarnings = [];
-
-  // Map AST function spans to help match function-header Python frames (e.g. `forward` line 12 -> LUT hit inside `forward` lines 12-40)
   const fnSpans = scanResult?.functions || [];
-  const findLutForLoc = (loc) => {
-    const exact = candidates.filter(c => c.line === loc.line);
+  const profilersUsed = [];
+
+  const findLutForLocation = (line, func, events = []) => {
+    const exact = candidates.filter(c => c.line === line);
     if (exact.length > 0) return exact;
-    // Also match candidates inside the enclosing AST function if Kineto recorded the function entry line
     const fn = fnSpans.find(f =>
-      (f.startLine === loc.line || f.name === loc.func || f.qualname.endsWith(`.${loc.func}`)) &&
-      loc.line >= f.startLine && loc.line <= f.endLine
+      (f.startLine === line || f.name === func || f.qualname.endsWith(`.${func}`)) &&
+      line >= f.startLine && line <= f.endLine
     );
     if (!fn) return [];
-    // Narrow to candidates whose confirmedBy events overlap with observed Kineto events on this frame
     const inFn = candidates.filter(c => c.line >= fn.startLine && c.line <= fn.endLine);
-    const evSet = new Set(loc.events || []);
-    const evMatched = inFn.filter(c => (c.confirmedBy || []).some(k => [...evSet].some(ev => ev.includes(k))));
-    return evMatched.length > 0 ? evMatched : inFn;
+    if (events.length > 0) {
+      const evSet = new Set(events);
+      const evMatched = inFn.filter(c => (c.confirmedBy || []).some(k => [...evSet].some(ev => ev.includes(k))));
+      if (evMatched.length > 0) return evMatched;
+    }
+    return inFn;
   };
 
-  for (const loc of locsToJudge) {
-    const matchedLut = findLutForLoc(loc);
-    for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
+  // 2A. Kineto GPU + Python timeline
+  if (kineto) {
+    profilersUsed.push('kineto');
+    const s = kineto.summary;
+    const relevantLocs = sourcePath
+      ? kineto.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
+      : kineto.hotLocations;
+    const locsToJudge = relevantLocs.length > 0 ? relevantLocs : kineto.hotLocations;
 
-    const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT ||
-      (s.traceWallUs > 0 && ((loc.syncUs + loc.launchUs + loc.pageableMemcpyUs) / s.traceWallUs) * 100 >= HOT_SHARE_THRESHOLD_PCT);
+    for (const loc of locsToJudge) {
+      const matchedLut = findLutForLocation(loc.line, loc.func, loc.events || []);
+      for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
 
-    if (!isHot) {
-      if (matchedLut.length > 0) {
-        wastedEffortWarnings.push({
-          verdict: 'PY_NON_CRITICAL_COLD',
-          target: `${loc.basename}:${loc.line} (${loc.func})`,
-          line: loc.line,
-          wallSharePct: loc.wallSharePct,
-          ruleId: matchedLut[0].ruleId,
-          reason: `Matched LUT \`${matchedLut[0].ruleId}\`, but profiler measured only ${loc.wallSharePct}% of wall time (<${HOT_SHARE_THRESHOLD_PCT}% threshold) — do NOT waste effort optimizing this cold site.`
-        });
+      const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT ||
+        (s.traceWallUs > 0 && ((loc.syncUs + loc.launchUs + loc.pageableMemcpyUs) / s.traceWallUs) * 100 >= HOT_SHARE_THRESHOLD_PCT);
+
+      if (!isHot) {
+        if (matchedLut.length > 0) {
+          wastedEffortWarnings.push({
+            verdict: 'PY_NON_CRITICAL_COLD',
+            target: `${loc.basename}:${loc.line} (${loc.func})`,
+            line: loc.line,
+            wallSharePct: loc.wallSharePct,
+            ruleId: matchedLut[0].ruleId,
+            reason: `Matched LUT \`${matchedLut[0].ruleId}\`, but Kineto measured only ${loc.wallSharePct}% of wall time (<${HOT_SHARE_THRESHOLD_PCT}% threshold) — do NOT waste effort optimizing this cold site.`
+          });
+        }
+        continue;
       }
-      continue;
+
+      const diag = classifyHotLocation(loc, s, matchedLut);
+      const lutFirst = matchedLut[0] || null;
+      priorities.push({
+        verdict: diag.verdict,
+        confidence: 'profiler-confirmed',
+        source: 'kineto',
+        target: `${loc.basename}:${lutFirst ? lutFirst.line : loc.line} (${loc.func})`,
+        file: loc.file,
+        line: lutFirst ? lutFirst.line : loc.line,
+        frameLine: loc.line,
+        func: loc.func,
+        wallSharePct: loc.wallSharePct,
+        pyWallUs: loc.pyWallUs,
+        syncUs: loc.syncUs,
+        launchUs: loc.launchUs,
+        gpuKernelUs: loc.gpuKernelUs,
+        memcpyUs: loc.memcpyUs,
+        pageableMemcpyUs: loc.pageableMemcpyUs,
+        ruleId: lutFirst?.ruleId || null,
+        trait: lutFirst?.trait || null,
+        code: lutFirst?.code || null,
+        topKernels: loc.topKernels || [],
+        evidence: diag.evidence,
+        action: diag.action
+      });
     }
 
-    const diag = classifyHotLocation(loc, s, matchedLut);
-    const lutFirst = matchedLut[0] || null;
-    priorities.push({
-      verdict: diag.verdict,
-      confidence: 'profiler-confirmed',
-      target: `${loc.basename}:${lutFirst ? lutFirst.line : loc.line} (${loc.func})`,
-      file: loc.file,
-      line: lutFirst ? lutFirst.line : loc.line,
-      frameLine: loc.line,
-      func: loc.func,
-      wallSharePct: loc.wallSharePct,
-      pyWallUs: loc.pyWallUs,
-      syncUs: loc.syncUs,
-      launchUs: loc.launchUs,
-      gpuKernelUs: loc.gpuKernelUs,
-      memcpyUs: loc.memcpyUs,
-      pageableMemcpyUs: loc.pageableMemcpyUs,
-      ruleId: lutFirst?.ruleId || null,
-      trait: lutFirst?.trait || null,
-      code: lutFirst?.code || null,
-      topKernels: loc.topKernels || [],
-      evidence: diag.evidence,
-      action: diag.action
-    });
+    if (kineto.hotLocations.length === 0) {
+      uncertainty.push('Kineto trace contained no `python_function` stack frames; re-capture with `torch.profiler.profile(..., with_stack=True)` to pinpoint exact Python `file:line` sites.');
+    }
   }
 
-  // Demote any static LUT candidates in the source file that were NOT hot in the profiler trace -> PY_NON_CRITICAL_COLD
-  for (const c of candidates) {
-    const key = `${c.ruleId}::${c.line}`;
-    if (matchedCandidateKeys.has(key)) continue;
-    wastedEffortWarnings.push({
-      verdict: 'PY_NON_CRITICAL_COLD',
-      target: `${path.basename(sourcePath || 'source.py')}:${c.line} (${c.func})`,
-      line: c.line,
-      wallSharePct: 0,
-      ruleId: c.ruleId,
-      reason: `Static LUT hit \`${c.ruleId}\` (\`${c.callee}\`) did not appear on the profiler critical path (<${HOT_SHARE_THRESHOLD_PCT}% wall time) — Wasted-Effort Guard suppressed it.`
-    });
+  // 2B. torch._dynamo graph-break & recompile compiler profiler
+  if (dynamo) {
+    profilersUsed.push('dynamo');
+    const relevantBreaks = sourcePath
+      ? dynamo.breaks.filter(b => sameSourceFile(b.file, b.basename, sourcePath))
+      : dynamo.breaks;
+    const breaksToJudge = relevantBreaks.length > 0 ? relevantBreaks : dynamo.breaks;
+
+    for (const b of breaksToJudge) {
+      const matchedLut = findLutForLocation(b.line, b.func, ['graph_break']);
+      for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
+      const lutFirst = matchedLut[0] || null;
+      priorities.push({
+        verdict: 'PY_GRAPH_BREAK',
+        confidence: 'profiler-confirmed',
+        source: 'dynamo',
+        target: `${b.basename}:${b.line} (${b.func})`,
+        file: b.file,
+        line: b.line,
+        func: b.func,
+        wallSharePct: null,
+        count: b.count,
+        ruleId: lutFirst?.ruleId || null,
+        trait: lutFirst?.trait || 'GRAPH_BREAK_BLOCKER',
+        code: lutFirst?.code || null,
+        evidence: `torch._dynamo graph break (${b.count}x, ${b.sourceFormat}): ${b.reason}` +
+          (lutFirst ? ` + LUT \`${lutFirst.ruleId}\`` : ''),
+        action: b.fixPattern || lutFirst?.fixPattern
+      });
+    }
+
+    const relevantRecomp = sourcePath
+      ? dynamo.recompiles.filter(r => sameSourceFile(r.file, r.basename, sourcePath))
+      : dynamo.recompiles;
+    const recompToJudge = relevantRecomp.length > 0 ? relevantRecomp : dynamo.recompiles;
+
+    for (const r of recompToJudge) {
+      priorities.push({
+        verdict: 'PY_DYNAMIC_RECOMPILE',
+        confidence: 'profiler-confirmed',
+        source: 'dynamo',
+        target: `${r.basename}:${r.line} (${r.func})`,
+        file: r.file,
+        line: r.line,
+        func: r.func,
+        wallSharePct: null,
+        count: r.count,
+        ruleId: null,
+        trait: 'GRAPH_BREAK_BLOCKER',
+        code: null,
+        evidence: `torch._dynamo recompiled \`${r.func}\` ${r.count}x${dynamo.summary.cacheLimitHit ? ' (hit cache_size_limit -> eager fallback!)' : ''}: ${r.guardReasons.join('; ')}`,
+        action: r.fixPattern
+      });
+    }
+  }
+
+  // 2C. CPU-only Python sampling profiler (scalene / py-spy speedscope)
+  if (cpuProf) {
+    profilersUsed.push(cpuProf.profiler);
+    const cs = cpuProf.summary;
+    const relevantLocs = sourcePath
+      ? cpuProf.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
+      : cpuProf.hotLocations;
+    const locsToJudge = relevantLocs.length > 0 ? relevantLocs : cpuProf.hotLocations;
+
+    for (const loc of locsToJudge) {
+      const matchedLut = findLutForLocation(loc.line, loc.func, ['python_self_time']);
+      for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
+      const lutFirst = matchedLut[0] || null;
+      const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT || loc.copyMbS >= 200 || loc.gpuPct >= HOT_SHARE_THRESHOLD_PCT;
+
+      if (!isHot) {
+        if (matchedLut.length > 0) {
+          wastedEffortWarnings.push({
+            verdict: 'PY_NON_CRITICAL_COLD',
+            target: `${loc.basename}:${loc.line} (${loc.func})`,
+            line: loc.line,
+            wallSharePct: loc.wallSharePct,
+            ruleId: matchedLut[0].ruleId,
+            reason: `Matched LUT \`${matchedLut[0].ruleId}\`, but ${cpuProf.profiler} measured only ${loc.wallSharePct}% CPU share (<${HOT_SHARE_THRESHOLD_PCT}%) — do NOT optimize this cold line.`
+          });
+        }
+        continue;
+      }
+
+      const lineTotal = Math.max(0.1, (loc.pythonPct || 0) + (loc.nativePct || 0) + (loc.gpuPct || 0));
+      const lineNativeRatio = ((loc.nativePct || 0) + (loc.gpuPct || 0)) / lineTotal;
+
+      let verdict;
+      let evidence;
+      let action;
+
+      if (loc.copyMbS >= 200 || (lutFirst?.trait === 'HIDDEN_COPY_LAYOUT' && loc.copyMbS >= 50)) {
+        verdict = 'PY_PAGEABLE_OR_HIDDEN_COPY';
+        evidence = `${cpuProf.profiler} measured ${loc.copyMbS} MB/s memory copy traffic (${loc.wallSharePct}% CPU share)` +
+          (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
+        action = lutFirst?.fixPattern || 'Eliminate repeated array/tensor copies (`np.asarray`, `torch.as_tensor`, in-place buffer reuse).';
+      } else if (lineNativeRatio >= 0.80 && (loc.pythonPct || 0) < 15) {
+        verdict = 'PY_NATIVE_KERNEL_HANDOFF';
+        const topNat = cpuProf.topNativeFrames?.[0]?.name || 'native C/C++/CUDA extension';
+        evidence = `${cpuProf.profiler} shows ${(lineNativeRatio * 100).toFixed(0)}% of line time (${loc.nativePct}% native C / ${loc.gpuPct}% GPU vs ${loc.pythonPct}% Python) inside native code (\`${topNat}\`).`;
+        action = `Python overhead is minimal; hand off the underlying native kernel (\`${topNat}\`) to \`mousetrap analyze <.cpp|.cu|.ptx|ncu.csv>\`.`;
+      } else if (lutFirst?.trait === 'SERIAL_HOST_IO_GIL') {
+        verdict = 'PY_CPU_STARVATION';
+        evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.pythonPct}% Python / ${loc.nativePct}% C) at LUT \`${lutFirst.ruleId}\` (\`${lutFirst.callee}\`).`;
+        action = lutFirst.fixPattern;
+      } else {
+        verdict = 'PY_INTERPRETER_LOOP_BOUND';
+        evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.pythonPct}% Python self vs ${loc.nativePct}% native C)` +
+          (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
+        action = lutFirst?.fixPattern || 'Vectorize pure-Python loop into NumPy/PyTorch/pandas column ops or move hot loop to C++/Cython/Rust.';
+      }
+
+      priorities.push({
+        verdict,
+        confidence: 'profiler-confirmed',
+        source: cpuProf.profiler,
+        target: `${loc.basename}:${loc.line} (${loc.func})`,
+        file: loc.file,
+        line: loc.line,
+        func: loc.func,
+        wallSharePct: loc.wallSharePct,
+        pythonPct: loc.pythonPct,
+        nativePct: loc.nativePct,
+        copyMbS: loc.copyMbS,
+        ruleId: lutFirst?.ruleId || null,
+        trait: lutFirst?.trait || null,
+        code: loc.code || lutFirst?.code || null,
+        evidence,
+        action
+      });
+    }
+
+    // If py-spy / scalene shows >=80% global native self-time and no Python hot line took ownership, emit handoff
+    if (priorities.length === 0 && cs.nativeShareOfCpuPct >= 80) {
+      const topNat = cpuProf.topNativeFrames?.[0]?.name || 'native C/C++/CUDA library';
+      priorities.push({
+        verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+        confidence: 'profiler-confirmed',
+        source: cpuProf.profiler,
+        target: topNat,
+        file: cpuProf.topNativeFrames?.[0]?.file || null,
+        line: 0,
+        func: topNat,
+        wallSharePct: cs.nativeShareOfCpuPct,
+        evidence: `${cpuProf.profiler} measured ${cs.nativeShareOfCpuPct}% of CPU time inside native C/C++/CUDA code vs ${cs.pythonShareOfCpuPct}% in Python (top native frame: \`${topNat}\`).`,
+        action: `Tuning Python code will yield ~0% gain; hand off native code (\`${topNat}\`) to \`mousetrap analyze <.cpp|.cu|.ptx|ncu.csv>\`.`
+      });
+    }
+  }
+
+  // Demote any static LUT candidates that were NOT confirmed on a wall-time profiler critical path
+  // (only when a wall-time profiler — Kineto or Scalene/py-spy — actually ran; Dynamo alone only reports compile breaks)
+  if (kineto || cpuProf) {
+    for (const c of candidates) {
+      const key = `${c.ruleId}::${c.line}`;
+      if (matchedCandidateKeys.has(key)) continue;
+      wastedEffortWarnings.push({
+        verdict: 'PY_NON_CRITICAL_COLD',
+        target: `${path.basename(sourcePath || 'source.py')}:${c.line} (${c.func})`,
+        line: c.line,
+        wallSharePct: 0,
+        ruleId: c.ruleId,
+        reason: `Static LUT hit \`${c.ruleId}\` (\`${c.callee}\`) did not appear on the profiler critical path (<${HOT_SHARE_THRESHOLD_PCT}% wall time) — Wasted-Effort Guard suppressed it.`
+      });
+    }
   }
 
   // Determine overall top-level verdict
   let topVerdict = priorities[0]?.verdict || null;
   let topAction = priorities[0]?.action || null;
 
-  if (!topVerdict) {
-    // Fallback to global Kineto timeline signals (e.g. trace without python_function frames)
+  if (!topVerdict && kineto) {
+    const s = kineto.summary;
     const wall = s.traceWallUs || 1;
     if ((s.totalSyncUs / wall) * 100 >= 20) {
       topVerdict = 'PY_IMPLICIT_GPU_SYNC';
@@ -309,14 +477,11 @@ export function diagnosePython({
     } else if (s.gpuBusyUs > 0 && s.gpuUtilizationPct < 55) {
       topVerdict = 'PY_CPU_STARVATION';
       topAction = `GPU is idle ${(100 - s.gpuUtilizationPct).toFixed(1)}% of trace wall time; profile and optimize host Python preprocessing/dispatch.`;
-    } else {
-      topVerdict = 'PY_NON_CRITICAL_COLD';
-      topAction = 'No single Python site exceeded the 5% critical threshold; inspect top kernels or re-capture with `with_stack=True`.';
     }
   }
-
-  if (kineto.hotLocations.length === 0) {
-    uncertainty.push('Kineto trace contained no `python_function` stack frames; re-capture with `torch.profiler.profile(..., with_stack=True)` to pinpoint exact Python `file:line` sites.');
+  if (!topVerdict) {
+    topVerdict = 'PY_NON_CRITICAL_COLD';
+    topAction = 'No Python site exceeded the 5% critical threshold or triggered compiler graph breaks.';
   }
 
   return {
@@ -325,18 +490,22 @@ export function diagnosePython({
     verdict: topVerdict,
     action: topAction,
     summary: {
-      parser: scanResult?.parser || 'kineto-only',
+      parser: scanResult?.parser || `${profilersUsed.join('+')}-only`,
+      profilers: profilersUsed,
       pythonVersion: scanResult?.pythonVersion || null,
       importedLibs: scanResult?.importedLibs || [],
       functionCount: scanResult?.functions?.length || 0,
       staticCandidateCount: candidates.length,
       confirmedHotCount: priorities.length,
       coldGuardedCount: wastedEffortWarnings.length,
-      ...s
+      ...(kineto ? kineto.summary : {}),
+      ...(dynamo ? { dynamo: dynamo.summary } : {}),
+      ...(cpuProf ? { cpuProf: cpuProf.summary } : {})
     },
     priorities,
     wastedEffortWarnings,
-    topKernels: kineto.topKernels || [],
+    topKernels: kineto?.topKernels || [],
+    topNativeFrames: cpuProf?.topNativeFrames || [],
     uncertainty
   };
 }

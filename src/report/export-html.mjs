@@ -217,6 +217,8 @@ function renderPythonSection(report) {
         <div class="kpi"><span class="kl">Parser</span><span class="kv">${esc(s.parser || '-')}${s.pythonVersion ? ` ${esc(s.pythonVersion)}` : ''}</span></div>
         ${s.traceWallUs != null ? `<div class="kpi"><span class="kl">Trace Wall</span><span class="kv">${s.traceWallUs} μs</span></div>` : ''}
         ${s.gpuUtilizationPct != null ? `<div class="kpi"><span class="kl">GPU Util</span><span class="kv">${s.gpuUtilizationPct}% (idle ${s.gpuIdleGapUs ?? 0} μs)</span></div>` : ''}
+        ${s.dynamo ? `<div class="kpi"><span class="kl">Dynamo</span><span class="kv">${s.dynamo.graphBreakCount} breaks / ${s.dynamo.recompileCount} recompiles</span></div>` : ''}
+        ${s.cpuProf ? `<div class="kpi"><span class="kl">CPU Split</span><span class="kv">Py ${s.cpuProf.pythonShareOfCpuPct ?? 0}% / Native ${s.cpuProf.nativeShareOfCpuPct ?? 0}%</span></div>` : ''}
         <div class="kpi"><span class="kl">Findings</span><span class="kv">${(report.priorities || []).length} hot / ${(report.wastedEffortWarnings || []).length} cold-guarded</span></div>
       </div>
       <p><strong>Action:</strong> ${esc(report.action)}</p>

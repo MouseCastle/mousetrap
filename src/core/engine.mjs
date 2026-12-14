@@ -14,6 +14,7 @@ import {
   isCsvSource,
   isPythonSource,
   isJsonSource,
+  isTextLogSource,
   compileCuda,
   analyzePtxFile,
   analyzeNcuCsvFile,
@@ -22,7 +23,12 @@ import {
   resolvePythonInterpreter,
   matchPythonLut,
   analyzeKinetoTraceFile,
-  isKinetoTraceObject
+  isKinetoTraceObject,
+  analyzeDynamoLogFile,
+  isDynamoLogText,
+  analyzeCpuProfFile,
+  isScaleneJsonObject,
+  isSpeedscopeJsonObject
 } from '../adapters/index.mjs';
 import { diagnosePython } from '../analyzer/python-verdict.mjs';
 import {
@@ -75,6 +81,9 @@ export function runAnalysis({
   ncuCsvPath = null,
   nsysCsvPath = null,
   kinetoPath = null,
+  dynamoLogPath = null,
+  scalenePath = null,
+  pyspyPath = null,
   pythonBin = '',
   profiler = 'auto',
   staticOnly = false,
@@ -111,14 +120,14 @@ export function runAnalysis({
     return { report, markdown: formatFullReportMarkdown(report) };
   };
 
-  // Standalone Kineto Chrome Trace JSON path (`analyze trace.json --profiler kineto` or auto-detected)
-  if (isJsonSource(absSource) || profiler === 'kineto') {
+  // Standalone JSON profiler path: Kineto Chrome Trace, Scalene JSON, or py-spy Speedscope JSON
+  if (isJsonSource(absSource) || profiler === 'kineto' || profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope') {
     const rawText = fs.readFileSync(absSource, 'utf8');
     const parsedJson = JSON.parse(rawText.replace(/^\uFEFF/, ''));
-    if (profiler === 'kineto' || isKinetoTraceObject(parsedJson)) {
+    if (profiler === 'kineto' || (profiler === 'auto' && isKinetoTraceObject(parsedJson))) {
       const kineto = analyzeKinetoTraceFile({ tracePath: absSource });
       const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, kineto });
-      const report = {
+      return emitOutputs({
         schema: 'mousetrap-ir/0.3',
         mode: 'python',
         submode: 'kineto-only',
@@ -127,32 +136,67 @@ export function runAnalysis({
         sourcePath: absSource,
         gpuPreset: resolvedPreset,
         ...diag
-      };
-      return emitOutputs(report);
+      });
     }
-    throw new Error(`Unrecognized JSON profiler format: ${absSource} (expected Kineto traceEvents JSON).`);
+    if (profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope' || isScaleneJsonObject(parsedJson) || isSpeedscopeJsonObject(parsedJson)) {
+      const cpuProf = analyzeCpuProfFile({ profPath: absSource, format: profiler === 'auto' ? 'auto' : profiler });
+      const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, cpuProf });
+      return emitOutputs({
+        schema: 'mousetrap-ir/0.3',
+        mode: 'python',
+        submode: `${cpuProf.profiler}-only`,
+        generatedAt: new Date().toISOString(),
+        sourceFile: path.basename(absSource),
+        sourcePath: absSource,
+        gpuPreset: resolvedPreset,
+        ...diag
+      });
+    }
+    throw new Error(`Unrecognized JSON profiler format: ${absSource} (expected Kineto traceEvents, Scalene JSON, or py-spy Speedscope JSON).`);
+  }
+
+  // Standalone torch._dynamo log path (`analyze explain.txt --profiler dynamo` or auto-detected `.log`/`.txt`)
+  if (profiler === 'dynamo' || (isTextLogSource(absSource) && isDynamoLogText(fs.readFileSync(absSource, 'utf8').slice(0, 8192)))) {
+    const dynamo = analyzeDynamoLogFile({ logPath: absSource });
+    const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, dynamo });
+    return emitOutputs({
+      schema: 'mousetrap-ir/0.3',
+      mode: 'python',
+      submode: 'dynamo-only',
+      generatedAt: new Date().toISOString(),
+      sourceFile: path.basename(absSource),
+      sourcePath: absSource,
+      gpuPreset: resolvedPreset,
+      ...diag
+    });
   }
 
   // Python path (`.py`):
   //   - `--static`: AST + 6-Trait Mechanical LUT (static-heuristic + uncertainty)
-  //   - `--kineto <trace.json>`: Profiler-First -> AST + LUT fusion (profiler-confirmed + cold guard)
-  //   - Otherwise: if script imports `mousetrap_probe`, run it to collect stage metrics + attach AST/LUT;
-  //     if not probed, run static AST + LUT scan cleanly.
+  //   - `--kineto` / `--dynamo-log` / `--scalene` / `--pyspy`: Profiler-First -> AST + LUT fusion
+  //   - Otherwise: if script imports `mousetrap_probe`, run it to collect stage metrics; else static scan.
   if (isPythonSource(absSource)) {
     const scanResult = scanPythonFile({ sourcePath: absSource, pythonBin });
     const lutResult = matchPythonLut(scanResult);
 
-    if (kinetoPath) {
-      const kineto = analyzeKinetoTraceFile({ tracePath: path.resolve(kinetoPath) });
-      const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto });
+    if (kinetoPath || dynamoLogPath || scalenePath || pyspyPath) {
+      const kineto = kinetoPath ? analyzeKinetoTraceFile({ tracePath: path.resolve(kinetoPath) }) : null;
+      const dynamo = dynamoLogPath ? analyzeDynamoLogFile({ logPath: path.resolve(dynamoLogPath) }) : null;
+      const cpuProf = scalenePath
+        ? analyzeCpuProfFile({ profPath: path.resolve(scalenePath), format: 'scalene' })
+        : (pyspyPath ? analyzeCpuProfFile({ profPath: path.resolve(pyspyPath), format: 'py-spy' }) : null);
+      const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto, dynamo, cpuProf });
       const report = {
         schema: 'mousetrap-ir/0.3',
         mode: 'python',
-        submode: 'kineto-fused',
+        submode: 'profiler-fused',
         generatedAt: new Date().toISOString(),
         sourceFile: path.basename(absSource),
         sourcePath: absSource,
-        kinetoPath: path.resolve(kinetoPath),
+        ...(kinetoPath ? { kinetoPath: path.resolve(kinetoPath) } : {}),
+        ...(dynamoLogPath ? { dynamoLogPath: path.resolve(dynamoLogPath) } : {}),
+        ...(scalenePath ? { scalenePath: path.resolve(scalenePath) } : {}),
+        ...(pyspyPath ? { pyspyPath: path.resolve(pyspyPath) } : {}),
         gpuPreset: resolvedPreset,
         ...diag
       };

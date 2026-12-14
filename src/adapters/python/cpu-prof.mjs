@@ -1,0 +1,282 @@
+/**
+ * mousetrap · Python CPU Sampling Profiler Adapter (`scalene --json` & `py-spy` Speedscope JSON)
+ * Zero-dependency parser for low-overhead CPU-only Python profilers:
+ *   1. Scalene JSON: line-level Python CPU % vs Native C/C++ % vs GPU % vs memory copy MB/s
+ *   2. py-spy Speedscope JSON (`sampled` and `evented` profiles): self/inclusive time + Python vs Native share
+ *
+ * Works cleanly across Windows (`D:\...\file.py`) and POSIX (`/home/.../file.py`) file paths.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { normalizePyFilePath } from './kineto.mjs';
+
+function isNativeFrameFile(file = '', name = '') {
+  const f = String(file || '').toLowerCase();
+  const n = String(name || '').toLowerCase();
+  if (!f || f === '<native>' || f === '[native]') return true;
+  if (/\.(?:so(?:\.\d+)*|dll|pyd|dylib|c|cc|cpp|cxx|h|hpp|cu|rs)$/.test(f)) return true;
+  if (/libtorch|libcuda|libopenblas|libmkl|numpy|scipy|aten::|c10::/.test(f) && !f.endsWith('.py')) return true;
+  if (/^\[native\]|cuda|aten::/.test(n)) return true;
+  return false;
+}
+
+export function isScaleneJsonObject(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.files && typeof obj.files === 'object' && !Array.isArray(obj.files) && (obj.elapsed_time_sec != null || obj.alloc_samples != null || Object.values(obj.files).some(f => Array.isArray(f?.lines))));
+}
+
+export function isSpeedscopeJsonObject(obj) {
+  return Boolean(obj && typeof obj === 'object' && obj.shared && Array.isArray(obj.shared.frames) && Array.isArray(obj.profiles));
+}
+
+export function parseScaleneJson(rawJsonOrObj) {
+  const data = typeof rawJsonOrObj === 'string'
+    ? JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ''))
+    : rawJsonOrObj;
+  if (!isScaleneJsonObject(data)) {
+    throw new Error('Unrecognized Scalene JSON format (expected `files` map with `lines` arrays).');
+  }
+
+  const elapsedSec = Number(data.elapsed_time_sec || 0) || 0;
+  const totalWallUs = +(elapsedSec * 1e6).toFixed(2);
+
+  let totalPyPct = 0;
+  let totalNativePct = 0;
+  let totalSysPct = 0;
+  let totalGpuPct = 0;
+  let maxCopyMbS = 0;
+
+  const hotLocations = [];
+  for (const [rawFile, fInfo] of Object.entries(data.files || {})) {
+    const file = normalizePyFilePath(rawFile);
+    const basename = path.posix.basename(file);
+    const linesArr = Array.isArray(fInfo?.lines) ? fInfo.lines : [];
+    for (const ln of linesArr) {
+      const pyPct = Number(ln.n_cpu_percent_python || 0) || 0;
+      const cPct = Number(ln.n_cpu_percent_c || 0) || 0;
+      const sysPct = Number(ln.n_sys_percent || 0) || 0;
+      const gpuPct = Number(ln.n_gpu_percent || 0) || 0;
+      const copyMbS = Number(ln.n_copy_mb_s || 0) || 0;
+      const peakMb = Number(ln.n_peak_mb || 0) || 0;
+      const wallSharePct = +(pyPct + cPct + sysPct).toFixed(1);
+
+      totalPyPct += pyPct;
+      totalNativePct += cPct;
+      totalSysPct += sysPct;
+      totalGpuPct += gpuPct;
+      if (copyMbS > maxCopyMbS) maxCopyMbS = copyMbS;
+
+      if (wallSharePct < 0.5 && copyMbS < 50 && gpuPct < 1) continue;
+      const lineNo = Number(ln.lineno || ln.line_no || 0);
+      hotLocations.push({
+        file,
+        basename,
+        line: lineNo,
+        func: ln.func || '<line>',
+        code: String(ln.line || '').trim(),
+        wallSharePct,
+        pythonPct: +pyPct.toFixed(1),
+        nativePct: +cPct.toFixed(1),
+        sysPct: +sysPct.toFixed(1),
+        gpuPct: +gpuPct.toFixed(1),
+        copyMbS: +copyMbS.toFixed(1),
+        peakMb: +peakMb.toFixed(1),
+        selfUs: totalWallUs > 0 ? +((wallSharePct / 100) * totalWallUs).toFixed(2) : 0
+      });
+    }
+  }
+
+  hotLocations.sort((a, b) => b.wallSharePct - a.wallSharePct || b.copyMbS - a.copyMbS);
+  const combinedCpuPct = Math.max(0.1, totalPyPct + totalNativePct + totalSysPct);
+  const nativeShareOfCpuPct = +((totalNativePct / combinedCpuPct) * 100).toFixed(1);
+  const pythonShareOfCpuPct = +((totalPyPct / combinedCpuPct) * 100).toFixed(1);
+
+  return {
+    ok: true,
+    profiler: 'scalene',
+    summary: {
+      totalWallUs,
+      elapsedSec: +elapsedSec.toFixed(3),
+      pythonPct: +totalPyPct.toFixed(1),
+      nativePct: +totalNativePct.toFixed(1),
+      sysPct: +totalSysPct.toFixed(1),
+      gpuPct: +totalGpuPct.toFixed(1),
+      pythonShareOfCpuPct,
+      nativeShareOfCpuPct,
+      maxCopyMbS: +maxCopyMbS.toFixed(1)
+    },
+    hotLocations
+  };
+}
+
+function unitToUsMultiplier(unit) {
+  const u = String(unit || 'seconds').toLowerCase();
+  if (u === 'nanoseconds') return 1e-3;
+  if (u === 'microseconds') return 1;
+  if (u === 'milliseconds') return 1e3;
+  if (u === 'seconds') return 1e6;
+  return 1; // none / samples
+}
+
+export function parseSpeedscopeJson(rawJsonOrObj) {
+  const data = typeof rawJsonOrObj === 'string'
+    ? JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ''))
+    : rawJsonOrObj;
+  if (!isSpeedscopeJsonObject(data)) {
+    throw new Error('Unrecognized Speedscope JSON format (expected `shared.frames` and `profiles`).');
+  }
+
+  const frames = data.shared.frames.map(fr => {
+    const file = normalizePyFilePath(fr.file || '');
+    const name = String(fr.name || '<unknown>');
+    return {
+      name,
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(fr.line || 0) || 0,
+      isNative: isNativeFrameFile(file, name)
+    };
+  });
+
+  const selfByKey = new Map();
+  const totalByKey = new Map();
+  let totalWeight = 0;
+  let pythonSelfWeight = 0;
+  let nativeSelfWeight = 0;
+  let unitMult = 1;
+
+  const ensure = (map, fr) => {
+    const key = `${fr.file}:${fr.line}:${fr.name}`;
+    let rec = map.get(key);
+    if (!rec) {
+      rec = { ...fr, weight: 0 };
+      map.set(key, rec);
+    }
+    return rec;
+  };
+
+  for (const prof of data.profiles) {
+    unitMult = unitToUsMultiplier(prof.unit);
+    if (prof.type === 'sampled' && Array.isArray(prof.samples)) {
+      const weights = Array.isArray(prof.weights) ? prof.weights : [];
+      for (let i = 0; i < prof.samples.length; i++) {
+        const stack = prof.samples[i];
+        const w = Number(weights[i] ?? 1) || 0;
+        if (!Array.isArray(stack) || !stack.length || w <= 0) continue;
+        totalWeight += w;
+
+        const leaf = frames[stack[stack.length - 1]];
+        if (leaf) {
+          ensure(selfByKey, leaf).weight += w;
+          if (leaf.isNative) nativeSelfWeight += w;
+          else pythonSelfWeight += w;
+        }
+        const seenInStack = new Set();
+        for (const fIdx of stack) {
+          const fr = frames[fIdx];
+          if (!fr) continue;
+          const k = `${fr.file}:${fr.line}:${fr.name}`;
+          if (seenInStack.has(k)) continue;
+          seenInStack.add(k);
+          ensure(totalByKey, fr).weight += w;
+        }
+      }
+    } else if (prof.type === 'evented' && Array.isArray(prof.events)) {
+      const stack = [];
+      for (const ev of prof.events) {
+        const at = Number(ev.at || 0);
+        if (ev.type === 'O') {
+          stack.push({ frame: ev.frame, start: at, childDur: 0 });
+        } else if (ev.type === 'C' && stack.length > 0) {
+          const top = stack.pop();
+          const dur = Math.max(0, at - top.start);
+          const selfDur = Math.max(0, dur - top.childDur);
+          if (stack.length > 0) stack[stack.length - 1].childDur += dur;
+          totalWeight += selfDur;
+          const fr = frames[top.frame];
+          if (fr) {
+            ensure(selfByKey, fr).weight += selfDur;
+            ensure(totalByKey, fr).weight += dur;
+            if (fr.isNative) nativeSelfWeight += selfDur;
+            else pythonSelfWeight += selfDur;
+          }
+        }
+      }
+    }
+  }
+
+  const denom = Math.max(1e-9, totalWeight);
+  const totalWallUs = +(totalWeight * unitMult).toFixed(2);
+  const pythonShareOfCpuPct = +((pythonSelfWeight / denom) * 100).toFixed(1);
+  const nativeShareOfCpuPct = +((nativeSelfWeight / denom) * 100).toFixed(1);
+
+  // Build hot locations from Python frames (inclusive + self) plus top native frames
+  const allKeys = new Set([...selfByKey.keys(), ...totalByKey.keys()]);
+  const hotLocations = [];
+  const topNativeFrames = [];
+
+  for (const k of allKeys) {
+    const selfRec = selfByKey.get(k);
+    const totRec = totalByKey.get(k);
+    const fr = selfRec || totRec;
+    const selfPct = +(((selfRec?.weight || 0) / denom) * 100).toFixed(1);
+    const totalPct = +(((totRec?.weight || 0) / denom) * 100).toFixed(1);
+    if (fr.isNative) {
+      if (selfPct >= 1) {
+        topNativeFrames.push({
+          name: fr.name,
+          file: fr.file,
+          selfPct,
+          totalUs: +(((selfRec?.weight || 0) * unitMult)).toFixed(2)
+        });
+      }
+      continue;
+    }
+    if (totalPct < 1 && selfPct < 1) continue;
+    hotLocations.push({
+      file: fr.file,
+      basename: fr.basename,
+      line: fr.line,
+      func: fr.name,
+      code: '',
+      wallSharePct: selfPct >= 1 ? selfPct : totalPct,
+      selfPct,
+      inclusivePct: totalPct,
+      pythonPct: selfPct,
+      nativePct: Math.max(0, +(totalPct - selfPct).toFixed(1)),
+      sysPct: 0,
+      gpuPct: 0,
+      copyMbS: 0,
+      selfUs: +(((selfRec?.weight || 0) * unitMult)).toFixed(2)
+    });
+  }
+
+  hotLocations.sort((a, b) => b.selfPct - a.selfPct || b.inclusivePct - a.inclusivePct);
+  topNativeFrames.sort((a, b) => b.selfPct - a.selfPct);
+
+  return {
+    ok: true,
+    profiler: 'py-spy',
+    summary: {
+      totalWallUs,
+      pythonPct: pythonShareOfCpuPct,
+      nativePct: nativeShareOfCpuPct,
+      pythonShareOfCpuPct,
+      nativeShareOfCpuPct,
+      maxCopyMbS: 0
+    },
+    hotLocations,
+    topNativeFrames: topNativeFrames.slice(0, 8)
+  };
+}
+
+export function analyzeCpuProfFile({ profPath, format = 'auto' }) {
+  const raw = fs.readFileSync(path.resolve(profPath), 'utf8');
+  const data = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  if (format === 'scalene' || (format === 'auto' && isScaleneJsonObject(data))) {
+    return parseScaleneJson(data);
+  }
+  if (format === 'py-spy' || format === 'speedscope' || (format === 'auto' && isSpeedscopeJsonObject(data))) {
+    return parseSpeedscopeJson(data);
+  }
+  throw new Error(`Unrecognized Python CPU profiler JSON: ${profPath} (expected Scalene JSON or py-spy Speedscope JSON).`);
+}

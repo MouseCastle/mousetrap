@@ -16,6 +16,8 @@ import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
 import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
 import { matchPythonLut } from '../src/adapters/python/lut.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
+import { parseDynamoLog } from '../src/adapters/python/dynamo.mjs';
+import { parseScaleneJson, parseSpeedscopeJson } from '../src/adapters/python/cpu-prof.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
@@ -791,6 +793,127 @@ try {
     } else {
       console.log('  (Python 3 not installed on host — skipped live mousetrap_probe.py execution; JS fallback verified in test 16)');
     }
+  });
+
+  // 19. torch._dynamo.explain() + TORCH_LOGS graph_breaks & recompiles fusion (Windows + POSIX paths)
+  test('19. torch._dynamo.explain() & TORCH_LOGS graph_breaks/recompiles fusion + standalone log detection', () => {
+    const pyExample = path.join(ROOT, 'examples', 'python_pipeline_bench.py');
+    const dynamoLog = [
+      'Graph Count: 3',
+      'Graph Break Count: 2',
+      'Op Count: 18',
+      'Break Reasons:',
+      '  Break Reason 1:',
+      '    Reason: generic_jump TensorVariable()',
+      '    User Stack:',
+      '      <FrameSummary file D:\\repo\\examples\\python_pipeline_bench.py, line 15 in forward>',
+      '  Break Reason 2:',
+      '    Reason: call_method TensorVariable() item () {}',
+      '    User Stack:',
+      '      <FrameSummary file /home/dev/examples/python_pipeline_bench.py, line 22 in forward>',
+      '[__recompiles] Recompiling function forward in /home/dev/examples/python_pipeline_bench.py:14',
+      '[__recompiles]     triggered by the following guard failure(s):',
+      '[__recompiles]     - 0/0: tensor \'x\' size mismatch at index 0. expected 32, actual 64',
+      '[__recompiles] Recompiling function forward in /home/dev/examples/python_pipeline_bench.py:14',
+      '[__recompiles]     - 0/1: tensor \'x\' size mismatch at index 0. expected 32, actual 128',
+      '[__recompiles] torch._dynamo hit config.cache_size_limit (8), skipping frame'
+    ].join('\n');
+
+    const logPath = path.join(TMP_BUILD, 'dynamo_explain.log');
+    fs.writeFileSync(logPath, dynamoLog, 'utf8');
+
+    const { report, markdown } = runAnalysis({ sourcePath: pyExample, dynamoLogPath: logPath });
+    assert.equal(report.mode, 'python');
+    assert.equal(report.confidence, 'profiler-confirmed');
+    assert.equal(report.summary.dynamo.graphBreakCount, 2);
+    assert.equal(report.summary.dynamo.recompileCount, 2);
+    assert.equal(report.summary.dynamo.cacheLimitHit, true);
+    assert.ok(report.priorities.some(p => p.verdict === 'PY_GRAPH_BREAK' && p.line === 15 && p.ruleId === 'torch.compile.branch_tensor_cond'));
+    assert.ok(report.priorities.some(p => p.verdict === 'PY_GRAPH_BREAK' && p.line === 22));
+    assert.ok(report.priorities.some(p => p.verdict === 'PY_DYNAMIC_RECOMPILE' && p.count === 2));
+    assert.match(markdown, /PY_GRAPH_BREAK/);
+    assert.match(markdown, /PY_DYNAMIC_RECOMPILE/);
+
+    // Standalone .log auto-detection
+    const standalone = runAnalysis({ sourcePath: logPath });
+    assert.equal(standalone.report.mode, 'python');
+    assert.equal(standalone.report.submode, 'dynamo-only');
+    assert.equal(standalone.report.summary.dynamo.graphBreakCount, 2);
+  });
+
+  // 20. Scalene JSON & py-spy Speedscope JSON (sampled + evented) + PY_NATIVE_KERNEL_HANDOFF
+  test('20. Scalene JSON & py-spy Speedscope JSON (Python row loop, copy traffic, cold guard, native handoff)', () => {
+    const pyScript = path.join(TMP_BUILD, 'etl_job.py');
+    fs.writeFileSync(pyScript, [
+      'import pandas as pd',
+      'import numpy as np',
+      'def run_etl(df):',
+      '    out = []',
+      '    for idx, row in df.iterrows():',
+      '        out.append(row["a"] * 2)',
+      '    arr = np.array(out, copy=True)',
+      '    return arr',
+      'def cold_debug(t):',
+      '    for _ in range(1):',
+      '        x = t.item()',
+      '    return x',
+      ''
+    ].join('\n'), 'utf8');
+
+    const scaleneJson = {
+      elapsed_time_sec: 2.5,
+      files: {
+        'D:\\work\\etl_job.py': {
+          percent_cpu_time: 95.0,
+          lines: [
+            { lineno: 5, line: 'for idx, row in df.iterrows():', n_cpu_percent_python: 66.0, n_cpu_percent_c: 5.0, n_sys_percent: 1.0, n_gpu_percent: 0, n_copy_mb_s: 0 },
+            { lineno: 7, line: 'arr = np.array(out, copy=True)', n_cpu_percent_python: 4.0, n_cpu_percent_c: 6.0, n_sys_percent: 0, n_gpu_percent: 0, n_copy_mb_s: 420.0 },
+            { lineno: 11, line: 'x = t.item()', n_cpu_percent_python: 0.8, n_cpu_percent_c: 0.2, n_sys_percent: 0, n_gpu_percent: 0, n_copy_mb_s: 0 }
+          ]
+        }
+      }
+    };
+    const scalenePath = path.join(TMP_BUILD, 'scalene_prof.json');
+    fs.writeFileSync(scalenePath, JSON.stringify(scaleneJson), 'utf8');
+
+    const scRes = runAnalysis({ sourcePath: pyScript, scalenePath });
+    assert.equal(scRes.report.mode, 'python');
+    assert.equal(scRes.report.verdict, 'PY_INTERPRETER_LOOP_BOUND');
+    assert.ok(scRes.report.priorities.some(p => p.verdict === 'PY_INTERPRETER_LOOP_BOUND' && p.ruleId === 'pandas.iterrows'));
+    assert.ok(scRes.report.priorities.some(p => p.verdict === 'PY_PAGEABLE_OR_HIDDEN_COPY' && p.line === 7));
+    assert.ok(scRes.report.wastedEffortWarnings.some(w => w.verdict === 'PY_NON_CRITICAL_COLD' && w.line === 11));
+
+    // py-spy Speedscope sampled JSON where native C/CUDA lib dominates (>=85% self-time) -> PY_NATIVE_KERNEL_HANDOFF
+    const pyspyNative = {
+      $schema: 'https://www.speedscope.app/file-format-schema.json',
+      shared: {
+        frames: [
+          { name: 'infer_step', file: '/app/infer.py', line: 42 },
+          { name: 'aten::mm', file: '/usr/lib/libtorch_cuda.so', line: 0 }
+        ]
+      },
+      profiles: [{
+        type: 'sampled',
+        unit: 'seconds',
+        samples: [[0], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1], [0, 1]],
+        weights: [0.05, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1]
+      }]
+    };
+    const pyspyPath = path.join(TMP_BUILD, 'pyspy_native.json');
+    fs.writeFileSync(pyspyPath, JSON.stringify(pyspyNative), 'utf8');
+    const pyRes = runAnalysis({ sourcePath: pyspyPath });
+    assert.equal(pyRes.report.mode, 'python');
+    assert.equal(pyRes.report.verdict, 'PY_NATIVE_KERNEL_HANDOFF');
+    assert.match(pyRes.report.action, /mousetrap analyze/);
+
+    // py-spy Speedscope evented profile parser sanity check
+    const evented = parseSpeedscopeJson({
+      shared: { frames: [{ name: 'parse_loop', file: 'C:\\app\\job.py', line: 10 }] },
+      profiles: [{ type: 'evented', unit: 'milliseconds', events: [{ type: 'O', at: 0, frame: 0 }, { type: 'C', at: 150, frame: 0 }] }]
+    });
+    assert.equal(evented.summary.pythonShareOfCpuPct, 100);
+    assert.equal(evented.hotLocations[0].basename, 'job.py');
+    assert.equal(evented.hotLocations[0].selfUs, 150000);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

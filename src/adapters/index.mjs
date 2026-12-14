@@ -13,6 +13,14 @@ import { analyzeNsysCsvFile, parseNsysStatsCsv } from './native/nsys.mjs';
 import { scanPythonFile, resolvePythonInterpreter, fallbackJsPythonScan } from './python/ast-scan.mjs';
 import { matchPythonLut, PYTHON_TRAIT_LUT } from './python/lut.mjs';
 import { parseKinetoTrace, analyzeKinetoTraceFile, isKinetoTraceObject } from './python/kineto.mjs';
+import { parseDynamoLog, analyzeDynamoLogFile, isDynamoLogText } from './python/dynamo.mjs';
+import {
+  parseScaleneJson,
+  parseSpeedscopeJson,
+  analyzeCpuProfFile,
+  isScaleneJsonObject,
+  isSpeedscopeJsonObject
+} from './python/cpu-prof.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -74,6 +82,11 @@ export function isJsonSource(sourcePath) {
   return path.extname(sourcePath).toLowerCase() === '.json';
 }
 
+export function isTextLogSource(sourcePath) {
+  const ext = path.extname(sourcePath).toLowerCase();
+  return ext === '.log' || ext === '.txt';
+}
+
 export {
   compileCuda,
   analyzePtxFile,
@@ -90,5 +103,13 @@ export {
   PYTHON_TRAIT_LUT,
   parseKinetoTrace,
   analyzeKinetoTraceFile,
-  isKinetoTraceObject
+  isKinetoTraceObject,
+  parseDynamoLog,
+  analyzeDynamoLogFile,
+  isDynamoLogText,
+  parseScaleneJson,
+  parseSpeedscopeJson,
+  analyzeCpuProfFile,
+  isScaleneJsonObject,
+  isSpeedscopeJsonObject
 };

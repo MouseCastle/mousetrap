@@ -288,6 +288,18 @@ export function formatPythonMarkdown(report) {
       `memcpy ${s.totalMemcpyUs ?? 0} us (pageable ${s.totalPageableMemcpyUs ?? 0} us)`
     );
   }
+  if (s.dynamo) {
+    out.push(
+      `- **torch._dynamo**: graphs ${s.dynamo.graphCount ?? '-'} | graph breaks **${s.dynamo.graphBreakCount}** | ` +
+      `recompiles **${s.dynamo.recompileCount}**${s.dynamo.cacheLimitHit ? ' (cache_size_limit HIT)' : ''}`
+    );
+  }
+  if (s.cpuProf) {
+    out.push(
+      `- **CPU Profiler**: Python ${s.cpuProf.pythonShareOfCpuPct ?? s.cpuProf.pythonPct ?? 0}% vs Native C/CUDA ${s.cpuProf.nativeShareOfCpuPct ?? s.cpuProf.nativePct ?? 0}%` +
+      (s.cpuProf.maxCopyMbS ? ` | max copy ${s.cpuProf.maxCopyMbS} MB/s` : '')
+    );
+  }
   out.push('');
 
   const prios = report.priorities || [];

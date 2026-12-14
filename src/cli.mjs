@@ -16,9 +16,9 @@ function usage() {
   console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
-  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv|file.py|kineto.json> [options]
+  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv|file.py|trace.json|dynamo.log> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
-    --profiler <name>      auto | ncu | nsys | kineto
+    --profiler <name>      auto | ncu | nsys | kineto | dynamo | scalene | py-spy
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
@@ -31,6 +31,9 @@ Usage:
     --ncu-csv <file>       Optional Nsight Compute (--csv) export to fuse with .cu/.ptx
     --nsys-csv <file>      Optional Nsight Systems (stats --format csv) export
     --kineto <file.json>   Optional PyTorch Kineto Chrome Trace JSON to fuse with .py
+    --dynamo-log <file>    Optional torch._dynamo.explain() / TORCH_LOGS output to fuse with .py
+    --scalene <file.json>  Optional Scalene JSON profile to fuse with .py
+    --pyspy <file.json>    Optional py-spy Speedscope JSON profile to fuse with .py
     --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
     --static               Static scan only (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
@@ -88,6 +91,9 @@ try {
     let ncuCsvPath = null;
     let nsysCsvPath = null;
     let kinetoPath = null;
+    let dynamoLogPath = null;
+    let scalenePath = null;
+    let pyspyPath = null;
     let pythonBin = '';
     let outJsonPath = null;
     let exportHtmlPath = null;
@@ -115,6 +121,9 @@ try {
       else if (a === '--ncu-csv' && args[i + 1]) ncuCsvPath = args[++i];
       else if (a === '--nsys-csv' && args[i + 1]) nsysCsvPath = args[++i];
       else if (a === '--kineto' && args[i + 1]) kinetoPath = args[++i];
+      else if (a === '--dynamo-log' && args[i + 1]) dynamoLogPath = args[++i];
+      else if (a === '--scalene' && args[i + 1]) scalenePath = args[++i];
+      else if ((a === '--pyspy' || a === '--py-spy') && args[i + 1]) pyspyPath = args[++i];
       else if (a === '--python' && args[i + 1]) pythonBin = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
@@ -142,6 +151,9 @@ try {
       ncuCsvPath,
       nsysCsvPath,
       kinetoPath,
+      dynamoLogPath,
+      scalenePath,
+      pyspyPath,
       pythonBin,
       staticOnly,
       exportHtmlPath,
