@@ -257,8 +257,8 @@ export function locateC5002RootCause(srcLines, vecEntry, fnStartLine) {
   const reason = vecEntry.reason || '';
   const cat = vecEntry.category || '';
 
-  // Floating-point reduction (MSVC 1105/1104, Clang fp-reduction, GCC fp-reduction)
-  if (cat === 'fp-reduction' || cat === 'scalar-dep' || reason === '1105' || reason === '1104') {
+  // Floating-point reduction / loop-carried scalar recurrence (MSVC 1105/1104, Clang/GCC fp-reduction or generic blocked)
+  if (cat === 'fp-reduction' || cat === 'scalar-dep' || cat === 'blocked' || cat === 'data-dep' || reason === '1105' || reason === '1104') {
     for (let ln = lo + 1; ln <= hi; ln++) {
       const code = (srcLines[ln - 1] || '').trim();
       if (!code || code.startsWith('//')) continue;

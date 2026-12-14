@@ -27,7 +27,7 @@ MT_NOINLINE float gamma_reduce_slow(
     for (int k = 0; k < n; ++k) {
         float v = src[k] * gain[k] + 0.5f;
         total_energy += v;
-        dst[k] = v;
+        dst[k] = v + total_energy * 1e-4f;
     }
     return total_energy;
 }

@@ -114,7 +114,7 @@ export function compileClang({
 
 function classifyClangReason(detail) {
   const d = detail.toLowerCase();
-  if (/floating-point|reorder|fast-math|fp/.test(d)) return { reason: 'fp-reduction', category: 'fp-reduction' };
+  if (/floating-point|reorder|fast-math|\bfp\b|reduction|recurrence|loop-carried/.test(d)) return { reason: 'fp-reduction', category: 'fp-reduction' };
   if (/cannot identify array bounds|aliasing|unsafe dependent memory|dependence/.test(d)) return { reason: 'data-dep', category: 'data-dep' };
   if (/non-contiguous|strided|interleave|gather|scatter/.test(d)) return { reason: 'non-unit-stride', category: 'non-unit-stride' };
   if (/induction|trip count|could not determine number of loop iterations/.test(d)) return { reason: 'induction-var', category: 'induction-var' };
@@ -187,8 +187,8 @@ export function parseUnixAsmForFunction(asmText, fnName, srcPath, fnStartLine, f
   const isArm64 = detectIsa(isaHint) === 'arm64' || /\.(?:4s|2d|8h|16b)\b|\bldaxr\b|\bstlxr\b|\bmov\s+x\d+,\s*x\d+/m.test(text);
   const maxLanes = isArm64 ? 4 : 8; // NEON 128-bit = 4xf32; AVX2 256-bit = 8xf32
 
-  // Match demangled/mangled label containing fnName (Linux `_Z...fnName...:` or macOS `__Z...fnName...:`)
-  const labelRe = new RegExp(`^(_?_Z[A-Za-z0-9_]*${fnName}[A-Za-z0-9_]*|_?${fnName}):\\s*$`, 'm');
+  // Match demangled/mangled label containing fnName (Linux `_Z...fnName...:` or macOS `__Z...fnName...: ; @...`)
+  const labelRe = new RegExp(`^(_?_Z[A-Za-z0-9_]*${fnName}[A-Za-z0-9_]*|_?${fnName}):(?:\\s*(?:;|#|//).*)?$`, 'm');
   const m = labelRe.exec(text);
   if (!m) {
     return {
