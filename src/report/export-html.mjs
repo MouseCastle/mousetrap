@@ -14,11 +14,21 @@ function esc(s) {
 function badgeClass(verdict) {
   switch (verdict) {
     case 'SIMD_BLOCKED':
-    case 'SYNC_LOCK_BOUND': return 'b-crit';
-    case 'MEMORY_BW_BOUND': return 'b-high';
+    case 'SYNC_LOCK_BOUND':
+    case 'PY_IMPLICIT_GPU_SYNC':
+    case 'PY_GRAPH_BREAK':
+    case 'PY_DYNAMIC_RECOMPILE': return 'b-crit';
+    case 'MEMORY_BW_BOUND':
+    case 'PY_LAUNCH_OVERHEAD':
+    case 'PY_PAGEABLE_OR_HIDDEN_COPY':
+    case 'PY_CPU_STARVATION':
+    case 'PY_INTERPRETER_LOOP_BOUND': return 'b-high';
     case 'SYNC_OVERHEAD':
-    case 'COMPUTE_BOUND': return 'b-med';
-    case 'NON_CRITICAL_IDLE': return 'b-idle';
+    case 'COMPUTE_BOUND':
+    case 'PY_NATIVE_KERNEL_HANDOFF':
+    case 'PY_STATIC_CANDIDATES': return 'b-med';
+    case 'NON_CRITICAL_IDLE':
+    case 'PY_NON_CRITICAL_COLD': return 'b-idle';
     default: return 'b-low';
   }
 }
@@ -187,10 +197,40 @@ function renderNsysSection(report) {
     </section>`;
 }
 
+function renderPythonSection(report) {
+  const s = report.summary || {};
+  const rows = (report.priorities || []).map(p => `
+      <tr>
+        <td class="mono">${esc(p.target || `${report.sourceFile}:${p.line} (${p.func})`)}</td>
+        <td class="num">${p.wallSharePct != null ? `${p.wallSharePct}%` : '<span class="muted">static</span>'}</td>
+        <td><span class="badge ${badgeClass(p.verdict)}">${esc(p.verdict)}</span></td>
+        <td class="mono">${esc(p.ruleId || '-')}</td>
+        <td>${esc(p.action)}</td>
+      </tr>`).join('\n');
+  const warnItems = (report.wastedEffortWarnings || []).map(w => `
+      <li><strong>${esc(w.target)}</strong> (${w.wallSharePct}% wall): ${esc(w.reason)}</li>`).join('\n');
+  const uncItems = (report.uncertainty || []).map(u => `<li>${esc(u)}</li>`).join('\n');
+  return `
+    <section class="card">
+      <h2>Python Bottleneck Analysis · <span class="badge ${badgeClass(report.verdict)}">${esc(report.verdict)}</span> <span class="muted">(${esc(report.confidence)})</span></h2>
+      <div class="kpis">
+        <div class="kpi"><span class="kl">Parser</span><span class="kv">${esc(s.parser || '-')}${s.pythonVersion ? ` ${esc(s.pythonVersion)}` : ''}</span></div>
+        ${s.traceWallUs != null ? `<div class="kpi"><span class="kl">Trace Wall</span><span class="kv">${s.traceWallUs} μs</span></div>` : ''}
+        ${s.gpuUtilizationPct != null ? `<div class="kpi"><span class="kl">GPU Util</span><span class="kv">${s.gpuUtilizationPct}% (idle ${s.gpuIdleGapUs ?? 0} μs)</span></div>` : ''}
+        <div class="kpi"><span class="kl">Findings</span><span class="kv">${(report.priorities || []).length} hot / ${(report.wastedEffortWarnings || []).length} cold-guarded</span></div>
+      </div>
+      <p><strong>Action:</strong> ${esc(report.action)}</p>
+      ${rows ? `<table><thead><tr><th>Location</th><th class="num">Wall %</th><th>Verdict</th><th>LUT Rule</th><th>Fix Pattern</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
+      ${warnItems ? `<div class="warn-box"><h3>Wasted-Effort Guard (PY_NON_CRITICAL_COLD)</h3><ul>${warnItems}</ul></div>` : ''}
+      ${uncItems ? `<div class="warn-box"><h3>Uncertainty / Profiler Cross-Check</h3><ul>${uncItems}</ul></div>` : ''}
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
   let bodyContent = '';
-  if (report.mode === 'ncu') bodyContent = renderNcuSection(report);
+  if (report.mode === 'python') bodyContent = renderPythonSection(report);
+  else if (report.mode === 'ncu') bodyContent = renderNcuSection(report);
   else if (report.mode === 'nsys') bodyContent = renderNsysSection(report);
   else if (report.mode === 'cuda') {
     bodyContent = renderCudaSection(report)

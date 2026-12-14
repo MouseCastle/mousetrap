@@ -8,16 +8,17 @@
  *   mousetrap diff <base.json> <head.json> [--json]
  *   mousetrap mcp
  */
-import { runAnalysis, runDiffFiles, startMcpServer } from './mcp/server.mjs';
+import { runAnalysis, runDiffFiles } from './core/engine.mjs';
+import { startMcpServer } from './mcp/server.mjs';
 import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 
 function usage() {
-  console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
-  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv> [options]
+  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv|file.py|kineto.json> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
-    --profiler <name>      auto | ncu | nsys (for .csv profiler exports)
+    --profiler <name>      auto | ncu | nsys | kineto
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
@@ -29,7 +30,9 @@ Usage:
     --ptxas-log <file>     Optional ptxas -v log paired with a .ptx input
     --ncu-csv <file>       Optional Nsight Compute (--csv) export to fuse with .cu/.ptx
     --nsys-csv <file>      Optional Nsight Systems (stats --format csv) export
-    --static               Compile-only static scan (no execution)
+    --kineto <file.json>   Optional PyTorch Kineto Chrome Trace JSON to fuse with .py
+    --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
+    --static               Static scan only (no execution)
     --peak-bw <GB/s>       Host DRAM peak BW reference (default ${DEFAULT_PEAK_BW_GBS})
     --numa-bw <GB/s>       Cross-NUMA remote BW reference (default 24)
     --bar-bw <GB/s>        PCIe BAR/DMA BW reference (default 12)
@@ -84,6 +87,8 @@ try {
     let ptxasLogPath = null;
     let ncuCsvPath = null;
     let nsysCsvPath = null;
+    let kinetoPath = null;
+    let pythonBin = '';
     let outJsonPath = null;
     let exportHtmlPath = null;
     let asJson = false;
@@ -109,6 +114,8 @@ try {
       else if (a === '--ptxas-log' && args[i + 1]) ptxasLogPath = args[++i];
       else if (a === '--ncu-csv' && args[i + 1]) ncuCsvPath = args[++i];
       else if (a === '--nsys-csv' && args[i + 1]) nsysCsvPath = args[++i];
+      else if (a === '--kineto' && args[i + 1]) kinetoPath = args[++i];
+      else if (a === '--python' && args[i + 1]) pythonBin = args[++i];
       else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
       else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
       else if (a === '--json') asJson = true;
@@ -134,6 +141,8 @@ try {
       ptxasLogPath,
       ncuCsvPath,
       nsysCsvPath,
+      kinetoPath,
+      pythonBin,
       staticOnly,
       exportHtmlPath,
       outJsonPath

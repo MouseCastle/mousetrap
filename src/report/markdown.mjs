@@ -271,7 +271,82 @@ export function formatNsysMarkdown(report) {
   return out.join('\n');
 }
 
+export function formatPythonMarkdown(report) {
+  const out = [];
+  const s = report.summary || {};
+  out.push(`# MouseTrap Python Bottleneck Analysis: \`${report.sourceFile}\``);
+  out.push(
+    `- **Verdict**: **${report.verdict}** (\`${report.confidence}\`)` +
+    ` | **Parser**: ${s.parser || '-'}${s.pythonVersion ? ` (${s.pythonVersion})` : ''}` +
+    (s.traceWallUs != null ? ` | **Trace Wall**: ${s.traceWallUs} us | **GPU Util**: ${s.gpuUtilizationPct ?? 0}% (idle gap ${s.gpuIdleGapUs ?? 0} us)` : '')
+  );
+  out.push(`- **Action**: ${report.action}`);
+  if (s.traceWallUs != null) {
+    out.push(
+      `- **Kineto Timeline**: GPU kernels ${s.totalGpuKernelUs ?? 0} us (${s.kernelInstances ?? 0} launches, avg ${s.avgKernelUs ?? '-'} us) | ` +
+      `CUDA sync ${s.totalSyncUs ?? 0} us | launch API ${s.totalLaunchUs ?? 0} us | ` +
+      `memcpy ${s.totalMemcpyUs ?? 0} us (pageable ${s.totalPageableMemcpyUs ?? 0} us)`
+    );
+  }
+  out.push('');
+
+  const prios = report.priorities || [];
+  if (prios.length > 0) {
+    out.push(report.confidence === 'profiler-confirmed'
+      ? '### Confirmed Critical-Path Findings (Ranked by Wall Share)'
+      : '### Static AST + Mechanical Trait LUT Candidates (`static-heuristic`)');
+    out.push('| Location | Wall Share | Verdict | LUT / Trait | Fix Pattern |');
+    out.push('|---|---:|---|---|---|');
+    for (const p of prios) {
+      const loc = p.target || `${report.sourceFile}:${p.line} (${p.func})`;
+      const share = p.wallSharePct != null ? `${p.wallSharePct}%` : 'unmeasured';
+      const lutTag = p.ruleId ? `\`${p.ruleId}\` (${p.trait})` : '-';
+      out.push(`| \`${loc}\` | ${share} | **${p.verdict}** | ${lutTag} | ${p.action} |`);
+    }
+    out.push('');
+    for (let i = 0; i < Math.min(prios.length, 8); i++) {
+      const p = prios[i];
+      const loc = p.target || `${report.sourceFile}:${p.line} (${p.func})`;
+      out.push(`${i + 1}. **[${p.verdict}] \`${loc}\`** (${p.confidence})`);
+      if (p.code) out.push(`   - **Code**: \`${p.code}\``);
+      out.push(`   - **Evidence**: ${p.evidence}`);
+      out.push(`   - **Action**: ${p.action}`);
+    }
+    out.push('');
+  }
+
+  const warns = report.wastedEffortWarnings || [];
+  if (warns.length > 0) {
+    out.push('### Wasted-Effort Guard (`PY_NON_CRITICAL_COLD` — Do NOT Optimize First)');
+    for (const w of warns) {
+      out.push(`- **\`${w.target}\`** (${w.wallSharePct}% wall): ${w.reason}`);
+    }
+    out.push('');
+  }
+
+  const topK = report.topKernels || [];
+  if (topK.length > 0) {
+    out.push('### Top Correlated GPU Kernels (Handoff Targets)');
+    out.push('| Kernel | Total Time | Launches | Avg Time |');
+    out.push('|---|---:|---:|---:|');
+    for (const k of topK.slice(0, 8)) {
+      out.push(`| \`${k.shortName || k.name}\` | ${k.totalUs} us | ${k.count} | ${k.avgUs} us |`);
+    }
+    out.push('');
+  }
+
+  const unc = report.uncertainty || [];
+  if (unc.length > 0) {
+    out.push('### Uncertainty / Profiler Cross-Check');
+    for (const u of unc) out.push(`- ${u}`);
+    out.push('');
+  }
+
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
+  if (report.mode === 'python') return formatPythonMarkdown(report);
   if (report.mode === 'ncu') return formatNcuMarkdown(report);
   if (report.mode === 'nsys') return formatNsysMarkdown(report);
   if (report.mode === 'cuda') return formatCudaMarkdown(report);

@@ -7,12 +7,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runAnalysis } from '../src/mcp/server.mjs';
-import { parseClangRemarks, parseUnixAsmForFunction } from '../src/adapters/clang.mjs';
-import { parseGccRemarks } from '../src/adapters/gcc.mjs';
-import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/cuda.mjs';
-import { parseNcuCsv } from '../src/adapters/ncu.mjs';
-import { parseNsysStatsCsv } from '../src/adapters/nsys.mjs';
+import { runAnalysis } from '../src/core/engine.mjs';
+import { parseClangRemarks, parseUnixAsmForFunction } from '../src/adapters/native/clang.mjs';
+import { parseGccRemarks } from '../src/adapters/native/gcc.mjs';
+import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/native/cuda.mjs';
+import { parseNcuCsv } from '../src/adapters/native/ncu.mjs';
+import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
+import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
+import { matchPythonLut } from '../src/adapters/python/lut.mjs';
+import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
+import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
 import { analyzeRun } from '../src/analyzer/critical-path.mjs';
@@ -652,6 +656,141 @@ try {
     assert.equal(wideParsed[0].theoreticalOccupancyPct, 66.7);
     assert.equal(wideParsed[0].occupancyLimitWarps, 32);
     assert.equal(wideParsed[0].sharedMemBytes, 65536);
+  });
+
+  // 16. Python AST + 6-Trait Mechanical LUT static scan (including import aliases + pure-JS fallback)
+  test('16. Python AST + 6-Trait Mechanical LUT static scan (alias resolution, static-heuristic + JS fallback)', () => {
+    const pyExample = path.join(ROOT, 'examples', 'python_pipeline_bench.py');
+    const { report, markdown } = runAnalysis({ sourcePath: pyExample, staticOnly: true });
+    assert.equal(report.mode, 'python');
+    assert.equal(report.confidence, 'static-heuristic');
+    assert.equal(report.verdict, 'PY_STATIC_CANDIDATES');
+    assert.ok(report.uncertainty.length > 0, 'Static-only Python scan must emit explicit uncertainty');
+
+    const ruleIds = new Set(report.priorities.map(p => p.ruleId));
+    assert.ok(ruleIds.has('torch.tensor.item'), 'Must detect .item() in hot loop');
+    assert.ok(ruleIds.has('torch.to_blocking_h2d'), 'Must detect blocking .to("cuda") without non_blocking=True');
+    assert.ok(ruleIds.has('torch.cat_stack_in_loop'), 'Must resolve `import torch as th` alias for th.cat');
+    assert.ok(ruleIds.has('torch.compile.branch_tensor_cond'), 'Must detect data-dependent branch in forward()');
+    assert.ok(ruleIds.has('host.json_pickle_in_loop'), 'Must detect json.loads inside hot loop');
+    assert.match(markdown, /static-heuristic/);
+
+    // Pure-JS fallback (when no Python binary exists) must still catch core alias + loop patterns cleanly
+    const fbScan = fallbackJsPythonScan(fs.readFileSync(pyExample, 'utf8'));
+    assert.equal(fbScan.parser, 'js-fallback');
+    const fbLut = matchPythonLut(fbScan);
+    const fbIds = new Set(fbLut.candidates.map(c => c.ruleId));
+    assert.ok(fbIds.has('torch.tensor.item'));
+    assert.ok(fbIds.has('torch.cat_stack_in_loop'));
+    assert.ok(fbIds.has('torch.to_blocking_h2d'));
+  });
+
+  // 17. Profiler-First Kineto JSON fusion: hot PY_IMPLICIT_GPU_SYNC, cold PY_NON_CRITICAL_COLD guard,
+  //     LUT-less PY_LAUNCH_OVERHEAD, and PY_NATIVE_KERNEL_HANDOFF + HTML export
+  test('17. Kineto Profiler-First fusion (Windows/POSIX paths, cold guard, LUT-less launch overhead, native handoff)', () => {
+    const pyExample = path.join(ROOT, 'examples', 'python_pipeline_bench.py');
+    // Synthetic Kineto trace mixing Windows path format for hot forward() and cold_epoch_summary()
+    const kinetoSyncTrace = {
+      traceEvents: [
+        // Hot forward() frame (0..10000 us -> 98% wall) calling cudaStreamSynchronize (4500 us) + pageable H2D (2000 us)
+        { ph: 'X', cat: 'python_function', name: 'D:\\repo\\examples\\python_pipeline_bench.py(15): forward', ts: 0, dur: 10000, tid: 1 },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::_local_scalar_dense', ts: 500, dur: 4600, tid: 1, args: { correlation: 101 } },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaStreamSynchronize', ts: 550, dur: 4500, tid: 1, args: { correlation: 101 } },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaMemcpyAsync', ts: 6000, dur: 300, tid: 1, args: { correlation: 102 } },
+        { ph: 'X', cat: 'gpu_memcpy', name: 'Memcpy HtoD (Pageable -> Device)', ts: 6050, dur: 2000, tid: 7, args: { correlation: 102, bytes: 16777216 } },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 8200, dur: 20, tid: 1, args: { correlation: 103 } },
+        { ph: 'X', cat: 'kernel', name: 'void ampere_sgemm_128x64_nn(float*)', ts: 8230, dur: 1200, tid: 7, args: { correlation: 103 } },
+        // Cold epoch summary (10000..10120 us -> ~1.2% wall): even though it has .item(), MUST be guarded as PY_NON_CRITICAL_COLD!
+        { ph: 'X', cat: 'python_function', name: '/home/dev/examples/python_pipeline_bench.py(28): cold_epoch_summary', ts: 10000, dur: 120, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaStreamSynchronize', ts: 10020, dur: 80, tid: 1, args: { correlation: 104 } }
+      ]
+    };
+    const tracePath = path.join(TMP_BUILD, 'kineto_sync.json');
+    const htmlPath = path.join(TMP_BUILD, 'python_report.html');
+    fs.writeFileSync(tracePath, JSON.stringify(kinetoSyncTrace), 'utf8');
+
+    const { report, markdown } = runAnalysis({
+      sourcePath: pyExample,
+      kinetoPath: tracePath,
+      exportHtmlPath: htmlPath
+    });
+    assert.equal(report.mode, 'python');
+    assert.equal(report.confidence, 'profiler-confirmed');
+    assert.equal(report.verdict, 'PY_IMPLICIT_GPU_SYNC');
+    assert.ok(report.wastedEffortWarnings.some(w => w.verdict === 'PY_NON_CRITICAL_COLD' && /cold_epoch_summary/.test(w.target)),
+      'Cold .item() (<5% wall) must be suppressed by PY_NON_CRITICAL_COLD Wasted-Effort Guard');
+    assert.match(markdown, /PY_IMPLICIT_GPU_SYNC/);
+    assert.match(markdown, /PY_NON_CRITICAL_COLD/);
+    assert.ok(fs.existsSync(htmlPath) && fs.readFileSync(htmlPath, 'utf8').includes('PY_IMPLICIT_GPU_SYNC'));
+
+    // Standalone Kineto trace (no .py source, no LUT): native GPU kernel dominates (>=85% GPU util) -> PY_NATIVE_KERNEL_HANDOFF
+    const nativeHandoffTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/workspace/infer.py(88): decode_layer', ts: 0, dur: 10000, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 10, dur: 15, tid: 1, args: { correlation: 201 } },
+        { ph: 'X', cat: 'kernel', name: 'void flash_attn_fwd_fp16(const half*, half*)', ts: 30, dur: 9200, tid: 7, args: { correlation: 201 } }
+      ]
+    };
+    const handoffPath = path.join(TMP_BUILD, 'kineto_handoff.json');
+    fs.writeFileSync(handoffPath, JSON.stringify(nativeHandoffTrace), 'utf8');
+    const hRes = runAnalysis({ sourcePath: handoffPath });
+    assert.equal(hRes.report.mode, 'python');
+    assert.equal(hRes.report.verdict, 'PY_NATIVE_KERNEL_HANDOFF');
+    assert.match(hRes.report.action, /mousetrap analyze/);
+
+    // Standalone Kineto trace without LUT: tiny-kernel launch flood -> PY_LAUNCH_OVERHEAD
+    const launchEvents = [
+      { ph: 'X', cat: 'python_function', name: '/workspace/custom_ext.py(40): custom_decode', ts: 0, dur: 2000, tid: 1 }
+    ];
+    for (let i = 0; i < 40; i++) {
+      launchEvents.push({ ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: i * 50, dur: 35, tid: 1, args: { correlation: 300 + i } });
+      launchEvents.push({ ph: 'X', cat: 'kernel', name: 'void tiny_custom_op(float*)', ts: i * 50 + 36, dur: 6, tid: 7, args: { correlation: 300 + i } });
+    }
+    const launchParsed = parseKinetoTrace({ traceEvents: launchEvents });
+    const launchDiag = diagnosePython({ kineto: launchParsed });
+    assert.equal(launchDiag.verdict, 'PY_LAUNCH_OVERHEAD');
+  });
+
+  // 18. Cross-platform mousetrap_probe.py live execution + MCP Content-Type-first / UTF-8 BOM framing
+  test('18. mousetrap_probe.py runtime metrics + MCP Content-Length (Content-Type-first & BOM) framing', () => {
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const mkFrame = (obj, extraHdr = '') => {
+      const s = JSON.stringify(obj);
+      return `${extraHdr}Content-Length: ${Buffer.byteLength(s, 'utf8')}\r\n\r\n${s}`;
+    };
+    const payload = '\uFEFF'
+      + mkFrame({ jsonrpc: '2.0', id: 101, method: 'initialize', params: { protocolVersion: '2025-03-26' } }, 'Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n')
+      + mkFrame({ jsonrpc: '2.0', id: 102, method: 'ping' });
+    const mcpRes = spawnSync(process.execPath, [cliPath, 'mcp'], { input: payload, encoding: 'utf8', timeout: 10000 });
+    assert.equal(mcpRes.status, 0, mcpRes.stderr);
+    assert.match(mcpRes.stdout, /Content-Length:\s*\d+/i);
+    assert.match(mcpRes.stdout, /"id":101.*"name":"mousetrap"/);
+    assert.match(mcpRes.stdout, /"id":102.*"result":\{\}/);
+
+    const py = resolvePythonInterpreter();
+    if (py) {
+      const probeScript = path.join(TMP_BUILD, 'live_py_probe.py');
+      fs.writeFileSync(probeScript, [
+        'import mousetrap_probe as mt',
+        'run = mt.Run("PyProbe_Live", warmup_iters=2, measure_iters=5, work_items=100)',
+        's1 = run.stage("CPU - Prep", "prep_data", thread="Main")',
+        'for i in range(7):',
+        '    if i == 2: run.mark_measure_start()',
+        '    with s1.work_scope(i >= 2, logical_bytes=4096):',
+        '        _ = sum(range(200))',
+        'run.finish(True)',
+        'mt.emit_json()',
+        ''
+      ].join('\n'), 'utf8');
+      const { report } = runAnalysis({ sourcePath: probeScript });
+      assert.equal(report.mode, 'runtime');
+      assert.equal(report.language, 'python');
+      assert.equal(report.runs.length, 1);
+      assert.equal(report.runs[0].id, 'PyProbe_Live');
+      assert.ok(report.runs[0].wallUs > 0);
+    } else {
+      console.log('  (Python 3 not installed on host — skipped live mousetrap_probe.py execution; JS fallback verified in test 16)');
+    }
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

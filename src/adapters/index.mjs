@@ -4,12 +4,15 @@
  * macOS (Apple Clang ARM64/x86_64), and CUDA (.cu -> nvcc), or honors explicit `--compiler`.
  */
 import path from 'node:path';
-import { compileMsvc, resolveMsvcToolchain } from './msvc.mjs';
-import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './clang.mjs';
-import { compileGcc, resolveGccToolchain, parseGccRemarks } from './gcc.mjs';
-import { compileCuda, analyzePtxFile, analyzePtxText } from './cuda.mjs';
-import { analyzeNcuCsvFile, parseNcuCsv, fusePtxAndNcu } from './ncu.mjs';
-import { analyzeNsysCsvFile, parseNsysStatsCsv } from './nsys.mjs';
+import { compileMsvc, resolveMsvcToolchain } from './native/msvc.mjs';
+import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './native/clang.mjs';
+import { compileGcc, resolveGccToolchain, parseGccRemarks } from './native/gcc.mjs';
+import { compileCuda, analyzePtxFile, analyzePtxText } from './native/cuda.mjs';
+import { analyzeNcuCsvFile, parseNcuCsv, fusePtxAndNcu } from './native/ncu.mjs';
+import { analyzeNsysCsvFile, parseNsysStatsCsv } from './native/nsys.mjs';
+import { scanPythonFile, resolvePythonInterpreter, fallbackJsPythonScan } from './python/ast-scan.mjs';
+import { matchPythonLut, PYTHON_TRAIT_LUT } from './python/lut.mjs';
+import { parseKinetoTrace, analyzeKinetoTraceFile, isKinetoTraceObject } from './python/kineto.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -63,6 +66,14 @@ export function isCsvSource(sourcePath) {
   return path.extname(sourcePath).toLowerCase() === '.csv';
 }
 
+export function isPythonSource(sourcePath) {
+  return path.extname(sourcePath).toLowerCase() === '.py';
+}
+
+export function isJsonSource(sourcePath) {
+  return path.extname(sourcePath).toLowerCase() === '.json';
+}
+
 export {
   compileCuda,
   analyzePtxFile,
@@ -71,5 +82,13 @@ export {
   parseNcuCsv,
   fusePtxAndNcu,
   analyzeNsysCsvFile,
-  parseNsysStatsCsv
+  parseNsysStatsCsv,
+  scanPythonFile,
+  resolvePythonInterpreter,
+  fallbackJsPythonScan,
+  matchPythonLut,
+  PYTHON_TRAIT_LUT,
+  parseKinetoTrace,
+  analyzeKinetoTraceFile,
+  isKinetoTraceObject
 };

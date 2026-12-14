@@ -1,0 +1,342 @@
+/**
+ * mousetrap · Python Bottleneck Verdict Engine (IR v0.3)
+ * Enforces the core ordering invariant:
+ *   1. Profiler Critical Path FIRST (wall share >= 5%, GPU busy/idle gap, corr-linked CUDA runtime)
+ *   2. Python AST Context + 6-Trait Mechanical LUT SECOND (explains WHY + concrete 1-line fix)
+ *   3. Static-only (`--static`) emits `static-heuristic` + explicit `uncertainty` (never claims confirmed hotness)
+ *
+ * Verdicts:
+ *   - PY_NON_CRITICAL_COLD       (<5% wall time — Wasted-Effort Guard: do NOT optimize even if LUT matched)
+ *   - PY_IMPLICIT_GPU_SYNC       (.item()/.cpu()/nonzero/mask causing cudaStreamSynchronize bubble)
+ *   - PY_LAUNCH_OVERHEAD         (CPU dispatch > GPU kernel time / tiny kernel flood)
+ *   - PY_PAGEABLE_OR_HIDDEN_COPY (pageable H2D, blocking .to('cuda'), redundant aten::copy_/.contiguous())
+ *   - PY_GRAPH_BREAK             (torch.compile graph break in forward())
+ *   - PY_DYNAMIC_RECOMPILE       (torch.compile dynamic shape recompile thrash)
+ *   - PY_CPU_STARVATION          (high GPU idle gap while Python host CPU/IO/GIL holds critical path)
+ *   - PY_INTERPRETER_LOOP_BOUND  (pure-Python row/element loop dominating CPU time)
+ *   - PY_NATIVE_KERNEL_HANDOFF   (>=80% time in native GPU/C++ kernel — hand off to .cu/.ptx/ncu analysis)
+ */
+import path from 'node:path';
+import { normalizePyFilePath } from '../adapters/python/kineto.mjs';
+
+const HOT_SHARE_THRESHOLD_PCT = 5.0;
+
+function sameSourceFile(locFile, locBase, targetPath) {
+  if (!targetPath) return true;
+  const normTarget = normalizePyFilePath(targetPath).toLowerCase();
+  const normLoc = normalizePyFilePath(locFile).toLowerCase();
+  if (normLoc === normTarget) return true;
+  if (normLoc.endsWith(`/${path.posix.basename(normTarget)}`) || normTarget.endsWith(`/${normLoc}`)) return true;
+  return String(locBase || '').toLowerCase() === path.posix.basename(normTarget);
+}
+
+function traitToVerdict(trait) {
+  switch (trait) {
+    case 'IMPLICIT_GPU_SYNC': return 'PY_IMPLICIT_GPU_SYNC';
+    case 'HIDDEN_COPY_LAYOUT': return 'PY_PAGEABLE_OR_HIDDEN_COPY';
+    case 'LOOP_ALLOC_DISPATCH': return 'PY_LAUNCH_OVERHEAD';
+    case 'GRAPH_BREAK_BLOCKER': return 'PY_GRAPH_BREAK';
+    case 'PY_ROW_LOOP': return 'PY_INTERPRETER_LOOP_BOUND';
+    case 'SERIAL_HOST_IO_GIL': return 'PY_CPU_STARVATION';
+    default: return 'PY_INTERPRETER_LOOP_BOUND';
+  }
+}
+
+function classifyHotLocation(loc, traceSummary, matchedLut) {
+  const wallUs = traceSummary.traceWallUs || 1;
+  const syncSharePct = +((loc.syncUs / wallUs) * 100).toFixed(1);
+  const launchSharePct = +((loc.launchUs / wallUs) * 100).toFixed(1);
+  const memcpySharePct = +((loc.memcpyUs / wallUs) * 100).toFixed(1);
+  const pageableSharePct = +((loc.pageableMemcpyUs / wallUs) * 100).toFixed(1);
+  const copySharePct = +((loc.atenCopyUs / wallUs) * 100).toFixed(1);
+  const gpuSharePct = +((loc.gpuKernelUs / wallUs) * 100).toFixed(1);
+
+  const lutHint = matchedLut[0] || null;
+
+  // 1. Implicit or explicit GPU sync stall
+  if (
+    syncSharePct >= 15 ||
+    (loc.syncCalls > 0 && loc.gpuKernelUs > 0 && loc.syncUs > loc.gpuKernelUs * 0.45) ||
+    (loc.syncCalls > 0 && lutHint?.trait === 'IMPLICIT_GPU_SYNC')
+  ) {
+    return {
+      verdict: 'PY_IMPLICIT_GPU_SYNC',
+      evidence: `cuda*Synchronize spent ${loc.syncUs} us (${syncSharePct}% of trace, ${loc.syncCalls} calls)` +
+        (lutHint ? ` matching LUT \`${lutHint.ruleId}\` (\`${lutHint.callee}\`)` : ' (confirmed via Kineto corr/stack even without LUT match)'),
+      action: lutHint?.fixPattern || 'Remove implicit host-device synchronization (`.item()`, `.cpu()`, `nonzero()`, mask indexing) from the hot loop.'
+    };
+  }
+
+  // 2. Tiny-kernel CPU launch overhead bound
+  if (
+    (loc.launchCount >= 5 && loc.avgKernelUs != null && loc.avgKernelUs < 25 && launchSharePct >= 10) ||
+    (loc.gpuKernelUs > 0 && loc.launchUs > loc.gpuKernelUs * 0.5 && loc.launchUs >= 20)
+  ) {
+    return {
+      verdict: 'PY_LAUNCH_OVERHEAD',
+      evidence: `CPU launch dispatch ${loc.launchUs} us (${loc.launchCount} launches) vs GPU kernel ${loc.gpuKernelUs} us (avg ${loc.avgKernelUs ?? '?'} us/kernel)` +
+        (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
+      action: lutHint?.fixPattern || 'Fuse tiny ops with `torch.compile`, capture steady-state step in a CUDA Graph, or hoist loop allocations.'
+    };
+  }
+
+  // 3. Pageable H2D / hidden copy / layout copy
+  if (
+    pageableSharePct >= 8 ||
+    memcpySharePct >= 18 ||
+    copySharePct >= 15 ||
+    (lutHint?.trait === 'HIDDEN_COPY_LAYOUT' && (loc.memcpyUs > 0 || loc.atenCopyUs > 0))
+  ) {
+    return {
+      verdict: 'PY_PAGEABLE_OR_HIDDEN_COPY',
+      evidence: `Transfer/copy overhead: memcpy ${loc.memcpyUs} us (pageable ${loc.pageableMemcpyUs} us, H2D ${loc.h2dUs} us, D2H ${loc.d2hUs} us), aten copy ${loc.atenCopyUs} us` +
+        (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
+      action: lutHint?.fixPattern || 'Use pinned host memory + `.to(device, non_blocking=True)` and eliminate redundant `.contiguous()` / `.clone()` copies.'
+    };
+  }
+
+  // 4. Native GPU kernel handoff (>=80% of wall or dominant GPU execution with low Python overhead)
+  if (
+    gpuSharePct >= 55 &&
+    syncSharePct < 10 &&
+    launchSharePct < 15 &&
+    traceSummary.gpuUtilizationPct >= 75
+  ) {
+    const topK = loc.topKernels?.[0]?.name || 'top CUDA kernel';
+    return {
+      verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+      evidence: `GPU kernels account for ${loc.gpuKernelUs} us (${gpuSharePct}% of trace, overall GPU util ${traceSummary.gpuUtilizationPct}%) with low Python sync/launch overhead (top kernel: \`${topK}\`).`,
+      action: `Tuning Python code will yield ~0% gain; hand off \`${topK}\` to \`mousetrap analyze <.cu|.ptx|ncu.csv>\` for kernel-level optimization.`
+    };
+  }
+
+  // 5. Pure Python row loop vs GPU CPU starvation
+  if (lutHint?.trait === 'PY_ROW_LOOP' || (traceSummary.gpuBusyUs === 0 && loc.cpuOpUs < loc.pyWallUs * 0.35)) {
+    return {
+      verdict: 'PY_INTERPRETER_LOOP_BOUND',
+      evidence: `Python frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace) with low native op share (${loc.cpuOpUs} us)` +
+        (lutHint ? ` matching LUT \`${lutHint.ruleId}\`` : ''),
+      action: lutHint?.fixPattern || 'Vectorize inner Python loop into NumPy/PyTorch/pandas column ops or move hot loop to C++/Triton.'
+    };
+  }
+
+  if (traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct < 60 && loc.pyWallUs > loc.gpuKernelUs * 1.2) {
+    return {
+      verdict: 'PY_CPU_STARVATION',
+      evidence: `GPU idle gap is ${traceSummary.gpuIdleGapUs} us (GPU util ${traceSummary.gpuUtilizationPct}%) while Python host frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace)` +
+        (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
+      action: lutHint?.fixPattern || 'GPU is starved by host Python CPU/IO work; offload preprocessing to async DataLoader workers or vectorize host code before tuning GPU kernels.'
+    };
+  }
+
+  if (lutHint) {
+    return {
+      verdict: traitToVerdict(lutHint.trait),
+      evidence: `Hot frame (${loc.wallSharePct}% of trace, ${loc.pyWallUs} us) matched LUT \`${lutHint.ruleId}\` (\`${lutHint.callee}\`).`,
+      action: lutHint.fixPattern
+    };
+  }
+
+  return {
+    verdict: traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct >= 75
+      ? 'PY_NATIVE_KERNEL_HANDOFF'
+      : 'PY_INTERPRETER_LOOP_BOUND',
+    evidence: `Hot frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace; GPU kernel ${loc.gpuKernelUs} us, sync ${loc.syncUs} us, launch ${loc.launchUs} us).`,
+    action: traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct >= 75
+      ? 'Inspect underlying native GPU kernels via `mousetrap analyze <.cu|.ptx|ncu.csv>`.'
+      : 'Profile line-level Python CPU time or vectorize host operations inside this function.'
+  };
+}
+
+export function diagnosePython({
+  sourcePath = null,
+  scanResult = null,
+  lutResult = null,
+  kineto = null
+}) {
+  const candidates = lutResult?.candidates || [];
+  const uncertainty = [];
+
+  if (scanResult?.parser === 'js-fallback') {
+    uncertainty.push('Python interpreter was not found on PATH; used lightweight JS fallback scanner (pass --python <path> for full Python AST precision).');
+  }
+
+  // Case 1: Static-only scan (no profiler attached) -> static-heuristic only, NEVER claim confirmed hotness
+  if (!kineto) {
+    uncertainty.push('Static Python AST + LUT scan only: actual wall-time share and GPU idle gaps are unmeasured. Attach `--kineto <trace.json>` (torch.profiler) or run with `mousetrap_probe.py` to confirm hot paths and filter <5% cold lines.');
+    const staticFindings = candidates.map(c => ({
+      ...c,
+      verdict: traitToVerdict(c.trait),
+      confidence: 'static-heuristic',
+      wallSharePct: null,
+      wastedEffort: false,
+      evidence: `${c.explanation} (loopDepth=${c.loopDepth}, inForward=${c.inForward})`,
+      action: c.fixPattern
+    }));
+
+    return {
+      ok: true,
+      confidence: 'static-heuristic',
+      verdict: staticFindings.length > 0 ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN',
+      action: staticFindings.length > 0
+        ? 'Confirm which static candidates sit on the critical path (>=5% wall time) using `--kineto <trace.json>` before editing.'
+        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--kineto`) to measure actual hot functions.',
+      summary: {
+        parser: scanResult?.parser || 'none',
+        pythonVersion: scanResult?.pythonVersion || null,
+        importedLibs: scanResult?.importedLibs || [],
+        functionCount: scanResult?.functions?.length || 0,
+        staticCandidateCount: staticFindings.length,
+        confirmedHotCount: 0,
+        coldGuardedCount: 0
+      },
+      priorities: staticFindings,
+      wastedEffortWarnings: [],
+      uncertainty
+    };
+  }
+
+  // Case 2: Profiler-first fusion (Kineto critical path -> AST + LUT explanation)
+  const s = kineto.summary;
+  const relevantLocs = sourcePath
+    ? kineto.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
+    : kineto.hotLocations;
+  const locsToJudge = relevantLocs.length > 0 ? relevantLocs : kineto.hotLocations;
+
+  const matchedCandidateKeys = new Set();
+  const priorities = [];
+  const wastedEffortWarnings = [];
+
+  // Map AST function spans to help match function-header Python frames (e.g. `forward` line 12 -> LUT hit inside `forward` lines 12-40)
+  const fnSpans = scanResult?.functions || [];
+  const findLutForLoc = (loc) => {
+    const exact = candidates.filter(c => c.line === loc.line);
+    if (exact.length > 0) return exact;
+    // Also match candidates inside the enclosing AST function if Kineto recorded the function entry line
+    const fn = fnSpans.find(f =>
+      (f.startLine === loc.line || f.name === loc.func || f.qualname.endsWith(`.${loc.func}`)) &&
+      loc.line >= f.startLine && loc.line <= f.endLine
+    );
+    if (!fn) return [];
+    // Narrow to candidates whose confirmedBy events overlap with observed Kineto events on this frame
+    const inFn = candidates.filter(c => c.line >= fn.startLine && c.line <= fn.endLine);
+    const evSet = new Set(loc.events || []);
+    const evMatched = inFn.filter(c => (c.confirmedBy || []).some(k => [...evSet].some(ev => ev.includes(k))));
+    return evMatched.length > 0 ? evMatched : inFn;
+  };
+
+  for (const loc of locsToJudge) {
+    const matchedLut = findLutForLoc(loc);
+    for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
+
+    const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT ||
+      (s.traceWallUs > 0 && ((loc.syncUs + loc.launchUs + loc.pageableMemcpyUs) / s.traceWallUs) * 100 >= HOT_SHARE_THRESHOLD_PCT);
+
+    if (!isHot) {
+      if (matchedLut.length > 0) {
+        wastedEffortWarnings.push({
+          verdict: 'PY_NON_CRITICAL_COLD',
+          target: `${loc.basename}:${loc.line} (${loc.func})`,
+          line: loc.line,
+          wallSharePct: loc.wallSharePct,
+          ruleId: matchedLut[0].ruleId,
+          reason: `Matched LUT \`${matchedLut[0].ruleId}\`, but profiler measured only ${loc.wallSharePct}% of wall time (<${HOT_SHARE_THRESHOLD_PCT}% threshold) — do NOT waste effort optimizing this cold site.`
+        });
+      }
+      continue;
+    }
+
+    const diag = classifyHotLocation(loc, s, matchedLut);
+    const lutFirst = matchedLut[0] || null;
+    priorities.push({
+      verdict: diag.verdict,
+      confidence: 'profiler-confirmed',
+      target: `${loc.basename}:${lutFirst ? lutFirst.line : loc.line} (${loc.func})`,
+      file: loc.file,
+      line: lutFirst ? lutFirst.line : loc.line,
+      frameLine: loc.line,
+      func: loc.func,
+      wallSharePct: loc.wallSharePct,
+      pyWallUs: loc.pyWallUs,
+      syncUs: loc.syncUs,
+      launchUs: loc.launchUs,
+      gpuKernelUs: loc.gpuKernelUs,
+      memcpyUs: loc.memcpyUs,
+      pageableMemcpyUs: loc.pageableMemcpyUs,
+      ruleId: lutFirst?.ruleId || null,
+      trait: lutFirst?.trait || null,
+      code: lutFirst?.code || null,
+      topKernels: loc.topKernels || [],
+      evidence: diag.evidence,
+      action: diag.action
+    });
+  }
+
+  // Demote any static LUT candidates in the source file that were NOT hot in the profiler trace -> PY_NON_CRITICAL_COLD
+  for (const c of candidates) {
+    const key = `${c.ruleId}::${c.line}`;
+    if (matchedCandidateKeys.has(key)) continue;
+    wastedEffortWarnings.push({
+      verdict: 'PY_NON_CRITICAL_COLD',
+      target: `${path.basename(sourcePath || 'source.py')}:${c.line} (${c.func})`,
+      line: c.line,
+      wallSharePct: 0,
+      ruleId: c.ruleId,
+      reason: `Static LUT hit \`${c.ruleId}\` (\`${c.callee}\`) did not appear on the profiler critical path (<${HOT_SHARE_THRESHOLD_PCT}% wall time) — Wasted-Effort Guard suppressed it.`
+    });
+  }
+
+  // Determine overall top-level verdict
+  let topVerdict = priorities[0]?.verdict || null;
+  let topAction = priorities[0]?.action || null;
+
+  if (!topVerdict) {
+    // Fallback to global Kineto timeline signals (e.g. trace without python_function frames)
+    const wall = s.traceWallUs || 1;
+    if ((s.totalSyncUs / wall) * 100 >= 20) {
+      topVerdict = 'PY_IMPLICIT_GPU_SYNC';
+      topAction = 'Eliminate host-GPU `cuda*Synchronize` stalls (`.item()`, `.cpu()`, `nonzero()`) in the hot loop.';
+    } else if (s.totalLaunchCount >= 10 && s.avgKernelUs != null && s.avgKernelUs < 25 && (s.totalLaunchUs / wall) * 100 >= 15) {
+      topVerdict = 'PY_LAUNCH_OVERHEAD';
+      topAction = 'Fuse small ops with `torch.compile` or capture decode/inference step in a CUDA Graph.';
+    } else if ((s.totalPageableMemcpyUs / wall) * 100 >= 10 || (s.totalAtenCopyUs / wall) * 100 >= 20) {
+      topVerdict = 'PY_PAGEABLE_OR_HIDDEN_COPY';
+      topAction = 'Switch host buffers to pinned memory with `.to(device, non_blocking=True)` and remove redundant copies.';
+    } else if (s.gpuUtilizationPct >= 80) {
+      topVerdict = 'PY_NATIVE_KERNEL_HANDOFF';
+      const topK = kineto.topKernels?.[0]?.shortName || 'top GPU kernel';
+      topAction = `GPU is ${s.gpuUtilizationPct}% active with low Python overhead; hand off \`${topK}\` to \`mousetrap analyze <.cu|.ptx|ncu.csv>\`.`;
+    } else if (s.gpuBusyUs > 0 && s.gpuUtilizationPct < 55) {
+      topVerdict = 'PY_CPU_STARVATION';
+      topAction = `GPU is idle ${(100 - s.gpuUtilizationPct).toFixed(1)}% of trace wall time; profile and optimize host Python preprocessing/dispatch.`;
+    } else {
+      topVerdict = 'PY_NON_CRITICAL_COLD';
+      topAction = 'No single Python site exceeded the 5% critical threshold; inspect top kernels or re-capture with `with_stack=True`.';
+    }
+  }
+
+  if (kineto.hotLocations.length === 0) {
+    uncertainty.push('Kineto trace contained no `python_function` stack frames; re-capture with `torch.profiler.profile(..., with_stack=True)` to pinpoint exact Python `file:line` sites.');
+  }
+
+  return {
+    ok: true,
+    confidence: 'profiler-confirmed',
+    verdict: topVerdict,
+    action: topAction,
+    summary: {
+      parser: scanResult?.parser || 'kineto-only',
+      pythonVersion: scanResult?.pythonVersion || null,
+      importedLibs: scanResult?.importedLibs || [],
+      functionCount: scanResult?.functions?.length || 0,
+      staticCandidateCount: candidates.length,
+      confirmedHotCount: priorities.length,
+      coldGuardedCount: wastedEffortWarnings.length,
+      ...s
+    },
+    priorities,
+    wastedEffortWarnings,
+    topKernels: kineto.topKernels || [],
+    uncertainty
+  };
+}
