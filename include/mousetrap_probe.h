@@ -11,6 +11,7 @@
  *   stage.work_scope(active, logical_bytes, bar_dma_bytes)
  */
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -44,6 +45,26 @@ inline double us_since(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::micro>(b - a).count();
 }
 
+inline uint64_t ns_since(Clock::time_point a, Clock::time_point b) {
+    const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+    return dt > 0 ? static_cast<uint64_t>(dt) : 0ULL;
+}
+
+// Copyable lock-free atomic uint64 wrapper so shared StageMeter stays zero-lock across worker threads
+// while preserving value-copy semantics for RunSnapshot.
+struct AtomicU64 {
+    std::atomic<uint64_t> val{0};
+    AtomicU64() = default;
+    explicit AtomicU64(uint64_t init) : val(init) {}
+    AtomicU64(const AtomicU64& o) : val(o.val.load(std::memory_order_relaxed)) {}
+    AtomicU64& operator=(const AtomicU64& o) {
+        val.store(o.val.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        return *this;
+    }
+    void add(uint64_t delta) { val.fetch_add(delta, std::memory_order_relaxed); }
+    uint64_t load() const { return val.load(std::memory_order_relaxed); }
+};
+
 struct StageMeter {
     std::string role;
     std::string fn;
@@ -68,6 +89,29 @@ struct StageMeter {
     bool has_gpu_timing = false;
     bool has_transfer_timing = false;
     bool uses_tensor_core = false;
+    AtomicU64 atomic_compute_ns;
+    AtomicU64 atomic_wait_ns;
+    AtomicU64 atomic_bytes;
+    AtomicU64 atomic_bar_bytes;
+    AtomicU64 atomic_work_calls;
+    AtomicU64 atomic_wait_calls;
+
+    void finalize_atomic_totals() {
+        const uint64_t c_ns = atomic_compute_ns.load();
+        const uint64_t w_ns = atomic_wait_ns.load();
+        if (c_ns > 0) compute_us += static_cast<double>(c_ns) * 1e-3;
+        if (w_ns > 0) wait_us += static_cast<double>(w_ns) * 1e-3;
+        bytes_total += atomic_bytes.load();
+        bar_bytes_total += atomic_bar_bytes.load();
+        work_calls += atomic_work_calls.load();
+        wait_calls += atomic_wait_calls.load();
+        atomic_compute_ns = AtomicU64(0);
+        atomic_wait_ns = AtomicU64(0);
+        atomic_bytes = AtomicU64(0);
+        atomic_bar_bytes = AtomicU64(0);
+        atomic_work_calls = AtomicU64(0);
+        atomic_wait_calls = AtomicU64(0);
+    }
 
     StageMeter& set_domain(std::string domain) {
         memoryDomain = std::move(domain);
@@ -94,10 +138,10 @@ struct StageMeter {
               t0(enabled ? Clock::now() : Clock::time_point{}) {}
         ~WorkScope() {
             if (active) {
-                m->compute_us += us_since(t0, Clock::now());
-                m->bytes_total += bytes;
-                m->bar_bytes_total += bar_bytes;
-                m->work_calls += 1;
+                m->atomic_compute_ns.add(ns_since(t0, Clock::now()));
+                if (bytes) m->atomic_bytes.add(bytes);
+                if (bar_bytes) m->atomic_bar_bytes.add(bar_bytes);
+                m->atomic_work_calls.add(1);
             }
         }
         WorkScope(const WorkScope&) = delete;
@@ -115,8 +159,8 @@ struct StageMeter {
         }
         ~WaitScope() {
             if (active) {
-                m->wait_us += us_since(t0, Clock::now());
-                m->wait_calls += 1;
+                m->atomic_wait_ns.add(ns_since(t0, Clock::now()));
+                m->atomic_wait_calls.add(1);
             }
         }
         WaitScope(const WaitScope&) = delete;
@@ -327,6 +371,8 @@ struct EquivalenceReport {
     bool pass = true;
     int cases_tested = 0;
     int cases_passed = 0;
+    int repeat_runs = 1;
+    bool unordered = false;
     double rtol = 1e-5;
     double atol = 1e-6;
     bool input_immutability_checked = false;
@@ -486,11 +532,12 @@ inline EquivalenceReport verify_buffers(
 }
 
 /**
- * Runtime Semantic Equivalence Gate for C++ SIMD / Fast-Route / In-place optimizations.
+ * Runtime Semantic Equivalence Gate for C++ SIMD / Fast-Route / Multi-thread / In-place optimizations.
  * Verifies:
- *   1. Input immutability via FNV-1a 64-bit buffer digest (catches unsafe in-place mutation: INPUT_MUTATION_VIOLATION)
+ *   1. Input immutability via FNV-1a 64-bit buffer digest (INPUT_MUTATION_VIOLATION)
  *   2. Output length contract (CONTRACT_MISMATCH)
  *   3. Bit-exact integer or rtol/atol floating-point equivalence + optional top-k rank agreement (VALUE_DRIFT)
+ *   4. Optional `unordered=true` canonical sorting for multi-thread completion order & `repeat_runs` race check (CONCURRENCY_FLAKE)
  */
 template <typename BaseFn, typename CandFn, typename InT>
 inline EquivalenceReport verify_equivalence(
@@ -500,45 +547,69 @@ inline EquivalenceReport verify_equivalence(
     double rtol = 1e-5,
     double atol = 1e-6,
     bool check_input_immutability = true,
-    size_t topk = 0
+    size_t topk = 0,
+    bool unordered = false,
+    int repeat_runs = 1
 ) {
+    const int repeats = (repeat_runs > 1) ? repeat_runs : 1;
     EquivalenceReport rep;
     rep.attached = true;
     rep.cases_tested = static_cast<int>(test_cases.size());
+    rep.repeat_runs = repeats;
+    rep.unordered = unordered;
     rep.rtol = rtol;
     rep.atol = atol;
     rep.input_immutability_checked = check_input_immutability;
 
     for (size_t idx = 0; idx < test_cases.size(); ++idx) {
         std::vector<InT> base_in = test_cases[idx];
-        std::vector<InT> cand_in = test_cases[idx];
-        const uint64_t pre_hash = check_input_immutability ? snapshot_buffer_hash(cand_in) : 0;
+        auto base_out = baseline_fn(base_in);
+        if (unordered) {
+            std::sort(base_out.begin(), base_out.end());
+        }
 
-        const auto base_out = baseline_fn(base_in);
-        const auto cand_out = candidate_fn(cand_in);
+        bool all_repeats_ok = true;
+        for (int rep_idx = 0; rep_idx < repeats; ++rep_idx) {
+            std::vector<InT> cand_in = test_cases[idx];
+            const uint64_t pre_hash = check_input_immutability ? snapshot_buffer_hash(cand_in) : 0;
+            auto cand_out = candidate_fn(cand_in);
+            if (unordered) {
+                std::sort(cand_out.begin(), cand_out.end());
+            }
 
-        bool case_ok = true;
-        if (check_input_immutability) {
-            const uint64_t post_hash = snapshot_buffer_hash(cand_in);
-            if (post_hash != pre_hash) {
-                case_ok = false;
-                rep.input_mutation_violations++;
-                rep.violations.push_back({
-                    static_cast<int>(idx),
-                    "INPUT_MUTATION_VIOLATION",
-                    "Candidate mutated caller input buffer in-place; unsafe unless caller explicitly transfers ownership."
-                });
+            bool run_ok = true;
+            if (check_input_immutability) {
+                const uint64_t post_hash = snapshot_buffer_hash(cand_in);
+                if (post_hash != pre_hash) {
+                    run_ok = false;
+                    rep.input_mutation_violations++;
+                    rep.violations.push_back({
+                        static_cast<int>(idx),
+                        "INPUT_MUTATION_VIOLATION",
+                        "Candidate mutated caller input buffer in-place; unsafe unless caller explicitly transfers ownership."
+                    });
+                }
+            }
+
+            const size_t before_v = rep.violations.size();
+            if (!detail::compare_buffers_into(
+                    base_out.data(), base_out.size(),
+                    cand_out.data(), cand_out.size(),
+                    static_cast<int>(idx), rtol, atol, topk, rep)) {
+                run_ok = false;
+                if (rep_idx > 0 && rep.violations.size() > before_v) {
+                    rep.violations.back().code = "CONCURRENCY_FLAKE";
+                    rep.violations.back().detail = "[repeat#" + std::to_string(rep_idx) + "] " + rep.violations.back().detail;
+                }
+            }
+
+            if (!run_ok) {
+                all_repeats_ok = false;
+                break;
             }
         }
 
-        if (!detail::compare_buffers_into(
-                base_out.data(), base_out.size(),
-                cand_out.data(), cand_out.size(),
-                static_cast<int>(idx), rtol, atol, topk, rep)) {
-            case_ok = false;
-        }
-
-        if (case_ok) rep.cases_passed++;
+        if (all_repeats_ok) rep.cases_passed++;
     }
 
     rep.pass = (rep.cases_tested > 0) && rep.violations.empty();
@@ -645,6 +716,8 @@ public:
                 std::fprintf(out, "        \"pass\": %s,\n", eq.pass ? "true" : "false");
                 std::fprintf(out, "        \"casesTested\": %d,\n", eq.cases_tested);
                 std::fprintf(out, "        \"casesPassed\": %d,\n", eq.cases_passed);
+                std::fprintf(out, "        \"repeatRuns\": %d,\n", eq.repeat_runs);
+                std::fprintf(out, "        \"unordered\": %s,\n", eq.unordered ? "true" : "false");
                 std::fprintf(out, "        \"rtol\": %.6g,\n", eq.rtol);
                 std::fprintf(out, "        \"atol\": %.6g,\n", eq.atol);
                 std::fprintf(out, "        \"inputImmutabilityChecked\": %s,\n", eq.input_immutability_checked ? "true" : "false");
@@ -713,7 +786,8 @@ public:
         snap.equivalence = equivalence_;
         snap.wall_us_per_iter = measure_ > 0 ? (total_wall / static_cast<double>(measure_)) : total_wall;
         int crossings = 0;
-        for (const auto& m : meters_) {
+        for (auto& m : meters_) {
+            m.finalize_atomic_totals();
             if (!m.channelOut.empty()) {
                 snap.channels.push_back(m.channelOut);
                 crossings++;

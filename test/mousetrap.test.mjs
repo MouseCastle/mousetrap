@@ -1627,6 +1627,119 @@ try {
     assert.match(diffFlaky.stdout, /CONCURRENCY_FLAKE/);
   });
 
+  // 29. Live C++17 multi-thread shared atomic StageMeter + unordered & repeat_runs CONCURRENCY_FLAKE gate
+  test('29. Live C++17 multi-thread lock-free atomic StageMeter + unordered & repeat_runs CONCURRENCY_FLAKE diff exit 2', () => {
+    const cppMtDir = path.join(TMP_BUILD, 'cpp_mt_eq');
+    fs.mkdirSync(cppMtDir, { recursive: true });
+    const baseCpp = path.join(cppMtDir, 'mt_base.cpp');
+    const goodCpp = path.join(cppMtDir, 'mt_unordered_good.cpp');
+    const flakyCpp = path.join(cppMtDir, 'mt_flaky_race.cpp');
+    const baseJson = path.join(cppMtDir, 'b.json');
+    const goodJson = path.join(cppMtDir, 'g.json');
+    const flakyJson = path.join(cppMtDir, 'f.json');
+
+    const hdr = [
+      '#include "mousetrap_probe.h"',
+      '#include <algorithm>',
+      '#include <cassert>',
+      '#include <thread>',
+      '#include <vector>',
+      'static std::vector<float> base_work(const std::vector<float>& in) {',
+      '    std::vector<float> out(in.size());',
+      '    for (size_t i = 0; i < in.size(); ++i) out[i] = in[i] * 2.0f;',
+      '    return out;',
+      '}',
+    ].join('\n');
+
+    fs.writeFileSync(baseCpp, [
+      hdr,
+      'int main() {',
+      '    mousetrap::Run run("CppMT_Base", 0, 1, 400);',
+      '    auto& s = run.stage("Pool - Workers", "base_work", "Workers");',
+      '    run.mark_measure_start();',
+      '    std::vector<std::thread> threads;',
+      '    for (int t = 0; t < 4; ++t) {',
+      '        threads.emplace_back([&]() {',
+      '            for (int k = 0; k < 100; ++k) {',
+      '                auto sc = s.work_scope(true, 64);',
+      '                volatile float acc = 0.0f;',
+      '                for (int i = 0; i < 64; ++i) acc += static_cast<float>(i);',
+      '                (void)acc;',
+      '            }',
+      '        });',
+      '    }',
+      '    for (auto& th : threads) th.join();',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(goodCpp, [
+      hdr,
+      'static std::vector<float> cand_unordered(const std::vector<float>& in) {',
+      '    std::vector<float> out = base_work(in);',
+      '    std::reverse(out.begin(), out.end());',
+      '    return out;',
+      '}',
+      'int main() {',
+      '    std::vector<std::vector<float>> cases = {{1.0f, 3.0f, 2.0f, 5.0f}};',
+      '    auto eq = mousetrap::verify_equivalence(base_work, cand_unordered, cases, 1e-5, 1e-6, true, 0, /*unordered=*/true, /*repeat_runs=*/3);',
+      '    assert(eq.pass && eq.unordered && eq.repeat_runs == 3);',
+      '    mousetrap::Run run("CppMT_UnorderedGood", 0, 1, 400);',
+      '    auto& s = run.stage("Pool - Workers", "cand_unordered", "Workers");',
+      '    run.mark_measure_start();',
+      '    { auto sc = s.work_scope(true, 25600); volatile auto o = cand_unordered(cases[0]); (void)o; }',
+      '    run.attach_equivalence(eq);',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(flakyCpp, [
+      hdr,
+      'static int g_call = 0;',
+      'static std::vector<float> cand_flaky(const std::vector<float>& in) {',
+      '    ++g_call;',
+      '    std::vector<float> out = base_work(in);',
+      '    if (g_call == 3) out[0] += 42.0f;',
+      '    return out;',
+      '}',
+      'int main() {',
+      '    std::vector<std::vector<float>> cases = {{1.0f, 3.0f, 2.0f, 5.0f}};',
+      '    auto eq = mousetrap::verify_equivalence(base_work, cand_flaky, cases, 1e-5, 1e-6, true, 0, /*unordered=*/false, /*repeat_runs=*/4);',
+      '    assert(!eq.pass && !eq.violations.empty() && eq.violations[0].code == "CONCURRENCY_FLAKE");',
+      '    mousetrap::Run run("CppMT_FlakyRace", 0, 1, 400);',
+      '    auto& s = run.stage("Pool - Workers", "cand_flaky", "Workers");',
+      '    run.mark_measure_start();',
+      '    { auto sc = s.work_scope(true, 25600); volatile auto o = cand_flaky(cases[0]); (void)o; }',
+      '    run.attach_equivalence(eq);',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const baseRes = runAnalysis({ sourcePath: baseCpp, buildDir: path.join(cppMtDir, 'b1'), outJsonPath: baseJson });
+    assert.equal(baseRes.report.runs[0].stages[0].bytesPerIter, 4 * 100 * 64, 'Lock-free atomic StageMeter must record all 4x100 worker calls accurately');
+    runAnalysis({ sourcePath: goodCpp, buildDir: path.join(cppMtDir, 'b2'), outJsonPath: goodJson });
+    runAnalysis({ sourcePath: flakyCpp, buildDir: path.join(cppMtDir, 'b3'), outJsonPath: flakyJson });
+
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const diffOk = spawnSync(process.execPath, [cliPath, 'diff', baseJson, goodJson], { encoding: 'utf8' });
+    assert.equal(diffOk.status, 0, diffOk.stderr || diffOk.stdout);
+    assert.match(diffOk.stdout, /Equivalence Gate.*PASS/);
+
+    const diffFlaky = spawnSync(process.execPath, [cliPath, 'diff', baseJson, flakyJson], { encoding: 'utf8' });
+    assert.equal(diffFlaky.status, 2, 'C++ CONCURRENCY_FLAKE must trigger SEMANTIC_DRIFT exit code 2');
+    assert.match(diffFlaky.stdout, /SEMANTIC_DRIFT/);
+    assert.match(diffFlaky.stdout, /CONCURRENCY_FLAKE/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });
