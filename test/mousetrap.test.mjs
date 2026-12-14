@@ -1286,6 +1286,127 @@ try {
     assert.match(diffFail.stdout, /INPUT_MUTATION_VIOLATION/);
   });
 
+  // 26. Live C++17 Equivalence Gate (`mousetrap_probe.h`: verify_buffers, verify_equivalence, attach_equivalence + diff exit code 2)
+  test('26. Live C++17 Equivalence Gate (verify_buffers, verify_equivalence, input immutability, SEMANTIC_DRIFT exit code 2)', () => {
+    const cppDir = path.join(TMP_BUILD, 'cpp_eq_gate');
+    fs.mkdirSync(cppDir, { recursive: true });
+    const cppBase = path.join(cppDir, 'cpp_base.cpp');
+    const cppGood = path.join(cppDir, 'cpp_good.cpp');
+    const cppBad = path.join(cppDir, 'cpp_bad_inplace.cpp');
+    const baseJson = path.join(cppDir, 'cpp_base.json');
+    const goodJson = path.join(cppDir, 'cpp_good.json');
+    const badJson = path.join(cppDir, 'cpp_bad.json');
+
+    const commonCpp = [
+      '#include "mousetrap_probe.h"',
+      '#include <cassert>',
+      '#include <cmath>',
+      '#include <vector>',
+      'static std::vector<float> slow_scale(const std::vector<float>& in) {',
+      '    std::vector<float> out(in.size());',
+      '    for (size_t i = 0; i < in.size(); ++i) out[i] = in[i] * 2.0f + 1.0f;',
+      '    return out;',
+      '}',
+    ].join('\n');
+
+    fs.writeFileSync(cppBase, [
+      commonCpp,
+      'int main() {',
+      '    std::vector<float> buf(1024, 1.5f);',
+      '    mousetrap::Run run("CppRoute_Base", 1, 4, 1024);',
+      '    auto& s = run.stage("CPU - Scale", "slow_scale", "Main");',
+      '    run.mark_measure_start();',
+      '    for (int i = 0; i < 5; ++i) {',
+      '        auto sc = s.work_scope(i >= 1, 1024 * 8);',
+      '        volatile auto out = slow_scale(buf);',
+      '        (void)out;',
+      '    }',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(cppGood, [
+      commonCpp,
+      'static std::vector<float> fast_safe(const std::vector<float>& in) {',
+      '    std::vector<float> out(in.size());',
+      '    for (size_t i = 0; i < in.size(); ++i) out[i] = std::fmaf(in[i], 2.0f, 1.0f);',
+      '    return out;',
+      '}',
+      'int main() {',
+      '    std::vector<std::vector<float>> cases = {{1.0f, 2.0f, 3.0f}, {-0.5f, 4.0f, 0.25f}};',
+      '    auto eq = mousetrap::verify_equivalence(slow_scale, fast_safe, cases, 1e-5, 1e-6, true, 2);',
+      '    assert(eq.pass && eq.cases_passed == 2 && eq.input_mutation_violations == 0);',
+      '    // Also verify CONTRACT_MISMATCH, VALUE_DRIFT, and top-k detection in verify_buffers',
+      '    auto eq_len = mousetrap::verify_buffers(std::vector<float>{1.0f, 2.0f}, std::vector<float>{1.0f});',
+      '    assert(!eq_len.pass && eq_len.violations[0].code == "CONTRACT_MISMATCH");',
+      '    auto eq_top = mousetrap::verify_buffers(std::vector<float>{1.0f, 3.0f, 2.0f}, std::vector<float>{1.0f, 2.0f, 3.0f}, 1e-5, 1e-6, 2);',
+      '    assert(!eq_top.pass && eq_top.violations[0].code == "VALUE_DRIFT");',
+      '    auto eq_int = mousetrap::verify_buffers(std::vector<int>{1, 2, 3}, std::vector<int>{1, 2, 4});',
+      '    assert(!eq_int.pass && eq_int.violations[0].code == "VALUE_DRIFT");',
+      '    std::vector<float> buf(1024, 1.5f);',
+      '    mousetrap::Run run("CppRoute_FastSafe", 1, 4, 1024);',
+      '    auto& s = run.stage("CPU - Scale", "fast_safe", "Main");',
+      '    run.mark_measure_start();',
+      '    for (int i = 0; i < 5; ++i) {',
+      '        auto sc = s.work_scope(i >= 1, 1024 * 8);',
+      '        volatile auto out = fast_safe(buf);',
+      '        (void)out;',
+      '    }',
+      '    run.attach_equivalence(eq);',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    // Unsafe C++ in-place rewrite that mutates caller input buffer!
+    fs.writeFileSync(cppBad, [
+      commonCpp,
+      'static std::vector<float> fast_unsafe_inplace(std::vector<float>& in) {',
+      '    for (size_t i = 0; i < in.size(); ++i) in[i] = in[i] * 2.0f + 1.0f;',
+      '    return in;',
+      '}',
+      'int main() {',
+      '    std::vector<std::vector<float>> cases = {{1.0f, 2.0f, 3.0f}, {-0.5f, 4.0f, 0.25f}};',
+      '    auto eq = mousetrap::verify_equivalence(slow_scale, fast_unsafe_inplace, cases, 1e-5, 1e-6, true);',
+      '    assert(!eq.pass && eq.input_mutation_violations == 2);',
+      '    std::vector<float> buf(1024, 1.5f);',
+      '    mousetrap::Run run("CppRoute_UnsafeInplace", 1, 4, 1024);',
+      '    auto& s = run.stage("CPU - Scale", "fast_unsafe_inplace", "Main");',
+      '    run.mark_measure_start();',
+      '    for (int i = 0; i < 5; ++i) {',
+      '        auto sc = s.work_scope(i >= 1, 1024 * 8);',
+      '        auto tmp = buf;',
+      '        volatile auto out = fast_unsafe_inplace(tmp);',
+      '        (void)out;',
+      '    }',
+      '    run.attach_equivalence(eq);',
+      '    run.finish(true);',
+      '    mousetrap::emit_json();',
+      '    return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    runAnalysis({ sourcePath: cppBase, buildDir: path.join(cppDir, 'b1'), outJsonPath: baseJson });
+    runAnalysis({ sourcePath: cppGood, buildDir: path.join(cppDir, 'b2'), outJsonPath: goodJson });
+    runAnalysis({ sourcePath: cppBad, buildDir: path.join(cppDir, 'b3'), outJsonPath: badJson });
+
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const diffOk = spawnSync(process.execPath, [cliPath, 'diff', baseJson, goodJson], { encoding: 'utf8' });
+    assert.equal(diffOk.status, 0, diffOk.stderr || diffOk.stdout);
+    assert.match(diffOk.stdout, /Equivalence Gate.*PASS/);
+
+    const diffFail = spawnSync(process.execPath, [cliPath, 'diff', baseJson, badJson], { encoding: 'utf8' });
+    assert.equal(diffFail.status, 2, 'C++ INPUT_MUTATION_VIOLATION must trigger SEMANTIC_DRIFT exit code 2');
+    assert.match(diffFail.stdout, /SEMANTIC_DRIFT/);
+    assert.match(diffFail.stdout, /INPUT_MUTATION_VIOLATION/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

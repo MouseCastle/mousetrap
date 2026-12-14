@@ -10,11 +10,17 @@
  *   stage.set_numa(exec_node, data_node)
  *   stage.work_scope(active, logical_bytes, bar_dma_bytes)
  */
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <numeric>
+#include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -310,6 +316,235 @@ struct StageMeter {
 #endif
 };
 
+struct EquivalenceViolation {
+    int case_index = 0;
+    std::string code;
+    std::string detail;
+};
+
+struct EquivalenceReport {
+    bool attached = false;
+    bool pass = true;
+    int cases_tested = 0;
+    int cases_passed = 0;
+    double rtol = 1e-5;
+    double atol = 1e-6;
+    bool input_immutability_checked = false;
+    int input_mutation_violations = 0;
+    double max_abs_diff = 0.0;
+    double max_rel_diff = 0.0;
+    std::vector<EquivalenceViolation> violations;
+};
+
+inline uint64_t fnv1a_64(const void* data, size_t byte_len, uint64_t seed = 14695981039346656037ULL) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < byte_len; ++i) {
+        h ^= static_cast<uint64_t>(bytes[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+template <typename T>
+inline uint64_t snapshot_buffer_hash(const T* ptr, size_t count) {
+    uint64_t h = fnv1a_64(&count, sizeof(count));
+    if (ptr && count > 0) {
+        h = fnv1a_64(ptr, count * sizeof(T), h);
+    }
+    return h;
+}
+
+template <typename T>
+inline uint64_t snapshot_buffer_hash(const std::vector<T>& buf) {
+    return snapshot_buffer_hash(buf.data(), buf.size());
+}
+
+namespace detail {
+
+template <typename T>
+inline bool compare_buffers_into(
+    const T* base,
+    size_t base_n,
+    const T* cand,
+    size_t cand_n,
+    int case_idx,
+    double rtol,
+    double atol,
+    size_t topk,
+    EquivalenceReport& rep
+) {
+    if (base_n != cand_n) {
+        std::ostringstream oss;
+        oss << "output: length mismatch " << base_n << " vs " << cand_n;
+        rep.violations.push_back({case_idx, "CONTRACT_MISMATCH", oss.str()});
+        return false;
+    }
+    bool ok = true;
+    for (size_t i = 0; i < base_n; ++i) {
+        if constexpr (std::is_floating_point_v<T>) {
+            const double fa = static_cast<double>(base[i]);
+            const double fb = static_cast<double>(cand[i]);
+            if (std::isnan(fa) || std::isnan(fb)) {
+                if (!(std::isnan(fa) && std::isnan(fb))) {
+                    std::ostringstream oss;
+                    oss << "output[" << i << "]: NaN mismatch";
+                    rep.violations.push_back({case_idx, "VALUE_DRIFT", oss.str()});
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            if (std::isinf(fa) || std::isinf(fb)) {
+                if (fa != fb) {
+                    std::ostringstream oss;
+                    oss << "output[" << i << "]: Inf mismatch";
+                    rep.violations.push_back({case_idx, "VALUE_DRIFT", oss.str()});
+                    ok = false;
+                    break;
+                }
+                continue;
+            }
+            const double abs_d = std::fabs(fb - fa);
+            const double denom = (std::fabs(fa) > 1e-12) ? std::fabs(fa) : 1e-12;
+            const double rel_d = abs_d / denom;
+            if (abs_d > rep.max_abs_diff) rep.max_abs_diff = abs_d;
+            if (rel_d > rep.max_rel_diff) rep.max_rel_diff = rel_d;
+            if (abs_d > atol + rtol * std::fabs(fa)) {
+                std::ostringstream oss;
+                oss << "output[" << i << "]: float drift |" << fb << " - " << fa << "| = " << abs_d
+                    << " > atol(" << atol << ") + rtol(" << rtol << ")*|base|";
+                rep.violations.push_back({case_idx, "VALUE_DRIFT", oss.str()});
+                ok = false;
+                break;
+            }
+        } else {
+            if (!(base[i] == cand[i])) {
+                std::ostringstream oss;
+                oss << "output[" << i << "]: exact value mismatch";
+                rep.violations.push_back({case_idx, "VALUE_DRIFT", oss.str()});
+                ok = false;
+                break;
+            }
+        }
+    }
+
+    if (topk > 0 && base_n >= topk && cand_n == base_n) {
+        if constexpr (std::is_arithmetic_v<T>) {
+            std::vector<size_t> bi(base_n), ci(cand_n);
+            std::iota(bi.begin(), bi.end(), 0);
+            std::iota(ci.begin(), ci.end(), 0);
+            std::stable_sort(bi.begin(), bi.end(), [&](size_t a, size_t b) { return base[a] > base[b]; });
+            std::stable_sort(ci.begin(), ci.end(), [&](size_t a, size_t b) { return cand[a] > cand[b]; });
+            for (size_t k = 0; k < topk; ++k) {
+                if (bi[k] != ci[k]) {
+                    std::ostringstream oss;
+                    oss << "output: top-" << topk << " index order changed at rank " << k
+                        << " (" << bi[k] << " -> " << ci[k] << ")";
+                    rep.violations.push_back({case_idx, "VALUE_DRIFT", oss.str()});
+                    ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    return ok;
+}
+
+} // namespace detail
+
+template <typename T>
+inline EquivalenceReport verify_buffers(
+    const T* base,
+    size_t base_n,
+    const T* cand,
+    size_t cand_n,
+    double rtol = 1e-5,
+    double atol = 1e-6,
+    size_t topk = 0
+) {
+    EquivalenceReport rep;
+    rep.attached = true;
+    rep.cases_tested = 1;
+    rep.rtol = rtol;
+    rep.atol = atol;
+    const bool ok = detail::compare_buffers_into(base, base_n, cand, cand_n, 0, rtol, atol, topk, rep);
+    rep.cases_passed = ok ? 1 : 0;
+    rep.pass = ok;
+    return rep;
+}
+
+template <typename T>
+inline EquivalenceReport verify_buffers(
+    const std::vector<T>& base,
+    const std::vector<T>& cand,
+    double rtol = 1e-5,
+    double atol = 1e-6,
+    size_t topk = 0
+) {
+    return verify_buffers(base.data(), base.size(), cand.data(), cand.size(), rtol, atol, topk);
+}
+
+/**
+ * Runtime Semantic Equivalence Gate for C++ SIMD / Fast-Route / In-place optimizations.
+ * Verifies:
+ *   1. Input immutability via FNV-1a 64-bit buffer digest (catches unsafe in-place mutation: INPUT_MUTATION_VIOLATION)
+ *   2. Output length contract (CONTRACT_MISMATCH)
+ *   3. Bit-exact integer or rtol/atol floating-point equivalence + optional top-k rank agreement (VALUE_DRIFT)
+ */
+template <typename BaseFn, typename CandFn, typename InT>
+inline EquivalenceReport verify_equivalence(
+    BaseFn&& baseline_fn,
+    CandFn&& candidate_fn,
+    const std::vector<std::vector<InT>>& test_cases,
+    double rtol = 1e-5,
+    double atol = 1e-6,
+    bool check_input_immutability = true,
+    size_t topk = 0
+) {
+    EquivalenceReport rep;
+    rep.attached = true;
+    rep.cases_tested = static_cast<int>(test_cases.size());
+    rep.rtol = rtol;
+    rep.atol = atol;
+    rep.input_immutability_checked = check_input_immutability;
+
+    for (size_t idx = 0; idx < test_cases.size(); ++idx) {
+        std::vector<InT> base_in = test_cases[idx];
+        std::vector<InT> cand_in = test_cases[idx];
+        const uint64_t pre_hash = check_input_immutability ? snapshot_buffer_hash(cand_in) : 0;
+
+        const auto base_out = baseline_fn(base_in);
+        const auto cand_out = candidate_fn(cand_in);
+
+        bool case_ok = true;
+        if (check_input_immutability) {
+            const uint64_t post_hash = snapshot_buffer_hash(cand_in);
+            if (post_hash != pre_hash) {
+                case_ok = false;
+                rep.input_mutation_violations++;
+                rep.violations.push_back({
+                    static_cast<int>(idx),
+                    "INPUT_MUTATION_VIOLATION",
+                    "Candidate mutated caller input buffer in-place; unsafe unless caller explicitly transfers ownership."
+                });
+            }
+        }
+
+        if (!detail::compare_buffers_into(
+                base_out.data(), base_out.size(),
+                cand_out.data(), cand_out.size(),
+                static_cast<int>(idx), rtol, atol, topk, rep)) {
+            case_ok = false;
+        }
+
+        if (case_ok) rep.cases_passed++;
+    }
+
+    rep.pass = (rep.cases_tested > 0) && rep.violations.empty();
+    return rep;
+}
+
 struct RunSnapshot {
     std::string id;
     int warmup_iters = 0;
@@ -320,6 +555,7 @@ struct RunSnapshot {
     double wall_us_per_iter = 0.0;
     std::vector<std::string> channels;
     std::vector<StageMeter> stages;
+    EquivalenceReport equivalence;
 };
 
 class Session {
@@ -402,7 +638,32 @@ public:
                 }
                 std::fprintf(out, " }%s\n", (si + 1 < r.stages.size()) ? "," : "");
             }
-            std::fprintf(out, "      ]\n    }%s\n", (ri + 1 < runs_.size()) ? "," : "");
+            if (r.equivalence.attached) {
+                const auto& eq = r.equivalence;
+                std::fprintf(out, "      ],\n");
+                std::fprintf(out, "      \"equivalence\": {\n");
+                std::fprintf(out, "        \"pass\": %s,\n", eq.pass ? "true" : "false");
+                std::fprintf(out, "        \"casesTested\": %d,\n", eq.cases_tested);
+                std::fprintf(out, "        \"casesPassed\": %d,\n", eq.cases_passed);
+                std::fprintf(out, "        \"rtol\": %.6g,\n", eq.rtol);
+                std::fprintf(out, "        \"atol\": %.6g,\n", eq.atol);
+                std::fprintf(out, "        \"inputImmutabilityChecked\": %s,\n", eq.input_immutability_checked ? "true" : "false");
+                std::fprintf(out, "        \"inputMutationViolations\": %d,\n", eq.input_mutation_violations);
+                std::fprintf(out, "        \"maxAbsDiff\": %.3e,\n", std::isfinite(eq.max_abs_diff) ? eq.max_abs_diff : 0.0);
+                std::fprintf(out, "        \"maxRelDiff\": %.3e,\n", std::isfinite(eq.max_rel_diff) ? eq.max_rel_diff : 0.0);
+                std::fprintf(out, "        \"violations\": [");
+                for (size_t vi = 0; vi < eq.violations.size(); ++vi) {
+                    const auto& v = eq.violations[vi];
+                    std::fprintf(out, "%s{\"caseIndex\": %d, \"code\": \"%s\", \"detail\": \"%s\"}",
+                        vi ? ", " : "",
+                        v.case_index,
+                        escape_json(v.code).c_str(),
+                        escape_json(v.detail).c_str());
+                }
+                std::fprintf(out, "]\n      }\n    }%s\n", (ri + 1 < runs_.size()) ? "," : "");
+            } else {
+                std::fprintf(out, "      ]\n    }%s\n", (ri + 1 < runs_.size()) ? "," : "");
+            }
         }
         std::fprintf(out, "  ]\n}\n===MOUSETRAP_METRICS_END===\n");
         std::fflush(out);
@@ -428,6 +689,12 @@ public:
         start_ = Clock::now();
     }
 
+    Run& attach_equivalence(const EquivalenceReport& eq) {
+        equivalence_ = eq;
+        equivalence_.attached = true;
+        return *this;
+    }
+
     void finish(bool pass = true) {
         if (finished_) return;
         finished_ = true;
@@ -442,7 +709,8 @@ public:
         snap.warmup_iters = warmup_;
         snap.measure_iters = measure_;
         snap.work_items = work_items_;
-        snap.pass = pass;
+        snap.pass = pass && (!equivalence_.attached || equivalence_.pass);
+        snap.equivalence = equivalence_;
         snap.wall_us_per_iter = measure_ > 0 ? (total_wall / static_cast<double>(measure_)) : total_wall;
         int crossings = 0;
         for (const auto& m : meters_) {
@@ -468,6 +736,7 @@ private:
     bool finished_ = false;
     Clock::time_point start_{};
     std::deque<StageMeter> meters_;
+    EquivalenceReport equivalence_;
 };
 
 inline void emit_json(FILE* out = stdout) {

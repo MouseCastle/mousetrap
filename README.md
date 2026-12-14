@@ -97,6 +97,10 @@ if (iter == warmup) run.mark_measure_start();
 //     s1.reserve_cuda_events(measure);
 //     { auto g = s1.cuda_async_scope(stream, iter >= warmup, bytesPerIter, flopsPerIter, /*usesTensorCore=*/true); kernel<<<...>>>(); }
 
+// Optional Runtime Semantic Equivalence Gate (catches unsafe in-place mutation / float drift in `mousetrap diff`):
+// auto eq = mousetrap::verify_equivalence(slow_fn, fast_fn, cases, /*rtol=*/1e-5, /*atol=*/1e-6, /*check_input_immutability=*/true);
+// run.attach_equivalence(eq);
+
 run.finish(true);
 mousetrap::emit_json();
 ```
