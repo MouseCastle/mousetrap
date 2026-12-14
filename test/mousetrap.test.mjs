@@ -1521,7 +1521,7 @@ try {
       '    return s',
       'if __name__ == "__main__":',
       '    with ThreadPoolExecutor(max_workers=2) as ex:',
-      '        res = list(ex.map(worker_heavy, [40000, 40000]))',
+      '        res = list(ex.map(worker_heavy, [250000, 250000]))',
       '    assert len(res) == 2',
       ''
     ].join('\n'), 'utf8');
