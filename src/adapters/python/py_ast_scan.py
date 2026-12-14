@@ -131,6 +131,230 @@ def aug_op_name(op):
     return type(op).__name__
 
 
+def extract_ordered_calls(expr, imports):
+    """Extract calls in inner-to-outer execution order for chained expressions like a.b().c()."""
+    ordered = []
+
+    def walk(node):
+        if isinstance(node, ast.Call):
+            # Visit receiver/args first (evaluated before this call executes)
+            if isinstance(node.func, ast.Attribute):
+                walk(node.func.value)
+            for a in node.args:
+                walk(a)
+            for kw in node.keywords:
+                walk(kw.value)
+            raw = dotted_name(node.func) or ""
+            attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            resolved = resolve_callee(raw, imports) if raw else (f".{attr}" if attr else "")
+            ordered.append({
+                "rawCallee": raw or (f".{attr}" if attr else ""),
+                "resolvedCallee": resolved,
+                "attr": attr,
+                "line": node.lineno,
+            })
+        else:
+            for child in ast.iter_child_nodes(node):
+                walk(child)
+
+    walk(expr)
+    return ordered
+
+
+def collect_load_names(expr):
+    """Return sorted list of top-level variable names read (Load) inside an expression."""
+    names = set()
+    for child in ast.walk(expr):
+        if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+            names.add(child.id)
+    return sorted(names)
+
+
+def extract_func_dataflow(fn_node, imports, lines):
+    """Extract library-agnostic Def-Use steps and variable alias/liveness/escape facts for one function."""
+    params = []
+    if hasattr(fn_node, "args") and fn_node.args:
+        for a in list(getattr(fn_node.args, "posonlyargs", [])) + list(fn_node.args.args) + list(fn_node.args.kwonlyargs):
+            if a.arg != "self" and a.arg != "cls":
+                params.append(a.arg)
+        if fn_node.args.vararg:
+            params.append(fn_node.args.vararg.arg)
+        if fn_node.args.kwarg:
+            params.append(fn_node.args.kwarg.arg)
+
+    var_uses = {}
+
+    def ensure_var(name):
+        if name not in var_uses:
+            var_uses[name] = {
+                "isParam": name in params,
+                "definedLines": [],
+                "readLines": [],
+                "escaped": False,
+                "escapeReasons": [],
+                "aliases": [],
+            }
+        return var_uses[name]
+
+    for p in params:
+        v = ensure_var(p)
+        v["definedLines"].append(fn_node.lineno)
+
+    steps = []
+
+    def mark_escape(name, reason):
+        if not name:
+            return
+        v = ensure_var(name)
+        v["escaped"] = True
+        if reason not in v["escapeReasons"]:
+            v["escapeReasons"].append(reason)
+
+    def record_reads(expr, lineno):
+        for nm in collect_load_names(expr):
+            v = ensure_var(nm)
+            if lineno not in v["readLines"]:
+                v["readLines"].append(lineno)
+
+    def code_at(ln):
+        return lines[ln - 1].strip() if 1 <= ln <= len(lines) else ""
+
+    def walk_stmts(stmts, loop_depth):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, (ast.For, ast.AsyncFor)):
+                record_reads(st.iter, st.lineno)
+                if isinstance(st.target, ast.Name):
+                    v = ensure_var(st.target.id)
+                    v["definedLines"].append(st.lineno)
+                walk_stmts(st.body, loop_depth + 1)
+                walk_stmts(st.orelse, loop_depth)
+            elif isinstance(st, ast.While):
+                record_reads(st.test, st.lineno)
+                walk_stmts(st.body, loop_depth + 1)
+                walk_stmts(st.orelse, loop_depth)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for it in st.items:
+                    record_reads(it.context_expr, st.lineno)
+                walk_stmts(st.body, loop_depth)
+            elif isinstance(st, ast.If):
+                record_reads(st.test, st.lineno)
+                walk_stmts(st.body, loop_depth)
+                walk_stmts(st.orelse, loop_depth)
+            elif isinstance(st, ast.Try):
+                walk_stmts(st.body, loop_depth)
+                for h in st.handlers:
+                    walk_stmts(h.body, loop_depth)
+                walk_stmts(st.orelse, loop_depth)
+                walk_stmts(st.finalbody, loop_depth)
+            elif isinstance(st, ast.Return):
+                if st.value is not None:
+                    record_reads(st.value, st.lineno)
+                    for nm in collect_load_names(st.value):
+                        mark_escape(nm, f"returned at line {st.lineno}")
+            elif isinstance(st, ast.Assign):
+                record_reads(st.value, st.lineno)
+                in_vars = collect_load_names(st.value)
+                calls = extract_ordered_calls(st.value, imports)
+                is_alias = isinstance(st.value, ast.Name)
+                alias_src = st.value.id if is_alias else None
+                writes_ext = False
+                target_var = None
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name):
+                        target_var = tgt.id
+                        v = ensure_var(tgt.id)
+                        v["definedLines"].append(st.lineno)
+                        if is_alias and alias_src:
+                            src_v = ensure_var(alias_src)
+                            if tgt.id not in src_v["aliases"]:
+                                src_v["aliases"].append(tgt.id)
+                    elif isinstance(tgt, (ast.Attribute, ast.Subscript)):
+                        writes_ext = True
+                        for nm in in_vars:
+                            mark_escape(nm, f"stored externally at line {st.lineno}")
+                steps.append({
+                    "line": st.lineno,
+                    "targetVar": target_var,
+                    "inputVars": in_vars,
+                    "calls": calls,
+                    "isAliasAssign": is_alias,
+                    "writesExternal": writes_ext,
+                    "loopDepth": loop_depth,
+                    "code": code_at(st.lineno),
+                })
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                record_reads(st.value, st.lineno)
+                in_vars = collect_load_names(st.value)
+                calls = extract_ordered_calls(st.value, imports)
+                target_var = st.target.id if isinstance(st.target, ast.Name) else None
+                writes_ext = isinstance(st.target, (ast.Attribute, ast.Subscript))
+                if target_var:
+                    ensure_var(target_var)["definedLines"].append(st.lineno)
+                elif writes_ext:
+                    for nm in in_vars:
+                        mark_escape(nm, f"stored externally at line {st.lineno}")
+                steps.append({
+                    "line": st.lineno,
+                    "targetVar": target_var,
+                    "inputVars": in_vars,
+                    "calls": calls,
+                    "isAliasAssign": isinstance(st.value, ast.Name),
+                    "writesExternal": writes_ext,
+                    "loopDepth": loop_depth,
+                    "code": code_at(st.lineno),
+                })
+            elif isinstance(st, ast.AugAssign):
+                record_reads(st.value, st.lineno)
+                in_vars = collect_load_names(st.value)
+                target_var = st.target.id if isinstance(st.target, ast.Name) else None
+                if target_var:
+                    record_reads(st.target, st.lineno)
+                    ensure_var(target_var)["definedLines"].append(st.lineno)
+                steps.append({
+                    "line": st.lineno,
+                    "targetVar": target_var,
+                    "inputVars": sorted(set(in_vars + ([target_var] if target_var else []))),
+                    "calls": extract_ordered_calls(st.value, imports),
+                    "isAliasAssign": False,
+                    "writesExternal": isinstance(st.target, (ast.Attribute, ast.Subscript)),
+                    "loopDepth": loop_depth,
+                    "code": code_at(st.lineno),
+                })
+            elif isinstance(st, ast.Expr):
+                record_reads(st.value, st.lineno)
+                if isinstance(st.value, (ast.Yield, ast.YieldFrom)) and st.value.value is not None:
+                    for nm in collect_load_names(st.value.value):
+                        mark_escape(nm, f"yielded at line {st.lineno}")
+                else:
+                    calls = extract_ordered_calls(st.value, imports)
+                    if calls:
+                        steps.append({
+                            "line": st.lineno,
+                            "targetVar": None,
+                            "inputVars": collect_load_names(st.value),
+                            "calls": calls,
+                            "isAliasAssign": False,
+                            "writesExternal": False,
+                            "loopDepth": loop_depth,
+                            "code": code_at(st.lineno),
+                        })
+
+    walk_stmts(fn_node.body, 0)
+
+    # Finalize lastReadLine for every variable
+    for v in var_uses.values():
+        v["readLines"] = sorted(set(v["readLines"]))
+        v["lastReadLine"] = v["readLines"][-1] if v["readLines"] else 0
+
+    return {
+        "params": params,
+        "varUses": var_uses,
+        "steps": steps,
+    }
+
+
 class Scanner(ast.NodeVisitor):
     def __init__(self, lines):
         self.lines = lines
@@ -214,6 +438,7 @@ class Scanner(ast.NodeVisitor):
         raw_decs = [literal_preview(d) or "" for d in node.decorator_list]
         resolved_decs = [with_expr_name(d, self.imports) for d in node.decorator_list]
         receiver_methods = collect_func_receiver_methods(node)
+        dataflow = extract_func_dataflow(node, self.imports, self.lines)
         fn_info = {
             "name": node.name,
             "qualname": qualname,
@@ -224,6 +449,7 @@ class Scanner(ast.NodeVisitor):
             "decorators": [d for d in raw_decs if d],
             "resolvedDecorators": [d for d in resolved_decs if d],
             "receiverMethods": receiver_methods,
+            "dataflow": dataflow,
             "startLine": node.lineno,
             "endLine": getattr(node, "end_lineno", node.lineno),
         }

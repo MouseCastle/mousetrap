@@ -187,7 +187,8 @@ export function analyzeRun({
     channels: channelFacts,
     stages: enrichedStages,
     priorities,
-    wastedEffortWarnings
+    wastedEffortWarnings,
+    ...(run.equivalence ? { equivalence: run.equivalence } : {})
   };
 }
 
@@ -240,6 +241,23 @@ export function diffRuns(baseRun, headRun) {
   const baseTop = baseRun.priorities[0];
   const headTop = headRun.priorities[0];
 
+  let semanticDrift = false;
+  const eq = headRun.equivalence || null;
+  if (eq && eq.pass === false) {
+    semanticDrift = true;
+    const summary = (eq.violations || []).slice(0, 3)
+      .map(v => `${v.code}@case#${v.caseIndex}: ${v.detail}`)
+      .join(' | ');
+    regressions.push(`SEMANTIC_DRIFT: Equivalence gate FAILED (${eq.casesPassed}/${eq.casesTested} cases) — ${summary}`);
+  } else if (headRun.pass === false) {
+    semanticDrift = true;
+    regressions.push(`SEMANTIC_DRIFT: Candidate run "${headRun.id}" failed functional/equivalence check (pass=false).`);
+  } else if (eq && eq.pass === true) {
+    improvements.push(
+      `Equivalence gate PASSED (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputImmutabilityChecked ? 'OK' : 'skipped'})`
+    );
+  }
+
   return {
     baseId: baseRun.id,
     headId: headRun.id,
@@ -247,6 +265,8 @@ export function diffRuns(baseRun, headRun) {
     headWallUs: headRun.wallUs,
     wallDeltaUs,
     speedup,
+    semanticDrift,
+    ...(eq ? { equivalence: eq } : {}),
     bottleneckShift: `${baseTop?.target || 'none'} [${baseTop?.verdict || '-'}] -> ${headTop?.target || 'none'} [${headTop?.verdict || '-'}]`,
     regressions,
     improvements,

@@ -25,11 +25,14 @@ Usage:
 from __future__ import annotations
 
 import contextlib
+import copy
+import hashlib
 import json
+import math
 import sys
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 
 def _now_us() -> float:
@@ -186,6 +189,12 @@ class Run:
         self._finished = False
         self._start_us = _now_us()
         self._meters: List[StageMeter] = []
+        self._equivalence: Optional[Dict[str, Any]] = None
+
+    def attach_equivalence(self, eq_report: Dict[str, Any]) -> "Run":
+        """Attach a `verify_equivalence(...)` report to this Run for `mousetrap diff` SEMANTIC_DRIFT gating."""
+        self._equivalence = dict(eq_report)
+        return self
 
     def stage(
         self,
@@ -209,9 +218,10 @@ class Run:
         total_wall = _now_us() - self._start_us
         wall_per_iter = (total_wall / self.measure_iters) if self.measure_iters > 0 else total_wall
         channels = [m.channel_out for m in self._meters if m.channel_out]
+        eq_pass = True if self._equivalence is None else bool(self._equivalence.get("pass", False))
         snap = {
             "id": self.id,
-            "pass": bool(passed),
+            "pass": bool(passed) and eq_pass,
             "warmupIters": self.warmup_iters,
             "measureIters": self.measure_iters,
             "workItems": self.work_items,
@@ -220,6 +230,8 @@ class Run:
             "channels": channels,
             "stages": [m.to_dict(self.measure_iters) for m in self._meters],
         }
+        if self._equivalence is not None:
+            snap["equivalence"] = self._equivalence
         _SESSION.add(snap)
         return snap
 
@@ -305,3 +317,302 @@ def cprofile_capture(out_path: str):
         payload = cprofile_to_dict(pr)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
+
+
+# =========================================================================
+# Runtime Semantic Equivalence Gate (Duck-Typed, Zero Third-Party Imports)
+# =========================================================================
+
+def _object_meta(obj: Any) -> Dict[str, Any]:
+    cls = type(obj)
+    meta: Dict[str, Any] = {"type": f"{cls.__module__}.{cls.__qualname__}"}
+    if hasattr(obj, "shape"):
+        try:
+            meta["shape"] = tuple(int(d) for d in obj.shape)
+        except Exception:
+            meta["shape"] = str(obj.shape)
+    if hasattr(obj, "dtype"):
+        meta["dtype"] = str(obj.dtype)
+    if hasattr(obj, "device"):
+        meta["device"] = str(obj.device)
+    if hasattr(obj, "columns") and hasattr(obj, "to_dict"):
+        try:
+            meta["columns"] = list(obj.columns)
+        except Exception:
+            pass
+    return meta
+
+
+def _to_plain(obj: Any) -> Any:
+    """Convert array/tensor/DataFrame-like objects to plain Python structures via duck-typing."""
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return obj
+    if isinstance(obj, dict):
+        return {k: _to_plain(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_plain(v) for v in obj]
+    # Tensor-like (detach -> cpu -> tolist)
+    if hasattr(obj, "detach") and hasattr(obj, "tolist"):
+        try:
+            t = obj.detach()
+            if hasattr(t, "cpu"):
+                t = t.cpu()
+            return t.tolist()
+        except Exception:
+            pass
+    # DataFrame-like
+    if hasattr(obj, "to_dict") and hasattr(obj, "columns"):
+        try:
+            return {"__df_cols__": list(obj.columns), "__df_rows__": obj.to_dict(orient="list")}
+        except Exception:
+            pass
+    # ndarray / Series / array-like
+    if hasattr(obj, "tolist"):
+        try:
+            return obj.tolist()
+        except Exception:
+            pass
+    return obj
+
+
+def _safe_clone(obj: Any) -> Any:
+    if hasattr(obj, "clone") and callable(obj.clone):
+        try:
+            return obj.clone()
+        except Exception:
+            pass
+    if hasattr(obj, "copy") and callable(obj.copy):
+        try:
+            return obj.copy()
+        except Exception:
+            pass
+    try:
+        return copy.deepcopy(obj)
+    except Exception:
+        return obj
+
+
+def _snapshot_digest(obj: Any) -> str:
+    h = hashlib.sha256()
+
+    def feed(x: Any) -> None:
+        h.update(repr(_object_meta(x)).encode("utf-8"))
+        plain = _to_plain(x)
+        if plain is None or isinstance(plain, (bool, int, float, str)):
+            h.update(repr(plain).encode("utf-8"))
+        elif isinstance(plain, bytes):
+            h.update(plain)
+        elif isinstance(plain, dict):
+            h.update(b"{")
+            for k, v in plain.items():
+                h.update(repr(k).encode("utf-8"))
+                h.update(b":")
+                feed(v)
+                h.update(b",")
+            h.update(b"}")
+        elif isinstance(plain, (list, tuple)):
+            h.update(b"[")
+            for it in plain:
+                feed(it)
+                h.update(b",")
+            h.update(b"]")
+        else:
+            h.update(repr(plain).encode("utf-8"))
+
+    feed(obj)
+    return h.hexdigest()
+
+
+def _flatten_floats(plain: Any, out: List[float]) -> bool:
+    if isinstance(plain, bool):
+        return False
+    if isinstance(plain, (int, float)):
+        out.append(float(plain))
+        return True
+    if isinstance(plain, (list, tuple)):
+        for it in plain:
+            if not _flatten_floats(it, out):
+                return False
+        return True
+    return False
+
+
+def _compare_values(base: Any, cand: Any, rtol: float, atol: float, path: str, stats: Dict[str, float]) -> Optional[Tuple[str, str]]:
+    bm = _object_meta(base)
+    cm = _object_meta(cand)
+    # Check structural contract (type, shape, dtype, device, columns)
+    if bm.get("type") != cm.get("type"):
+        # Allow int vs int, float vs float; reject mismatched container/array/tensor types
+        if not (isinstance(base, (int, float)) and not isinstance(base, bool) and isinstance(cand, (int, float)) and not isinstance(cand, bool)):
+            return ("CONTRACT_MISMATCH", f"{path}: type changed {bm['type']} -> {cm['type']}")
+    for k in ("shape", "dtype", "device", "columns"):
+        if k in bm or k in cm:
+            if bm.get(k) != cm.get(k):
+                return ("CONTRACT_MISMATCH", f"{path}: {k} mismatch {bm.get(k)} -> {cm.get(k)}")
+
+    bp = _to_plain(base)
+    cp = _to_plain(cand)
+
+    def cmp_plain(a: Any, b: Any, p: str) -> Optional[Tuple[str, str]]:
+        if isinstance(a, bool) or isinstance(b, bool):
+            if type(a) is not type(b) or a != b:
+                return ("VALUE_DRIFT", f"{p}: bool mismatch {a!r} != {b!r}")
+            return None
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            if isinstance(a, int) and isinstance(b, int):
+                if a != b:
+                    return ("VALUE_DRIFT", f"{p}: exact int mismatch {a} != {b}")
+                return None
+            fa, fb = float(a), float(b)
+            if math.isnan(fa) or math.isnan(fb):
+                if not (math.isnan(fa) and math.isnan(fb)):
+                    return ("VALUE_DRIFT", f"{p}: NaN mismatch ({fa} vs {fb})")
+                return None
+            if math.isinf(fa) or math.isinf(fb):
+                if fa != fb:
+                    return ("VALUE_DRIFT", f"{p}: Inf mismatch ({fa} vs {fb})")
+                return None
+            abs_d = abs(fa - fb)
+            rel_d = abs_d / max(abs(fa), 1e-12)
+            if abs_d > stats["maxAbsDiff"]:
+                stats["maxAbsDiff"] = abs_d
+            if rel_d > stats["maxRelDiff"]:
+                stats["maxRelDiff"] = rel_d
+            if abs_d > atol + rtol * abs(fa):
+                return ("VALUE_DRIFT", f"{p}: float drift |{fb} - {fa}| = {abs_d:.3e} > atol({atol}) + rtol({rtol})*|base|")
+            return None
+        if isinstance(a, dict) and isinstance(b, dict):
+            ak, bk = list(a.keys()), list(b.keys())
+            if ak != bk:
+                return ("CONTRACT_MISMATCH", f"{p}: dict keys/order mismatch {ak} vs {bk}")
+            for k in ak:
+                err = cmp_plain(a[k], b[k], f"{p}[{k!r}]")
+                if err:
+                    return err
+            return None
+        if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+            if len(a) != len(b):
+                return ("CONTRACT_MISMATCH", f"{p}: length mismatch {len(a)} vs {len(b)}")
+            for idx, (ai, bi) in enumerate(zip(a, b)):
+                err = cmp_plain(ai, bi, f"{p}[{idx}]")
+                if err:
+                    return err
+            return None
+        if a != b:
+            return ("VALUE_DRIFT", f"{p}: value mismatch {a!r} != {b!r}")
+        return None
+
+    return cmp_plain(bp, cp, path)
+
+
+def verify_equivalence(
+    baseline_fn: Callable[..., Any],
+    candidate_fn: Callable[..., Any],
+    test_cases: Iterable[Any],
+    *,
+    rtol: float = 1e-5,
+    atol: float = 1e-6,
+    check_input_immutability: bool = True,
+    downstream_fn: Optional[Callable[[Any], Any]] = None,
+    topk: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Runtime Semantic Equivalence Gate for Fast-Route / In-place / CPU-GPU optimizations.
+    Verifies 4 data-delivery contracts across every test case:
+      1. Input immutability (catches unsafe in-place mutation of caller buffers: INPUT_MUTATION_VIOLATION)
+      2. Output structural/meta contract (type, shape, dtype, device, dict keys: CONTRACT_MISMATCH)
+      3. Bit-exact / rtol+atol numerical equivalence + optional top-k rank agreement (VALUE_DRIFT)
+      4. Optional downstream consumer contract (DOWNSTREAM_DRIFT)
+    """
+    cases = list(test_cases)
+    violations: List[Dict[str, Any]] = []
+    stats = {"maxAbsDiff": 0.0, "maxRelDiff": 0.0}
+    cases_passed = 0
+    input_mut_count = 0
+
+    for idx, case in enumerate(cases):
+        if isinstance(case, tuple) and len(case) == 2 and isinstance(case[0], tuple) and isinstance(case[1], dict):
+            raw_args, raw_kwargs = case
+        elif isinstance(case, tuple):
+            raw_args, raw_kwargs = case, {}
+        else:
+            raw_args, raw_kwargs = (case,), {}
+
+        base_args = tuple(_safe_clone(a) for a in raw_args)
+        base_kwargs = {k: _safe_clone(v) for k, v in raw_kwargs.items()}
+        cand_args = tuple(_safe_clone(a) for a in raw_args)
+        cand_kwargs = {k: _safe_clone(v) for k, v in raw_kwargs.items()}
+
+        pre_digest = _snapshot_digest((cand_args, cand_kwargs)) if check_input_immutability else None
+
+        try:
+            base_out = baseline_fn(*base_args, **base_kwargs)
+        except Exception as exc:
+            violations.append({"caseIndex": idx, "code": "BASELINE_ERROR", "detail": repr(exc)})
+            continue
+
+        try:
+            cand_out = candidate_fn(*cand_args, **cand_kwargs)
+        except Exception as exc:
+            violations.append({"caseIndex": idx, "code": "CANDIDATE_ERROR", "detail": repr(exc)})
+            continue
+
+        case_ok = True
+
+        if check_input_immutability:
+            post_digest = _snapshot_digest((cand_args, cand_kwargs))
+            if post_digest != pre_digest:
+                case_ok = False
+                input_mut_count += 1
+                violations.append({
+                    "caseIndex": idx,
+                    "code": "INPUT_MUTATION_VIOLATION",
+                    "detail": "Candidate mutated caller input buffer(s) in-place; unsafe unless caller explicitly transfers ownership.",
+                })
+
+        err = _compare_values(base_out, cand_out, rtol, atol, "output", stats)
+        if err:
+            case_ok = False
+            violations.append({"caseIndex": idx, "code": err[0], "detail": err[1]})
+
+        if topk and topk > 0:
+            bf: List[float] = []
+            cf: List[float] = []
+            if _flatten_floats(_to_plain(base_out), bf) and _flatten_floats(_to_plain(cand_out), cf) and len(bf) == len(cf) and len(bf) >= topk:
+                b_top = sorted(range(len(bf)), key=lambda i: bf[i], reverse=True)[:topk]
+                c_top = sorted(range(len(cf)), key=lambda i: cf[i], reverse=True)[:topk]
+                if b_top != c_top:
+                    case_ok = False
+                    violations.append({
+                        "caseIndex": idx,
+                        "code": "VALUE_DRIFT",
+                        "detail": f"top-{topk} index order changed: {b_top} -> {c_top}",
+                    })
+
+        if downstream_fn is not None:
+            try:
+                ds_base = downstream_fn(_safe_clone(base_out))
+                ds_cand = downstream_fn(_safe_clone(cand_out))
+                ds_err = _compare_values(ds_base, ds_cand, rtol, atol, "downstream", stats)
+                if ds_err:
+                    case_ok = False
+                    violations.append({"caseIndex": idx, "code": "DOWNSTREAM_DRIFT", "detail": ds_err[1]})
+            except Exception as exc:
+                case_ok = False
+                violations.append({"caseIndex": idx, "code": "DOWNSTREAM_DRIFT", "detail": repr(exc)})
+
+        if case_ok:
+            cases_passed += 1
+
+    return {
+        "pass": len(cases) > 0 and len(violations) == 0,
+        "casesTested": len(cases),
+        "casesPassed": cases_passed,
+        "rtol": rtol,
+        "atol": atol,
+        "inputImmutabilityChecked": bool(check_input_immutability),
+        "inputMutationViolations": input_mut_count,
+        "maxAbsDiff": float(f"{stats['maxAbsDiff']:.3e}"),
+        "maxRelDiff": float(f"{stats['maxRelDiff']:.3e}"),
+        "violations": violations,
+    }

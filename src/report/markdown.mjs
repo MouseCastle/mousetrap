@@ -80,6 +80,13 @@ export function formatDiffMarkdown(diff) {
     `- **Wall**: ${diff.baseWallUs} us -> **${diff.headWallUs} us** (${diff.wallDeltaUs >= 0 ? '+' : ''}${diff.wallDeltaUs} us, **${diff.speedup}x**)`
   );
   out.push(`- **Bottleneck Shift**: ${diff.bottleneckShift}`);
+  if (diff.equivalence) {
+    const eq = diff.equivalence;
+    out.push(
+      `- **Equivalence Gate**: **${eq.pass ? 'PASS' : 'FAIL (SEMANTIC_DRIFT)'}**` +
+      ` (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputMutationViolations === 0 ? 'OK' : `${eq.inputMutationViolations} violation(s)`})`
+    );
+  }
   if (diff.improvements.length > 0) {
     for (const imp of diff.improvements) out.push(`- **Improved**: ${imp}`);
   }
@@ -340,6 +347,26 @@ export function formatPythonMarkdown(report) {
       if (p.code) out.push(`   - **Code**: \`${p.code}\``);
       out.push(`   - **Evidence**: ${p.evidence}`);
       out.push(`   - **Action**: ${p.action}`);
+    }
+    out.push('');
+  }
+
+  const chains = report.opChains || [];
+  if (chains.length > 0) {
+    out.push('### Fast-Route Op-Chain Candidates & Static In-place Safety Pre-Check');
+    out.push('| Location | Pattern | Route / Lineage | Static In-place Safety | Runtime Gate |');
+    out.push('|---|---|---|---|---|');
+    for (const ch of chains) {
+      const route = ch.domains?.length ? ch.domains.join(' -> ') : ch.steps.map(st => st.callee).join(' -> ');
+      out.push(`| \`${ch.target}\` | **${ch.pattern}** | \`${route}\` | **${ch.staticSafety}** | \`verify_equivalence\` |`);
+    }
+    out.push('');
+    for (let i = 0; i < Math.min(chains.length, 6); i++) {
+      const ch = chains[i];
+      out.push(`${i + 1}. **[${ch.pattern}] \`${ch.target}\`** (Safety: \`${ch.staticSafety}\`)`);
+      out.push(`   - **Chain**: ${ch.explanation}`);
+      out.push(`   - **Safety Pre-Check**: ${ch.safetyReasons.join(' ')}`);
+      out.push(`   - **Action**: ${ch.action}`);
     }
     out.push('');
   }

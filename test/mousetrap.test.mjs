@@ -1088,6 +1088,204 @@ try {
     }, 'bad.json'), /unknown trait/);
   });
 
+  // 24. Service Op-Chain Fast-Route detection + Static In-place Safety Pre-Check (library-agnostic)
+  test('24. Service Op-Chain Fast-Route (ping-pong, redundant copy) + Static In-place Safety (BLOCK/WARN/PASS)', () => {
+    const chainDir = path.join(TMP_BUILD, 'chain_service');
+    fs.mkdirSync(chainDir, { recursive: true });
+
+    // Project-local custom LUT tagging domain transitions & alloc_copy effects (zero ML libs!)
+    fs.writeFileSync(path.join(chainDir, '.mousetrap.lut.json'), JSON.stringify({
+      schema: 'mousetrap-lut/1',
+      name: 'custom-pipeline',
+      rules: [
+        {
+          id: 'pipe.to_accel',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'host-py',
+          domainTransition: 'host->device',
+          effect: 'alloc_copy',
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_accel'], minLoopDepth: 1 },
+          explanation: 'Moves buffer from host to accelerator.',
+          fixPattern: 'Keep on accelerator.'
+        },
+        {
+          id: 'pipe.to_host',
+          trait: 'IMPLICIT_GPU_SYNC',
+          domain: 'device-gpu',
+          domainTransition: 'device->host',
+          effect: 'sync',
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_host'], minLoopDepth: 1 },
+          explanation: 'Moves buffer back to host.',
+          fixPattern: 'Avoid round-trip.'
+        },
+        {
+          id: 'pipe.copy_buf',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'host-native',
+          effect: 'alloc_copy',
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.copy_buf'], minLoopDepth: 1 },
+          explanation: 'Allocates a fresh buffer copy.',
+          fixPattern: 'Reuse buffer or view.'
+        }
+      ]
+    }, null, 2), 'utf8');
+
+    const svcPy = path.join(chainDir, 'routes.py');
+    fs.writeFileSync(svcPy, [
+      'import pipe',
+      'class RouteHandler:',
+      '    def pingpong_live_alias(self, req):',
+      '        g1 = pipe.to_accel(req)',
+      '        saved = g1',
+      '        h1 = pipe.to_host(g1)',
+      '        g2 = pipe.to_accel(h1)',
+      '        return g2, saved',
+      '    def copy_on_param(self, buf):',
+      '        c1 = pipe.copy_buf(buf)',
+      '        c2 = pipe.copy_buf(c1)',
+      '        return c2',
+      '    def copy_local_only(self):',
+      '        raw = [1, 2, 3]',
+      '        c1 = pipe.copy_buf(raw)',
+      '        c2 = pipe.copy_buf(c1)',
+      '        return c2',
+      '    def side_effect_chain(self, req):',
+      '        self.last_g = pipe.to_accel(req)',
+      '        h1 = pipe.to_host(self.last_g)',
+      '        return h1',
+      ''
+    ].join('\n'), 'utf8');
+
+    const res = runAnalysis({ sourcePath: svcPy, staticOnly: true });
+    if (res.report.summary.parser === 'python-ast') {
+      const chains = res.report.opChains || [];
+      const pp = chains.find(c => c.func === 'RouteHandler.pingpong_live_alias');
+      assert.ok(pp, 'Must detect domain ping-pong chain');
+      assert.equal(pp.pattern, 'CHAIN_DOMAIN_PINGPONG');
+      assert.equal(pp.staticSafety, 'BLOCK_LIVE_OUT_ALIAS', 'Live alias `saved = g1` returned later must block unsafe rewrite');
+      assert.equal(pp.safeForInplace, false);
+      assert.equal(pp.requiresEquivalenceGate, true);
+
+      const cpParam = chains.find(c => c.func === 'RouteHandler.copy_on_param');
+      assert.ok(cpParam, 'Must detect redundant copy chain on param');
+      assert.equal(cpParam.pattern, 'CHAIN_REDUNDANT_COPY');
+      assert.equal(cpParam.staticSafety, 'WARN_PARAM_ALIAS', 'Param input must warn about caller reference');
+
+      const cpLocal = chains.find(c => c.func === 'RouteHandler.copy_local_only');
+      assert.ok(cpLocal, 'Must detect redundant copy chain on local var');
+      assert.equal(cpLocal.pattern, 'CHAIN_REDUNDANT_COPY');
+      assert.equal(cpLocal.staticSafety, 'PASS_LOCAL_ONLY');
+      assert.equal(cpLocal.safeForInplace, true);
+
+      assert.match(res.markdown, /Fast-Route Op-Chain Candidates/);
+      assert.match(res.markdown, /BLOCK_LIVE_OUT_ALIAS/);
+    }
+  });
+
+  // 25. Live Runtime Semantic Equivalence Gate (`verify_equivalence`) + `mousetrap diff` SEMANTIC_DRIFT exit code 2
+  test('25. Runtime Semantic Equivalence Gate (pass, input mutation, contract/value/downstream drift) + diff exit code 2', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) {
+      console.log('  (Python 3 not installed on host — skipped live verify_equivalence execution)');
+      return;
+    }
+
+    const eqDir = path.join(TMP_BUILD, 'eq_gate');
+    fs.mkdirSync(eqDir, { recursive: true });
+    const basePy = path.join(eqDir, 'base_route.py');
+    const goodPy = path.join(eqDir, 'fast_good.py');
+    const badInplacePy = path.join(eqDir, 'fast_mutates_input.py');
+    const baseJson = path.join(eqDir, 'base.json');
+    const goodJson = path.join(eqDir, 'good.json');
+    const badJson = path.join(eqDir, 'bad.json');
+
+    const sharedHeader = [
+      'import json',
+      'import mousetrap_probe as mt',
+      'def slow_route(vals):',
+      '    out = [float(v) * 2.0 + 1.0 for v in vals]',
+      '    return {"scores": out, "count": len(out)}',
+      'def downstream_serialize(res):',
+      '    return json.dumps({"n": res["count"], "top": round(max(res["scores"]), 4)})',
+      'CASES = [([1.0, 2.0, 3.0],), ([0.5, -1.5, 4.0],)]',
+    ].join('\n');
+
+    fs.writeFileSync(basePy, [
+      sharedHeader,
+      'run = mt.Run("Route_Base", warmup_iters=1, measure_iters=3)',
+      's = run.stage("CPU - Route", "slow_route", thread="Main")',
+      'run.mark_measure_start()',
+      'for i in range(4):',
+      '    with s.work_scope(i >= 1):',
+      '        _ = slow_route([float(k) for k in range(300)])',
+      'run.finish(True)',
+      'mt.emit_json()',
+      ''
+    ].join('\n'), 'utf8');
+
+    fs.writeFileSync(goodPy, [
+      sharedHeader,
+      'def fast_safe(vals):',
+      '    return {"scores": [v * 2.0 + 1.0 for v in vals], "count": len(vals)}',
+      'eq = mt.verify_equivalence(slow_route, fast_safe, CASES, rtol=1e-6, atol=1e-7, check_input_immutability=True, downstream_fn=downstream_serialize)',
+      'assert eq["pass"] is True, eq',
+      '# Also verify topk, contract mismatch, value drift, and downstream drift detection',
+      'eq_drift = mt.verify_equivalence(lambda x: [1.0, 3.0, 2.0], lambda x: [1.0, 2.0, 3.0], [([0],)], topk=2)',
+      'assert eq_drift["pass"] is False and any(v["code"] == "VALUE_DRIFT" for v in eq_drift["violations"])',
+      'eq_contract = mt.verify_equivalence(lambda x: {"a": 1, "b": 2}, lambda x: {"a": 1}, [([0],)])',
+      'assert eq_contract["pass"] is False and any(v["code"] == "CONTRACT_MISMATCH" for v in eq_contract["violations"])',
+      'eq_ds = mt.verify_equivalence(lambda x: 1.0, lambda x: 1.0, [([0],)], downstream_fn=lambda y: 1 if y else 0)',
+      'assert eq_ds["pass"] is True',
+      'run = mt.Run("Route_FastSafe", warmup_iters=1, measure_iters=3)',
+      's = run.stage("CPU - Route", "fast_safe", thread="Main")',
+      'run.mark_measure_start()',
+      'for i in range(4):',
+      '    with s.work_scope(i >= 1):',
+      '        _ = fast_safe([float(k) for k in range(300)])',
+      'run.attach_equivalence(eq)',
+      'run.finish(True)',
+      'mt.emit_json()',
+      ''
+    ].join('\n'), 'utf8');
+
+    // Candidate that unsafely mutates caller's input list in-place!
+    fs.writeFileSync(badInplacePy, [
+      sharedHeader,
+      'def fast_unsafe_inplace(vals):',
+      '    for i in range(len(vals)):',
+      '        vals[i] = vals[i] * 2.0 + 1.0',
+      '    return {"scores": vals, "count": len(vals)}',
+      'eq = mt.verify_equivalence(slow_route, fast_unsafe_inplace, CASES, check_input_immutability=True)',
+      'assert eq["pass"] is False',
+      'assert eq["inputMutationViolations"] == 2',
+      'run = mt.Run("Route_UnsafeInplace", warmup_iters=1, measure_iters=3)',
+      's = run.stage("CPU - Route", "fast_unsafe_inplace", thread="Main")',
+      'run.mark_measure_start()',
+      'for i in range(4):',
+      '    with s.work_scope(i >= 1):',
+      '        _ = fast_unsafe_inplace([float(k) for k in range(300)])',
+      'run.attach_equivalence(eq)',
+      'run.finish(True)',
+      'mt.emit_json()',
+      ''
+    ].join('\n'), 'utf8');
+
+    runAnalysis({ sourcePath: basePy, outJsonPath: baseJson });
+    runAnalysis({ sourcePath: goodPy, outJsonPath: goodJson });
+    runAnalysis({ sourcePath: badInplacePy, outJsonPath: badJson });
+
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const diffOk = spawnSync(process.execPath, [cliPath, 'diff', baseJson, goodJson], { encoding: 'utf8' });
+    assert.equal(diffOk.status, 0, diffOk.stderr || diffOk.stdout);
+    assert.match(diffOk.stdout, /Equivalence Gate.*PASS/);
+
+    // Unsafe in-place mutation MUST trigger SEMANTIC_DRIFT and exit code 2!
+    const diffFail = spawnSync(process.execPath, [cliPath, 'diff', baseJson, badJson], { encoding: 'utf8' });
+    assert.equal(diffFail.status, 2, 'SEMANTIC_DRIFT must fail mousetrap diff with exit code 2');
+    assert.match(diffFail.stdout, /SEMANTIC_DRIFT/);
+    assert.match(diffFail.stdout, /INPUT_MUTATION_VIOLATION/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

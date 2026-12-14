@@ -108,5 +108,21 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 ## Recommended Baseline Workflow
 
 1. **Measure first (no LUT edits required)**: Run `--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `mousetrap_probe.py` to capture the real critical path.
-2. **Add only observed project rules**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` so MouseTrap explains *why* hot sites are slow and suppresses `<5%` cold lines (`PY_NON_CRITICAL_COLD`).
-3. **Diff every change**: Save IR JSON with `--out base.json` / `--out head.json` and gate regressions via `mousetrap diff`.
+2. **Add project rules & domain/effect tags**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` (adding `domain`, `effect`, `domainTransition` enables automatic **Op-Chain Fast-Route** detection: `CHAIN_DOMAIN_PINGPONG`, `CHAIN_REDUNDANT_COPY`, `CHAIN_MULTI_HOP_ROUTE`, plus **Static In-place Safety Pre-Check**: `BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
+3. **Gate every fast-route / in-place rewrite with Runtime Equivalence + `mousetrap diff`**:
+   ```python
+   import mousetrap_probe as mt
+
+   eq = mt.verify_equivalence(
+       baseline_fn=slow_route,
+       candidate_fn=fast_route,
+       test_cases=[sample_a, sample_b, edge_case_empty],
+       rtol=1e-5,
+       atol=1e-6,
+       check_input_immutability=True,   # catches unsafe in-place mutation of caller inputs
+       downstream_fn=serialize_response # optional downstream delivery contract check
+   )
+   run.attach_equivalence(eq)
+   ```
+   Save IR JSON with `--out base.json` / `--out head.json` and run `node src/cli.mjs diff base.json head.json`. Even if the candidate is 10x faster, `mousetrap diff` rejects any `INPUT_MUTATION_VIOLATION`, `CONTRACT_MISMATCH`, `VALUE_DRIFT`, or `DOWNSTREAM_DRIFT` as **`SEMANTIC_DRIFT`** (exit code `2`).
+

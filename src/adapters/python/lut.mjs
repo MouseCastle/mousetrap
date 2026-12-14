@@ -313,7 +313,7 @@ export function matchPythonLut(scanResult, rulesInput = []) {
   }
 
   if (rules.length === 0) {
-    return { candidates: [], summaryByTrait: {}, loadedFiles, ruleCount: 0 };
+    return { candidates: [], summaryByTrait: {}, loadedFiles, loadedRules: [], ruleCount: 0 };
   }
 
   const ctx = buildScanContext(scanResult);
@@ -356,5 +356,5 @@ export function matchPythonLut(scanResult, rulesInput = []) {
     summaryByTrait[c.trait] = (summaryByTrait[c.trait] || 0) + 1;
   }
 
-  return { candidates, summaryByTrait, loadedFiles, ruleCount: rules.length };
+  return { candidates, summaryByTrait, loadedFiles, loadedRules: rules, ruleCount: rules.length };
 }

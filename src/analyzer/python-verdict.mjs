@@ -18,6 +18,7 @@
  */
 import path from 'node:path';
 import { normalizePyFilePath } from '../adapters/python/kineto.mjs';
+import { analyzeOpChains } from './python-chain.mjs';
 
 const HOT_SHARE_THRESHOLD_PCT = 5.0;
 
@@ -158,8 +159,10 @@ export function diagnosePython({
   probeRuns = null
 }) {
   const candidates = lutResult?.candidates || [];
+  const loadedRules = lutResult?.loadedRules || [];
   const lutFiles = lutResult?.loadedFiles || [];
   const lutRuleCount = lutResult?.ruleCount ?? 0;
+  const opChains = scanResult ? analyzeOpChains({ scanResult, loadedRules, sourcePath }) : [];
   const uncertainty = [];
 
   if (scanResult?.parser === 'js-fallback') {
@@ -191,10 +194,10 @@ export function diagnosePython({
     return {
       ok: true,
       confidence: 'static-heuristic',
-      verdict: staticFindings.length > 0 ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN',
-      action: staticFindings.length > 0
-        ? 'Confirm which static candidates sit on the critical path (>=5% wall time) using `--kineto`, `--dynamo-log`, or `--scalene`/`--pyspy` before editing.'
-        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--kineto`, `--scalene`, `--pyspy`, or `--dynamo-log`) to measure actual hot functions.',
+      verdict: (staticFindings.length > 0 || opChains.length > 0) ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN',
+      action: (staticFindings.length > 0 || opChains.length > 0)
+        ? 'Confirm which static candidates / fast-route op chains sit on the critical path (>=5% wall time) using a profiler before editing, and gate rewrites with `verify_equivalence`.'
+        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `--dynamo-log`) to measure actual hot functions.',
       summary: {
         parser: scanResult?.parser || 'none',
         pythonVersion: scanResult?.pythonVersion || null,
@@ -203,10 +206,12 @@ export function diagnosePython({
         lutFiles,
         lutRuleCount,
         staticCandidateCount: staticFindings.length,
+        opChainCount: opChains.length,
         confirmedHotCount: 0,
         coldGuardedCount: 0
       },
       priorities: staticFindings,
+      opChains,
       wastedEffortWarnings: [],
       uncertainty
     };
@@ -587,6 +592,7 @@ export function diagnosePython({
       lutFiles,
       lutRuleCount,
       staticCandidateCount: candidates.length,
+      opChainCount: opChains.length,
       confirmedHotCount: priorities.length,
       coldGuardedCount: wastedEffortWarnings.length,
       ...(kineto ? kineto.summary : {}),
@@ -594,6 +600,7 @@ export function diagnosePython({
       ...(cpuProf ? { cpuProf: cpuProf.summary } : {})
     },
     priorities,
+    opChains,
     wastedEffortWarnings,
     topKernels: kineto?.topKernels || [],
     topNativeFrames: cpuProf?.topNativeFrames || [],
