@@ -574,6 +574,86 @@ try {
     assert.equal(grRes.verdict, 'CUDA_GRAPH_REINSTANTIATE');
   });
 
+  // 14. nsys cold-init separation consistency between findings and verdict
+  test('14. nsys cold cudaMalloc init does not mask steady-state GPU_SYNC_STALL / GPU_LAUNCH_BOUND verdicts', () => {
+    // Case A: cudaMalloc is 80% of raw API; steady-state sync is 80% of steady API (while syncApiUs < 0.5 * totalGpuKernelUs)
+    const coldSyncCsv = [
+      'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+      '80.0,80000000,4,20000000,cudaMalloc',
+      '16.0,16000000,40,400000,cudaStreamSynchronize',
+      '4.0,4000000,400,10000,cudaLaunchKernel',
+      '',
+      'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+      '100.0,40000000,400,100000,heavy_kernel_f16'
+    ].join('\n');
+    const syncRes = parseNsysStatsCsv(coldSyncCsv);
+    assert.equal(syncRes.verdict, 'GPU_SYNC_STALL');
+    assert.equal(syncRes.apiSummary.syncShareOfSteadyApiPct, 80);
+    assert.ok(syncRes.findings.some(f => /Host sync bottleneck/i.test(f)));
+
+    // Case B: cudaMalloc is 75% of raw API; steady-state launch is 60% of steady API with tiny avgKernelUs = 8 us
+    const coldLaunchCsv = [
+      'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+      '75.0,75000000,4,18750000,cudaMalloc',
+      '15.0,15000000,2000,7500,cudaLaunchKernel',
+      '10.0,10000000,20,500000,cudaMemcpyAsync',
+      '',
+      'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+      '100.0,16000000,2000,8000,tiny_decode_norm'
+    ].join('\n');
+    const launchRes = parseNsysStatsCsv(coldLaunchCsv);
+    assert.equal(launchRes.verdict, 'GPU_LAUNCH_BOUND');
+    assert.equal(launchRes.apiSummary.launchShareOfSteadyApiPct, 60);
+
+    // Case C: Healthy long compute-active GPU run where steady API is tiny (< 5% of GPU kernel time)
+    const healthyComputeCsv = [
+      'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+      '99.6,100000000,4,25000000,cudaMalloc',
+      '0.25,250000,1,250000,cudaStreamSynchronize',
+      '0.15,150000,20,7500,cudaLaunchKernel',
+      '',
+      'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+      '100.0,500000000,20,25000000,gemm_prefill_f16'
+    ].join('\n');
+    const healthyRes = parseNsysStatsCsv(healthyComputeCsv);
+    assert.equal(healthyRes.verdict, 'GPU_COMPUTE_ACTIVE');
+  });
+
+  // 15. ncu occupancy warp-count vs pct separation and shared memory Kbyte unit conversion (long + wide CSV)
+  test('15. ncu occupancy warp count vs percentage and shared memory Kbyte/byte unit normalization', () => {
+    const longCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void k_warps_only(float*)","gpu__time_duration.sum","us","50.0"',
+      '"0","void k_warps_only(float*)","launch__occupancy_limit_warps","warp","48"',
+      '"0","void k_warps_only(float*)","Static Shared Memory Per Block","Kbyte","4.00"',
+      '"0","void k_warps_only(float*)","Dynamic Shared Memory Per Block","byte","512"',
+      '"1","void k_pct_and_warps(float*)","gpu__time_duration.sum","us","40.0"',
+      '"1","void k_pct_and_warps(float*)","launch__occupancy_limit_warps","warp","48"',
+      '"1","void k_pct_and_warps(float*)","sm__maximum_warps_per_active_cycle_pct","%","100.0"',
+      '"1","void k_pct_and_warps(float*)","launch__shared_mem_per_block_allocated","Kbyte/block","48.00"'
+    ].join('\n');
+    const longParsed = parseNcuCsv(longCsv);
+    assert.equal(longParsed.length, 2);
+    assert.equal(longParsed[0].occupancyLimitWarps, 48);
+    assert.equal(longParsed[0].theoreticalOccupancyPct, null);
+    assert.equal(longParsed[0].sharedMemBytes, 4608); // 4 * 1024 + 512
+    assert.equal(longParsed[1].occupancyLimitWarps, 48);
+    assert.equal(longParsed[1].theoreticalOccupancyPct, 100);
+    assert.equal(longParsed[1].sharedMemBytes, 49152); // 48 * 1024
+
+    const wideCsv = [
+      '"ID","Kernel Name","gpu__time_duration.sum","sm__maximum_warps_per_active_cycle_pct","launch__occupancy_limit_warps","launch__shared_mem_per_block_allocated"',
+      '"","","ms","%","warp","Kbyte"',
+      '"0","void k_wide_raw(half*)","1.25","66.7","32","64.00"'
+    ].join('\n');
+    const wideParsed = parseNcuCsv(wideCsv);
+    assert.equal(wideParsed.length, 1);
+    assert.equal(wideParsed[0].durationUs, 1250);
+    assert.equal(wideParsed[0].theoreticalOccupancyPct, 66.7);
+    assert.equal(wideParsed[0].occupancyLimitWarps, 32);
+    assert.equal(wideParsed[0].sharedMemBytes, 65536);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

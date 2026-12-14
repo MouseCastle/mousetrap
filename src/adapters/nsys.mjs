@@ -133,28 +133,39 @@ export function parseNsysStatsCsv(csvText) {
   const syncShareOfApiPct = totalApiUs > 0 ? +((syncApiUs / totalApiUs) * 100).toFixed(1) : 0;
   const launchShareOfApiPct = totalApiUs > 0 ? +((launchApiUs / totalApiUs) * 100).toFixed(1) : 0;
   const graphRebuildSharePct = totalApiUs > 0 ? +((graphRebuildUs / totalApiUs) * 100).toFixed(1) : 0;
+  const syncMemcpyShareOfApiPct = totalApiUs > 0 ? +((syncMemcpyApiUs / totalApiUs) * 100).toFixed(1) : 0;
   const transferShareOfGpuPct = gpuTotalUs > 0 ? +((crossBusTransferUs / gpuTotalUs) * 100).toFixed(1) : 0;
 
   const allocInitSharePct = totalApiUs > 0 ? +((allocInitUs / totalApiUs) * 100).toFixed(1) : 0;
   const syncShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncApiUs / steadyApiUs) * 100).toFixed(1) : syncShareOfApiPct;
   const launchShareOfSteadyApiPct = steadyApiUs > 0 ? +((launchApiUs / steadyApiUs) * 100).toFixed(1) : launchShareOfApiPct;
+  const graphRebuildShareOfSteadyApiPct = steadyApiUs > 0 ? +((graphRebuildUs / steadyApiUs) * 100).toFixed(1) : graphRebuildSharePct;
+  const syncMemcpyShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncMemcpyApiUs / steadyApiUs) * 100).toFixed(1) : syncMemcpyShareOfApiPct;
+
+  // Use steady-state API shares (excluding one-time cudaMalloc/ctx init) in both findings and verdict
+  // when steady-state API time is non-trivial relative to GPU kernel time (or in API-only traces).
+  const steadySignificant = steadyApiUs > 0 && (totalGpuKernelUs === 0 || steadyApiUs >= totalGpuKernelUs * 0.05);
+  const effSyncSharePct = steadySignificant ? Math.max(syncShareOfApiPct, syncShareOfSteadyApiPct) : syncShareOfApiPct;
+  const effLaunchSharePct = steadySignificant ? Math.max(launchShareOfApiPct, launchShareOfSteadyApiPct) : launchShareOfApiPct;
+  const effGraphRebuildSharePct = steadySignificant ? Math.max(graphRebuildSharePct, graphRebuildShareOfSteadyApiPct) : graphRebuildSharePct;
+  const effSyncMemcpySharePct = steadySignificant ? Math.max(syncMemcpyShareOfApiPct, syncMemcpyShareOfSteadyApiPct) : syncMemcpyShareOfApiPct;
 
   const findings = [];
   if (allocInitSharePct >= 50 && allocInitUs > totalGpuKernelUs * 2) {
     findings.push(`Cold context/allocation init dominates raw API time: cudaMalloc/Free/init took ${allocInitUs} us (${allocInitSharePct}% of API time); steady-state API (excl. alloc/init) is ${steadyApiUs} us (sync ${syncShareOfSteadyApiPct}%, launch ${launchShareOfSteadyApiPct}%).`);
   }
-  if (syncShareOfApiPct >= 30 || syncShareOfSteadyApiPct >= 30 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
+  if (effSyncSharePct >= 30 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
     const ratioNote = totalGpuKernelUs > 0 ? `, ${(syncApiUs / totalGpuKernelUs).toFixed(1)}x GPU kernel time` : '';
     findings.push(`Host sync bottleneck: cuda*Synchronize spent ${syncApiUs} us (${syncShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncShareOfSteadyApiPct}% steady-state` : ''}${ratioNote}).`);
   }
-  if (graphRebuildUs > 0 && (graphRebuildSharePct >= 10 || graphRebuildUs > launchApiUs)) {
-    findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildSharePct}% of API time); check dynamic shape/cluster-dim changes invalidating graph cache.`);
+  if (graphRebuildUs > 0 && (effGraphRebuildSharePct >= 10 || graphRebuildUs > launchApiUs)) {
+    findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildSharePct}% of raw API${allocInitSharePct >= 50 ? ` / ${graphRebuildShareOfSteadyApiPct}% steady-state` : ''}); check dynamic shape/cluster-dim changes invalidating graph cache.`);
   }
-  if ((launchShareOfApiPct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
-    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${launchApiUs} us in cudaLaunchKernel); capture decode step with CUDA Graphs or fuse kernels.`);
+  if ((effLaunchSharePct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
+    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${launchApiUs} us in cudaLaunchKernel, ${launchShareOfApiPct}% raw API${allocInitSharePct >= 50 ? ` / ${launchShareOfSteadyApiPct}% steady-state` : ''}); capture decode step with CUDA Graphs or fuse kernels.`);
   }
-  if (syncMemcpyApiUs > 0 && totalApiUs > 0 && (syncMemcpyApiUs / totalApiUs) >= 0.15) {
-    findings.push(`Synchronous cudaMemcpy API spent ${syncMemcpyApiUs} us (${+((syncMemcpyApiUs / totalApiUs) * 100).toFixed(1)}% of API time); switch to pinned host memory + cudaMemcpyAsync.`);
+  if (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 15) {
+    findings.push(`Synchronous cudaMemcpy API spent ${syncMemcpyApiUs} us (${syncMemcpyShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncMemcpyShareOfSteadyApiPct}% steady-state` : ''}); switch to pinned host memory + cudaMemcpyAsync.`);
   }
   if (transferShareOfGpuPct >= 20) {
     findings.push(`Cross-bus GPU transfer overhead: H2D ${h2dUs} us / D2H ${d2hUs} us / P2P ${p2pUs} us (${transferShareOfGpuPct}% of total GPU time); verify overlap with compute streams.`);
@@ -162,16 +173,16 @@ export function parseNsysStatsCsv(csvText) {
 
   let verdict = 'GPU_COMPUTE_ACTIVE';
   let action = 'GPU timeline is compute-active with low host overhead; drill into top kernels via ncu.';
-  if (graphRebuildUs > 0 && (graphRebuildSharePct >= 15 || graphRebuildUs > launchApiUs * 1.5)) {
+  if (graphRebuildUs > 0 && (effGraphRebuildSharePct >= 15 || graphRebuildUs > launchApiUs * 1.5)) {
     verdict = 'CUDA_GRAPH_REINSTANTIATE';
     action = 'Stabilize graph node parameters/bucketed shapes so cudaGraphExecUpdate succeeds without falling back to cudaGraphInstantiate.';
-  } else if ((launchShareOfApiPct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
+  } else if ((effLaunchSharePct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
     verdict = 'GPU_LAUNCH_BOUND';
     action = 'Capture steady-state token-decode step in a CUDA Graph or fuse adjacent small kernels (norm/RoPE/elementwise).';
-  } else if (syncShareOfApiPct >= 35 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
+  } else if (effSyncSharePct >= 35 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
     verdict = 'GPU_SYNC_STALL';
     action = 'Remove unnecessary cudaStreamSynchronize/cudaDeviceSynchronize barriers between ops and convert synchronous copies to pinned async streams.';
-  } else if (transferShareOfGpuPct >= 20 || (totalApiUs > 0 && syncMemcpyApiUs / totalApiUs >= 0.2)) {
+  } else if (transferShareOfGpuPct >= 20 || (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 20)) {
     verdict = 'COMM_EXPOSED_BOUND';
     action = 'Overlap H2D/D2H/P2P transfers on dedicated non-blocking streams with pinned memory, or reduce transfer volume.';
   }
@@ -202,7 +213,10 @@ export function parseNsysStatsCsv(csvText) {
       launchShareOfSteadyApiPct,
       graphRebuildUs,
       graphRebuildSharePct,
-      syncMemcpyApiUs
+      graphRebuildShareOfSteadyApiPct,
+      syncMemcpyApiUs,
+      syncMemcpyShareOfApiPct,
+      syncMemcpyShareOfSteadyApiPct
     },
     kernelSummary: {
       totalGpuKernelUs,

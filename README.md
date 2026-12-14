@@ -81,7 +81,11 @@ if (iter == warmup) run.mark_measure_start();
 { auto c = s1.work_scope(iter >= warmup, bytesPerIter); capture_work(item); }
 
 // Optional CUDA event probe (compile with -DMOUSETRAP_ENABLE_CUDA):
-// { auto g = s1.cuda_scope(stream, iter >= warmup, bytesPerIter, flopsPerIter, /*usesTensorCore=*/true); kernel<<<...>>>(); }
+//   - Sync microbenchmark (single kernel):
+//     { auto g = s1.cuda_scope(stream, iter >= warmup, bytesPerIter, flopsPerIter, /*usesTensorCore=*/true); kernel<<<...>>>(); }
+//   - Deferred async pipeline (zero per-iter sync, preserves multi-stream overlap; Run::finish() flushes in batch):
+//     s1.reserve_cuda_events(measure);
+//     { auto g = s1.cuda_async_scope(stream, iter >= warmup, bytesPerIter, flopsPerIter, /*usesTensorCore=*/true); kernel<<<...>>>(); }
 
 run.finish(true);
 mousetrap::emit_json();

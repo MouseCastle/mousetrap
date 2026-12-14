@@ -62,6 +62,15 @@ function durationToUs(val, unit = '') {
   return +val.toFixed(3); // default us / usecond
 }
 
+function bytesFromUnit(val, unit = '') {
+  if (val == null) return 0;
+  const u = String(unit || '').trim().toLowerCase();
+  if (/^(?:g|gi)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024 * 1024 * 1024);
+  if (/^(?:m|mi)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024 * 1024);
+  if (/^(?:k|ki)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024);
+  return Math.round(val); // default byte / B / byte/block
+}
+
 const METRIC_MAP = [
   { key: 'durationUs',            re: /^(?:gpu__time_duration\.sum|duration)$/i, isDuration: true },
   { key: 'smThroughputPct',       re: /^(?:sm__throughput\.avg\.pct_of_peak_sustained_elapsed|compute \(sm\) throughput)$/i },
@@ -72,9 +81,11 @@ const METRIC_MAP = [
   { key: 'globalLdSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld\.ratio$/i },
   { key: 'smemBankConflicts',     re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_(?:ld|st)\.sum$/i },
   { key: 'achievedOccupancyPct',  re: /^(?:sm__warps_active\.avg\.pct_of_peak_sustained_active|achieved occupancy)$/i },
-  { key: 'theoreticalOccupancyPct', re: /^(?:launch__occupancy_limit_warps|theoretical occupancy)$/i },
+  { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i },
+  { key: 'occupancyLimitWarps',   re: /^launch__occupancy_limit_warps$/i },
   { key: 'registersPerThread',    re: /^(?:launch__registers_per_thread|registers per thread)$/i },
-  { key: 'sharedMemBytes',        re: /^(?:launch__shared_mem_per_block(?:_allocated)?|dynamic shared memory per block|static shared memory per block)$/i },
+  { key: 'sharedMemBytes',        re: /^(?:dynamic shared memory per block|static shared memory per block|launch__shared_mem_per_block_(?:static|dynamic))$/i, isBytes: true, additive: true },
+  { key: 'sharedMemBytes',        re: /^launch__shared_mem_per_block(?:_allocated)?$/i, isBytes: true },
   { key: 'stallLongScoreboard',   re: /^smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active\.ratio$/i },
   { key: 'stallShortScoreboard',  re: /^smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active\.ratio$/i },
   { key: 'stallBarrier',          re: /^smsp__average_warps_issue_stalled_barrier_per_issue_active\.ratio$/i },
@@ -108,6 +119,7 @@ function emptyRec(kernelName, id) {
     smemBankConflicts: 0,
     achievedOccupancyPct: null,
     theoreticalOccupancyPct: null,
+    occupancyLimitWarps: null,
     registersPerThread: null,
     sharedMemBytes: 0,
     stallLongScoreboard: null,
@@ -217,6 +229,23 @@ export function parseNcuCsv(csvText) {
   const mValCol = colIdx(/^metric value$/i);
 
   const byKey = new Map();
+  const smemTrack = new WeakMap(); // { alloc: number|null, parts: number }
+  const applyMetric = (rec, spec, val, unit) => {
+    if (spec.isDuration) {
+      rec.durationUs = durationToUs(val, unit);
+    } else if (spec.isBytes) {
+      const bytes = bytesFromUnit(val, unit);
+      let tr = smemTrack.get(rec);
+      if (!tr) { tr = { alloc: null, parts: 0 }; smemTrack.set(rec, tr); }
+      if (spec.additive) tr.parts += bytes;
+      else tr.alloc = bytes;
+      rec.sharedMemBytes = tr.alloc != null ? tr.alloc : tr.parts;
+    } else if (spec.key === 'smemBankConflicts') {
+      rec[spec.key] += val;
+    } else {
+      rec[spec.key] = val;
+    }
+  };
   const isLongFormat = mNameCol >= 0 && mValCol >= 0;
 
   if (isLongFormat) {
@@ -238,9 +267,7 @@ export function parseNcuCsv(csvText) {
       const val = toNum(r[mValCol]);
       if (val == null) continue;
       const unit = mUnitCol >= 0 ? r[mUnitCol] : '';
-      if (spec.isDuration) rec.durationUs = durationToUs(val, unit);
-      else if (spec.key === 'smemBankConflicts' || spec.key === 'sharedMemBytes') rec[spec.key] += val;
-      else rec[spec.key] = val;
+      applyMetric(rec, spec, val, unit);
     }
   } else {
     // Wide / raw format (optional units row immediately after header)
@@ -266,9 +293,7 @@ export function parseNcuCsv(csvText) {
       for (const { c, spec, unit } of metricCols) {
         const val = toNum(r[c]);
         if (val == null) continue;
-        if (spec.isDuration) rec.durationUs = durationToUs(val, unit);
-        else if (spec.key === 'smemBankConflicts' || spec.key === 'sharedMemBytes') rec[spec.key] += val;
-        else rec[spec.key] = val;
+        applyMetric(rec, spec, val, unit);
       }
       byKey.set(`${id}::${kName}`, rec);
     }

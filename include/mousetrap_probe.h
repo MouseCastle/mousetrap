@@ -27,6 +27,7 @@
 
 #ifdef MOUSETRAP_ENABLE_CUDA
 #include <cuda_runtime.h>
+#include <memory>
 #endif
 
 namespace mousetrap {
@@ -157,6 +158,74 @@ struct StageMeter {
     }
 
 #ifdef MOUSETRAP_ENABLE_CUDA
+    struct CudaEventPair {
+        cudaEvent_t start = nullptr;
+        cudaEvent_t stop = nullptr;
+        double launch_us = 0.0;
+        uint64_t bytes = 0;
+        uint64_t flops = 0;
+        bool tensor_core = false;
+    };
+
+    struct CudaEventPool {
+        std::vector<CudaEventPair> pairs;
+        size_t active_count = 0;
+
+        void reserve(size_t n) {
+            if (n <= pairs.size()) return;
+            pairs.reserve(n);
+            while (pairs.size() < n) {
+                CudaEventPair p{};
+                cudaEventCreate(&p.start);
+                cudaEventCreate(&p.stop);
+                pairs.push_back(p);
+            }
+        }
+
+        size_t acquire_index() {
+            if (active_count >= pairs.size()) {
+                CudaEventPair p{};
+                cudaEventCreate(&p.start);
+                cudaEventCreate(&p.stop);
+                pairs.push_back(p);
+            }
+            return active_count++;
+        }
+
+        ~CudaEventPool() {
+            for (auto& p : pairs) {
+                if (p.start) cudaEventDestroy(p.start);
+                if (p.stop) cudaEventDestroy(p.stop);
+            }
+        }
+    };
+
+    std::shared_ptr<CudaEventPool> cuda_pool_;
+
+    // Pre-allocate reusable CUDA events before a measured async loop so hot iterations do zero event creation.
+    void reserve_cuda_events(size_t count) {
+        if (!cuda_pool_) cuda_pool_ = std::make_shared<CudaEventPool>();
+        cuda_pool_->reserve(count);
+    }
+
+    // Drain all deferred async CUDA event pairs, compute elapsed GPU times in batch, and recycle the pool.
+    void flush_cuda_events() {
+        if (!cuda_pool_ || cuda_pool_->active_count == 0) return;
+        const size_t n = cuda_pool_->active_count;
+        for (size_t i = 0; i < n; ++i) {
+            cudaEventSynchronize(cuda_pool_->pairs[i].stop);
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const auto& p = cuda_pool_->pairs[i];
+            float gpu_ms = 0.0f;
+            cudaEventElapsedTime(&gpu_ms, p.start, p.stop);
+            const double gpu_us = static_cast<double>(gpu_ms) * 1000.0;
+            record_gpu_launch(p.launch_us, gpu_us, 0.0, p.bytes, p.flops, p.tensor_core);
+        }
+        cuda_pool_->active_count = 0;
+    }
+
+    // Synchronous per-kernel scope (convenient for isolated single-kernel microbenchmarks; serializes streams).
     struct CudaEventScope {
         StageMeter* m;
         cudaStream_t stream;
@@ -199,8 +268,44 @@ struct StageMeter {
         CudaEventScope& operator=(const CudaEventScope&) = delete;
     };
 
+    // Non-serializing deferred scope for async multi-stream pipelines: records pooled events without
+    // calling cudaEventSynchronize inside the loop; Run::finish() (or flush_cuda_events()) aggregates in batch.
+    struct CudaAsyncEventScope {
+        StageMeter* m;
+        cudaStream_t stream;
+        bool active;
+        size_t pair_idx = 0;
+        Clock::time_point host_t0{};
+        CudaAsyncEventScope(StageMeter* meter, cudaStream_t s, bool enabled = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false)
+            : m(meter), stream(s), active(enabled) {
+            if (active) {
+                if (!m->cuda_pool_) m->cuda_pool_ = std::make_shared<CudaEventPool>();
+                pair_idx = m->cuda_pool_->acquire_index();
+                auto& p = m->cuda_pool_->pairs[pair_idx];
+                p.bytes = logical_bytes;
+                p.flops = op_flops;
+                p.tensor_core = tc;
+                cudaEventRecord(p.start, stream);
+                host_t0 = Clock::now();
+            }
+        }
+        ~CudaAsyncEventScope() {
+            if (active && m && m->cuda_pool_ && pair_idx < m->cuda_pool_->pairs.size()) {
+                auto& p = m->cuda_pool_->pairs[pair_idx];
+                p.launch_us = us_since(host_t0, Clock::now());
+                cudaEventRecord(p.stop, stream);
+            }
+        }
+        CudaAsyncEventScope(const CudaAsyncEventScope&) = delete;
+        CudaAsyncEventScope& operator=(const CudaAsyncEventScope&) = delete;
+    };
+
     CudaEventScope cuda_scope(cudaStream_t s = nullptr, bool active = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false) {
         return CudaEventScope(this, s, active, logical_bytes, op_flops, tc);
+    }
+
+    CudaAsyncEventScope cuda_async_scope(cudaStream_t s = nullptr, bool active = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false) {
+        return CudaAsyncEventScope(this, s, active, logical_bytes, op_flops, tc);
     }
 #endif
 };
@@ -326,6 +431,11 @@ public:
     void finish(bool pass = true) {
         if (finished_) return;
         finished_ = true;
+#ifdef MOUSETRAP_ENABLE_CUDA
+        for (auto& m : meters_) {
+            m.flush_cuda_events();
+        }
+#endif
         const double total_wall = us_since(start_, Clock::now());
         RunSnapshot snap;
         snap.id = id_;
@@ -341,6 +451,10 @@ public:
                 crossings++;
             }
             snap.stages.push_back(m);
+#ifdef MOUSETRAP_ENABLE_CUDA
+            // Never retain cudaEvent_t handles inside static Session snapshots past Run lifetime.
+            snap.stages.back().cuda_pool_.reset();
+#endif
         }
         snap.thread_crossings = crossings;
         Session::instance().add(std::move(snap));
