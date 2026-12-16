@@ -33,6 +33,7 @@ import math
 import sys
 import threading
 import time
+import types
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -335,20 +336,288 @@ def cprofile_to_dict(profiler) -> Dict[str, Any]:
     return cprofile_merge_to_dict([profiler])
 
 
+_C_CALLABLE_TYPES = (
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+    types.MethodDescriptorType,
+)
+
+
+class _ThreadStackState:
+    __slots__ = ("stack", "stats", "active_depth", "in_cb")
+
+    def __init__(self) -> None:
+        self.stack: List[List[Any]] = []
+        self.stats: Dict[Tuple[str, int, str], List[float]] = {}
+        self.active_depth: Dict[Tuple[str, int, str], int] = {}
+        self.in_cb: bool = False
+
+
+class _PerThreadProfileRecorder:
+    """
+    Thread-safe per-thread call-stack profiler for Python 3.12+ PEP 669 (`sys.monitoring`).
+    Unlike stdlib `cProfile` (`_lsprof`), which shares a single `currentProfilerContext`
+    pointer across threads under `sys.monitoring` and can corrupt or drop concurrent worker
+    frames, each thread maintains an isolated `threading.local()` stack and stats table
+    with zero lock contention during execution.
+    """
+
+    def __init__(self) -> None:
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._states: List[_ThreadStackState] = []
+        self._clock = time.perf_counter_ns
+
+    def _get_state(self) -> _ThreadStackState:
+        st = getattr(self._tls, "st", None)
+        if st is None:
+            st = _ThreadStackState()
+            st.in_cb = True
+            self._tls.st = st
+            try:
+                with self._lock:
+                    self._states.append(st)
+            finally:
+                st.in_cb = False
+        return st
+
+    def _record_exit(
+        self,
+        st: _ThreadStackState,
+        key: Tuple[str, int, str],
+        start_ns: int,
+        child_ns: int,
+        is_resume: bool,
+        now_ns: int,
+    ) -> None:
+        dt = now_ns - start_ns
+        if dt < 0:
+            dt = 0
+        self_ns = dt - child_ns
+        if self_ns < 0:
+            self_ns = 0
+        if st.stack:
+            st.stack[-1][2] += dt
+
+        depth = st.active_depth.get(key, 1) - 1
+        if depth <= 0:
+            st.active_depth[key] = 0
+            is_outer = True
+        else:
+            st.active_depth[key] = depth
+            is_outer = False
+
+        rec = st.stats.get(key)
+        if rec is None:
+            rec = [0.0, 0.0, 0.0, 0.0]
+            st.stats[key] = rec
+        if not is_resume:
+            rec[1] += 1.0  # total calls
+            if is_outer:
+                rec[0] += 1.0  # primitive calls
+        rec[2] += float(self_ns) * 1e-3  # selfUs
+        if is_outer:
+            rec[3] += float(dt) * 1e-3  # cumUs
+
+    def _py_enter(self, code: Any, is_resume: bool) -> None:
+        st = self._get_state()
+        if st.in_cb:
+            return
+        st.in_cb = True
+        try:
+            key = (str(code.co_filename or ""), int(code.co_firstlineno or 0), str(code.co_name or "<unknown>"))
+            st.active_depth[key] = st.active_depth.get(key, 0) + 1
+            st.stack.append([key, self._clock(), 0, False, code, is_resume])
+        finally:
+            st.in_cb = False
+
+    def _py_exit(self, code: Any) -> None:
+        st = self._get_state()
+        if st.in_cb:
+            return
+        st.in_cb = True
+        try:
+            stack = st.stack
+            if not stack:
+                return
+            now = self._clock()
+            idx = -1
+            for i in range(len(stack) - 1, -1, -1):
+                if (not stack[i][3]) and stack[i][4] is code:
+                    idx = i
+                    break
+            if idx < 0:
+                return
+            # Unwind any orphaned C frames above this Python frame cleanly
+            while len(stack) - 1 > idx:
+                orphan = stack.pop()
+                self._record_exit(st, orphan[0], orphan[1], orphan[2], orphan[5], now)
+            frame = stack.pop()
+            self._record_exit(st, frame[0], frame[1], frame[2], frame[5], now)
+        finally:
+            st.in_cb = False
+
+    def on_py_start(self, code: Any, instruction_offset: int) -> None:
+        self._py_enter(code, False)
+
+    def on_py_resume(self, code: Any, instruction_offset: int) -> None:
+        self._py_enter(code, True)
+
+    def on_py_return(self, code: Any, instruction_offset: int, retval: Any) -> None:
+        self._py_exit(code)
+
+    def on_py_yield(self, code: Any, instruction_offset: int, retval: Any) -> None:
+        self._py_exit(code)
+
+    def on_py_unwind(self, code: Any, instruction_offset: int, exception: BaseException) -> None:
+        self._py_exit(code)
+
+    def on_call(self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any) -> None:
+        if not isinstance(callable_obj, _C_CALLABLE_TYPES):
+            return
+        st = self._get_state()
+        if st.in_cb:
+            return
+        st.in_cb = True
+        try:
+            cname = getattr(callable_obj, "__qualname__", None) or getattr(callable_obj, "__name__", None) or "c_call"
+            cmod = getattr(callable_obj, "__module__", None)
+            funcname = f"{{built-in method {cmod}.{cname}}}" if cmod else f"{{method '{cname}'}}"
+            key = ("~", 0, funcname)
+            st.active_depth[key] = st.active_depth.get(key, 0) + 1
+            st.stack.append([key, self._clock(), 0, True, callable_obj, False])
+        finally:
+            st.in_cb = False
+
+    def _c_exit(self, callable_obj: Any) -> None:
+        st = self._get_state()
+        if st.in_cb:
+            return
+        st.in_cb = True
+        try:
+            stack = st.stack
+            if not stack:
+                return
+            top = stack[-1]
+            if top[3] and top[4] is callable_obj:
+                now = self._clock()
+                stack.pop()
+                self._record_exit(st, top[0], top[1], top[2], False, now)
+        finally:
+            st.in_cb = False
+
+    def on_c_return(self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any) -> None:
+        self._c_exit(callable_obj)
+
+    def on_c_raise(self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any) -> None:
+        self._c_exit(callable_obj)
+
+    def to_dict(self) -> Dict[str, Any]:
+        merged: Dict[Tuple[str, int, str], List[float]] = {}
+        with self._lock:
+            states_snap = list(self._states)
+        for st in states_snap:
+            for key, (cc, nc, self_us, cum_us) in st.stats.items():
+                rec = merged.get(key)
+                if rec is None:
+                    merged[key] = [cc, nc, self_us, cum_us]
+                else:
+                    rec[0] += cc
+                    rec[1] += nc
+                    rec[2] += self_us
+                    rec[3] += cum_us
+
+        entries: List[Dict[str, Any]] = []
+        total_self_us = 0.0
+        for (fn_str, lineno, funcname), (cc, nc, self_us, cum_us) in merged.items():
+            total_self_us += self_us
+            is_native = (
+                fn_str in ("", "~")
+                or funcname.startswith("{built-in")
+                or funcname.startswith("{method ")
+                or funcname.startswith("<built-in")
+            )
+            entries.append({
+                "file": fn_str,
+                "line": lineno,
+                "func": funcname,
+                "calls": int(nc),
+                "primCalls": int(cc),
+                "selfUs": round(self_us, 3),
+                "cumUs": round(cum_us, 3),
+                "isNative": is_native,
+            })
+        entries.sort(key=lambda e: (-e["selfUs"], -e["cumUs"]))
+        return {
+            "schema": "mousetrap-cprofile/1",
+            "threadsProfiled": max(1, len(states_snap)),
+            "totalWallUs": round(total_self_us, 3),
+            "entries": entries,
+        }
+
+
 @contextlib.contextmanager
 def cprofile_capture(out_path: str, include_threads: bool = True):
     """
-    Zero-dependency CPU profiler helper using Python's stdlib `cProfile`.
-    When `include_threads=True` (default), also captures spawned `threading.Thread` and
-    `ThreadPoolExecutor` worker threads:
-      - Python 3.12+ (PEP 669 `sys.monitoring`): single process-wide `pr.enable()` already
-        captures all worker threads automatically; avoid creating a second `cProfile.Profile`
-        which would raise `ValueError('Another profiling tool is already active')`.
+    Zero-dependency CPU profiler helper producing `mousetrap-cprofile/1` JSON.
+    When `include_threads=True` (default), captures main + spawned worker threads safely:
+      - Python 3.12+ (PEP 669 `sys.monitoring`): uses `_PerThreadProfileRecorder` with
+        isolated `threading.local()` call stacks so concurrent worker threads never corrupt
+        each other's timings (avoiding CPython `_lsprof`'s shared `currentProfilerContext`
+        race and `ValueError('Another profiling tool is already active')`).
       - Python <= 3.11: attaches a per-thread `cProfile.Profile()` safely wrapped in
         `try/except ValueError` so profiler errors can never terminate user worker threads.
     Exports `mousetrap-cprofile/1` JSON ready for:
       `node src/cli.mjs analyze script.py --cprofile <out_path>`
     """
+    use_pep669 = include_threads and sys.version_info >= (3, 12) and hasattr(sys, "monitoring")
+    if use_pep669:
+        mon = sys.monitoring
+        ev = mon.events
+        tool_id = None
+        for cand in (getattr(mon, "PROFILER_ID", 2), 3, 4, 5):
+            try:
+                mon.use_tool_id(cand, "mousetrap_profile")
+                tool_id = cand
+                break
+            except ValueError:
+                continue
+
+        if tool_id is not None:
+            recorder = _PerThreadProfileRecorder()
+            event_bindings = (
+                (ev.PY_START, recorder.on_py_start),
+                (ev.PY_RESUME, recorder.on_py_resume),
+                (ev.PY_RETURN, recorder.on_py_return),
+                (ev.PY_YIELD, recorder.on_py_yield),
+                (ev.PY_UNWIND, recorder.on_py_unwind),
+                (ev.CALL, recorder.on_call),
+                (ev.C_RETURN, recorder.on_c_return),
+                (ev.C_RAISE, recorder.on_c_raise),
+            )
+            mask = 0
+            for e_flag, cb in event_bindings:
+                mon.register_callback(tool_id, e_flag, cb)
+                mask |= e_flag
+            mon.set_events(tool_id, mask)
+            try:
+                yield recorder
+            finally:
+                mon.set_events(tool_id, 0)
+                for e_flag, _ in event_bindings:
+                    try:
+                        mon.register_callback(tool_id, e_flag, None)
+                    except Exception:
+                        pass
+                try:
+                    mon.free_tool_id(tool_id)
+                except Exception:
+                    pass
+                payload = recorder.to_dict()
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, indent=2)
+            return
+
     import cProfile  # noqa: PLC0415
 
     pr = cProfile.Profile()
@@ -356,10 +625,10 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
     worker_profilers: List[Any] = []
     worker_threads_seen = 0
     orig_thread_run = threading.Thread.run
-    use_pep669_global = sys.version_info >= (3, 12)
+    use_pep669_fallback = sys.version_info >= (3, 12)
 
     if include_threads:
-        if use_pep669_global:
+        if use_pep669_fallback:
             def _counted_thread_run(self_thread, *args, **kwargs):
                 nonlocal worker_threads_seen
                 with worker_lock:
@@ -395,7 +664,7 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
             threading.Thread.run = orig_thread_run  # type: ignore[assignment]
         with worker_lock:
             all_profs = [pr] + list(worker_profilers)
-            extra_t = worker_threads_seen if use_pep669_global else 0
+            extra_t = worker_threads_seen if use_pep669_fallback else 0
         payload = cprofile_merge_to_dict(all_profs, extra_threads=extra_t)
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)

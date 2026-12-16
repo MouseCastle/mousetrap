@@ -1532,6 +1532,36 @@ try {
     assert.ok(mtProfRes.report.priorities.some(p => p.func === 'worker_heavy'),
       'Worker thread function `worker_heavy` must appear on critical path');
 
+    // A2. Directly exercise `_PerThreadProfileRecorder` across concurrent threads (verifies Python 3.12+ PEP 669 path even on 3.11 hosts)
+    const sep = process.platform === 'win32' ? ';' : ':';
+    const recCheck = spawnSync(py.bin, [...py.prefixArgs, '-B', '-c', [
+      'import json, threading, time, mousetrap_probe as mt',
+      'rec = mt._PerThreadProfileRecorder()',
+      'def sample_fn(): pass',
+      'code = sample_fn.__code__',
+      'def run_worker():',
+      '    rec.on_py_start(code, 0)',
+      '    rec.on_call(code, 2, len, [1, 2])',
+      '    time.sleep(0.005)',
+      '    rec.on_c_return(code, 2, len, [1, 2])',
+      '    rec.on_py_return(code, 4, None)',
+      'threads = [threading.Thread(target=run_worker) for _ in range(3)]',
+      'for t in threads: t.start()',
+      'for t in threads: t.join()',
+      'out = rec.to_dict()',
+      'assert out["schema"] == "mousetrap-cprofile/1"',
+      'assert out["threadsProfiled"] == 3, out',
+      'py_e = [e for e in out["entries"] if e["func"] == "sample_fn"]',
+      'assert len(py_e) == 1 and py_e[0]["calls"] == 3 and py_e[0]["cumUs"] >= 10000, py_e',
+      'c_e = [e for e in out["entries"] if e["isNative"] and "len" in e["func"]]',
+      'assert len(c_e) == 1 and c_e[0]["calls"] == 3 and c_e[0]["selfUs"] >= 10000, c_e',
+      'print("OK")'
+    ].join('\n')], {
+      env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1', PYTHONPATH: path.join(ROOT, 'include') + (process.env.PYTHONPATH ? sep + process.env.PYTHONPATH : '') },
+      encoding: 'utf8'
+    });
+    assert.equal(recCheck.status, 0, recCheck.stderr || recCheck.stdout);
+
     // B. Live asyncio probe (`async with work_scope`/`wait_scope`) + `verify_equivalence_async` (`unordered` PASS & `repeat_runs` CONCURRENCY_FLAKE -> diff exit code 2)
     const asyncBasePy = path.join(mtDir, 'async_base.py');
     const asyncGoodPy = path.join(mtDir, 'async_good.py');
