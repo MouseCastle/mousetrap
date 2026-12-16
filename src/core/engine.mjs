@@ -35,6 +35,7 @@ import {
 } from '../adapters/index.mjs';
 import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
 import {
+  parseStructsInText,
   scanIncludedStructs,
   parseFunctions,
   parseVecReport,
@@ -42,7 +43,14 @@ import {
   extractFunctionFacts
 } from '../analyzer/compiler-facts.mjs';
 import { analyzeRun, diffRuns } from '../analyzer/critical-path.mjs';
-import { scanHostCudaSource } from '../analyzer/host-cuda-scan.mjs';
+import { scanHostCudaSource, scanHostCudaFiles } from '../analyzer/host-cuda-scan.mjs';
+import {
+  loadCompileDatabase,
+  lookupCompileFlags,
+  collectProjectSourceFiles,
+  tokenizeShellArgs
+} from './compile-db.mjs';
+import { resolveNvccToolchain } from '../adapters/native/cuda.mjs';
 import { DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS, buildDomainCeilings, resolveGpuPreset } from '../analyzer/roofline.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../report/markdown.mjs';
 import { renderExportHtml } from '../report/export-html.mjs';
@@ -64,12 +72,113 @@ export function extractMetricsFromStdout(stdoutText) {
   return null;
 }
 
+function mergeUniqueList(a = [], b = []) {
+  const out = [];
+  for (const x of [...(a || []), ...(b || [])]) {
+    if (x && !out.includes(x)) out.push(x);
+  }
+  return out;
+}
+
+function buildAdapterExtraFlags(adapterId, defines = [], stdVer = null) {
+  const flags = [];
+  const isMsvc = adapterId === 'msvc';
+  for (const d of defines) {
+    if (!d) continue;
+    flags.push(isMsvc ? `/D${d}` : `-D${d}`);
+  }
+  if (stdVer && stdVer !== 'c++17') {
+    flags.push(isMsvc ? `/std:${stdVer}` : `-std=${stdVer}`);
+  }
+  return flags;
+}
+
+function collectStructsFromFiles(filePaths, extraIncludeDirs = []) {
+  const merged = new Map();
+  for (const fp of filePaths) {
+    let txt;
+    try { txt = fs.readFileSync(fp, 'utf8').replace(/\r\n/g, '\n'); } catch { continue; }
+    const direct = parseStructsInText(txt, path.basename(fp));
+    for (const [k, v] of direct.entries()) merged.set(k, v);
+    const inc = scanIncludedStructs(txt, fp, extraIncludeDirs);
+    for (const [k, v] of inc.entries()) {
+      if (!merged.has(k)) merged.set(k, v);
+    }
+  }
+  return merged;
+}
+
+function compileTuStaticFacts({
+  tuPath,
+  adapter,
+  buildDir,
+  baseIncludeDirs,
+  baseDefines,
+  baseStd,
+  arch,
+  compilerPath,
+  db,
+  structsMap
+}) {
+  const dbFlags = lookupCompileFlags(db, tuPath);
+  const tuIncludes = mergeUniqueList(baseIncludeDirs, dbFlags?.includeDirs || []);
+  const tuDefines = mergeUniqueList(baseDefines, dbFlags?.defines || []);
+  const tuStd = dbFlags?.std || baseStd;
+  const extraFlags = buildAdapterExtraFlags(adapter.id, tuDefines, tuStd);
+
+  const comp = adapter.compile({
+    sourcePath: tuPath,
+    buildDir,
+    includeDirs: tuIncludes,
+    extraFlags,
+    arch: arch || (adapter.id === 'msvc' ? 'AVX2' : 'native'),
+    linkExe: false,
+    compilerPath
+  });
+  if (!comp.ok) {
+    return { ok: false, error: comp.error, toolchain: comp.toolchain || null, fnFactsMap: new Map() };
+  }
+
+  const srcText = fs.readFileSync(tuPath, 'utf8').replace(/\r\n/g, '\n');
+  const srcLines = srcText.split('\n');
+  const fnMap = parseFunctions(srcText);
+  const vecByLine = adapter.parseRemarks
+    ? adapter.parseRemarks(comp.log, tuPath)
+    : parseVecReport(comp.log, tuPath);
+  const asmParser = adapter.parseAsm || parseAsmForFunction;
+  const isaHint = comp.toolchain.isa || (process.arch === 'arm64' ? 'arm64' : 'x86_64');
+
+  const fnFactsMap = new Map();
+  for (const fnName of fnMap.keys()) {
+    const facts = extractFunctionFacts({
+      fnName,
+      fnMap,
+      structsMap,
+      vecByLine,
+      asmText: comp.asmText,
+      srcPath: tuPath,
+      srcLines,
+      asmParser,
+      isaHint
+    });
+    fnFactsMap.set(fnName, {
+      ...facts,
+      sourceFile: path.basename(tuPath),
+      sourcePath: tuPath
+    });
+  }
+  return { ok: true, toolchain: comp.toolchain, fnFactsMap };
+}
+
 export function runAnalysis({
   sourcePath,
   includeDirs = [],
   defines = [],
   std = 'c++17',
   buildDir = null,
+  compileCommandsPath = null,
+  binPath = null,
+  binArgs = null,
   compiler = 'auto',
   compilerPath = '',
   arch = null,
@@ -99,9 +208,10 @@ export function runAnalysis({
 }) {
   const absSource = path.resolve(sourcePath);
   if (!fs.existsSync(absSource)) {
-    throw new Error(`Source file not found: ${absSource}`);
+    throw new Error(`Source file or directory not found: ${absSource}`);
   }
-  const effectiveBuildDir = buildDir || path.join(path.dirname(absSource), '.mousetrap-build');
+  const sourceIsDir = fs.statSync(absSource).isDirectory();
+  const effectiveBuildDir = buildDir || path.join(sourceIsDir ? absSource : path.dirname(absSource), '.mousetrap-build');
   const allIncludes = [PROBE_INCLUDE_DIR, ...includeDirs.map(d => path.resolve(d))];
   const resolvedPreset = resolveGpuPreset(gpuPreset);
   const domainCeilings = buildDomainCeilings({
@@ -126,6 +236,266 @@ export function runAnalysis({
     }
     return { report, markdown: formatFullReportMarkdown(report) };
   };
+
+  // Pre-built executable fusion (`--bin <exePath>`): works for single file OR multi-file project directory
+  if (binPath) {
+    const absBin = path.resolve(binPath);
+    if (!fs.existsSync(absBin)) {
+      throw new Error(`Pre-built executable not found: ${absBin}`);
+    }
+    const parsedBinArgs = Array.isArray(binArgs)
+      ? binArgs.map(String)
+      : (typeof binArgs === 'string' && binArgs.trim() ? tokenizeShellArgs(binArgs) : []);
+
+    const exec = spawnSync(absBin, parsedBinArgs, {
+      cwd: path.dirname(absBin),
+      env: process.env,
+      encoding: 'utf8',
+      maxBuffer: 16 * 1024 * 1024
+    });
+    if (exec.error) {
+      throw new Error(`Failed to execute --bin ${absBin}: ${exec.error.message}`);
+    }
+    if (exec.status !== 0) {
+      throw new Error(`Pre-built benchmark failed (exit ${exec.status}):\n${exec.stderr || exec.stdout}`);
+    }
+    const rawMetrics = extractMetricsFromStdout(exec.stdout || '');
+    if (!rawMetrics || !Array.isArray(rawMetrics.runs) || rawMetrics.runs.length === 0) {
+      throw new Error('Pre-built binary ran cleanly but emitted no MouseTrap metrics JSON (use mousetrap_probe.h).');
+    }
+
+    const db = loadCompileDatabase(absSource, compileCommandsPath) ||
+      (!compileCommandsPath ? loadCompileDatabase(path.dirname(absBin), null) : null);
+
+    const collected = sourceIsDir
+      ? collectProjectSourceFiles(absSource)
+      : {
+          cppFiles: isCudaSource(absSource) ? [] : [absSource],
+          cudaFiles: isCudaSource(absSource) ? [absSource] : [],
+          headerFiles: [],
+          pyFiles: [],
+          allCppCudaFiles: [absSource]
+        };
+
+    const dbAllIncludes = db ? mergeUniqueList(allIncludes, db.entries.flatMap(e => e.includeDirs)) : allIncludes;
+    const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
+    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+
+    // Map stage IDs -> matching TU files so we compile ONLY the TUs containing probed stages
+    const stageIds = new Set();
+    for (const run of rawMetrics.runs) {
+      for (const st of (run.stages || [])) {
+        if (st?.id) stageIds.add(st.id);
+      }
+    }
+
+    const matchedTus = [];
+    for (const tuPath of collected.cppFiles) {
+      let txt;
+      try { txt = fs.readFileSync(tuPath, 'utf8').replace(/\r\n/g, '\n'); } catch { continue; }
+      const fnMap = parseFunctions(txt);
+      const hits = [...stageIds].filter(id => fnMap.has(id));
+      if (hits.length > 0) matchedTus.push({ tuPath, hits });
+    }
+    // Fallback: if stage functions live in headers included by a TU, check compile_commands TUs
+    if (matchedTus.length === 0 && collected.cppFiles.length > 0 && collected.cppFiles.length <= 4) {
+      for (const tuPath of collected.cppFiles) matchedTus.push({ tuPath, hits: [] });
+    }
+
+    const adapter = selectCpuAdapter(compiler, compilerPath);
+    const fnFactsMap = new Map();
+    let toolchain = { compiler: adapter.id, version: 'unknown', arch: arch || (adapter.id === 'msvc' ? 'AVX2' : 'native') };
+    const tuErrors = [];
+
+    matchedTus.forEach(({ tuPath }, idx) => {
+      const tuBuildDir = path.join(effectiveBuildDir, `bin_tu_${idx}`);
+      const res = compileTuStaticFacts({
+        tuPath,
+        adapter,
+        buildDir: tuBuildDir,
+        baseIncludeDirs: allIncludes,
+        baseDefines: defines,
+        baseStd: std,
+        arch,
+        compilerPath,
+        db,
+        structsMap
+      });
+      if (res.toolchain) toolchain = res.toolchain;
+      if (!res.ok) {
+        tuErrors.push({ file: tuPath, error: res.error });
+        return;
+      }
+      for (const [k, v] of res.fnFactsMap.entries()) {
+        if (!fnFactsMap.has(k) || stageIds.has(k)) fnFactsMap.set(k, v);
+      }
+    });
+
+    const analyzedRuns = rawMetrics.runs.map(run =>
+      analyzeRun({ run, fnFactsMap, structsMap, peakBwGBs, domainCeilings, gpuPreset: resolvedPreset })
+    );
+    const autoDiff = analyzedRuns.length >= 2
+      ? diffRuns(analyzedRuns[0], analyzedRuns[analyzedRuns.length - 1])
+      : null;
+
+    const report = {
+      schema: 'mousetrap-ir/0.3',
+      mode: 'runtime',
+      generatedAt: new Date().toISOString(),
+      sourceFile: path.basename(absSource),
+      sourcePath: absSource,
+      binPath: absBin,
+      ...(db?.dbPath ? { compileCommandsPath: db.dbPath } : {}),
+      matchedTus: matchedTus.map(m => path.basename(m.tuPath)),
+      gpuPreset: resolvedPreset,
+      toolchain,
+      peakBwGBs,
+      domainCeilings,
+      runs: analyzedRuns,
+      diff: autoDiff,
+      hostFindings,
+      ...(tuErrors.length > 0 ? { tuErrors } : {})
+    };
+    return emitOutputs(report);
+  }
+
+  // Multi-file project directory scan (`mousetrap analyze ./src --static` or directory target)
+  if (sourceIsDir) {
+    const collected = collectProjectSourceFiles(absSource);
+    const db = loadCompileDatabase(absSource, compileCommandsPath);
+    const dbAllIncludes = db ? mergeUniqueList(allIncludes, db.entries.flatMap(e => e.includeDirs)) : allIncludes;
+
+    const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
+    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+
+    const functions = [];
+    const kernels = [];
+    const tuErrors = [];
+    let toolchain = null;
+
+    // Select C++ TUs to statically inspect: prefer compile_commands.json entries, then files with loops
+    const cppCandidates = [];
+    const seenTu = new Set();
+    for (const fp of collected.cppFiles) {
+      if (db && lookupCompileFlags(db, fp)) {
+        cppCandidates.push(fp);
+        seenTu.add(fp);
+      }
+    }
+    for (const fp of collected.cppFiles) {
+      if (seenTu.has(fp)) continue;
+      try {
+        const txt = fs.readFileSync(fp, 'utf8');
+        if (/\b(?:for|while)\s*\(/.test(txt)) {
+          cppCandidates.push(fp);
+          seenTu.add(fp);
+        }
+      } catch { /* ignore */ }
+    }
+    const maxTus = 12;
+    const selectedCpp = cppCandidates.slice(0, maxTus);
+
+    if (selectedCpp.length > 0) {
+      let adapter = null;
+      try { adapter = selectCpuAdapter(compiler, compilerPath); } catch (e) {
+        tuErrors.push({ file: absSource, error: e.message });
+      }
+      if (adapter) {
+        selectedCpp.forEach((tuPath, idx) => {
+          const res = compileTuStaticFacts({
+            tuPath,
+            adapter,
+            buildDir: path.join(effectiveBuildDir, `proj_tu_${idx}`),
+            baseIncludeDirs: allIncludes,
+            baseDefines: defines,
+            baseStd: std,
+            arch,
+            compilerPath,
+            db,
+            structsMap
+          });
+          if (res.toolchain && !toolchain) toolchain = res.toolchain;
+          if (!res.ok) {
+            tuErrors.push({ file: path.basename(tuPath), error: res.error });
+            return;
+          }
+          for (const f of res.fnFactsMap.values()) {
+            if (f.found && f.fnName !== 'main') functions.push(f);
+          }
+        });
+      }
+    }
+
+    // Optional CUDA `.cu` PTX/ptxas inspection when nvcc is installed
+    if (collected.cudaFiles.length > 0 && resolveNvccToolchain()) {
+      for (const cuPath of collected.cudaFiles.slice(0, 6)) {
+        const dbFlags = lookupCompileFlags(db, cuPath);
+        const cuRes = compileCuda({
+          sourcePath: cuPath,
+          buildDir: path.join(effectiveBuildDir, `proj_cu_${path.basename(cuPath, '.cu')}`),
+          includeDirs: mergeUniqueList(allIncludes, dbFlags?.includeDirs || []),
+          defines: mergeUniqueList(defines, dbFlags?.defines || []),
+          std: dbFlags?.std || std,
+          arch: arch || dbFlags?.arch || resolvedPreset?.arch || 'sm_86',
+          compilerPath,
+          blockDim,
+          dynamicSmemBytes
+        });
+        if (cuRes.ok) {
+          for (const k of cuRes.kernels) kernels.push({ ...k, sourceFile: path.basename(cuPath) });
+        } else {
+          tuErrors.push({ file: path.basename(cuPath), error: cuRes.error });
+        }
+      }
+    }
+
+    // Python files in directory (static AST + project LUT scan)
+    const pythonSummaries = [];
+    for (const pyPath of collected.pyFiles.slice(0, 12)) {
+      try {
+        const scanResult = scanPythonFile({ sourcePath: pyPath, pythonBin });
+        const loadedLut = loadLutRules({ lutPaths, sourcePath: pyPath, autoDiscover: true });
+        const lutResult = matchPythonLut(scanResult, loadedLut);
+        const diag = diagnosePython({ sourcePath: pyPath, scanResult, lutResult, kineto: null });
+        pythonSummaries.push({
+          file: path.basename(pyPath),
+          path: pyPath,
+          verdict: diag.verdict,
+          staticCandidateCount: diag.summary.staticCandidateCount,
+          opChainCount: diag.summary.opChainCount,
+          priorities: diag.priorities
+        });
+      } catch (e) {
+        tuErrors.push({ file: path.basename(pyPath), error: e.message });
+      }
+    }
+
+    const report = {
+      schema: 'mousetrap-ir/0.3',
+      mode: 'project-static',
+      generatedAt: new Date().toISOString(),
+      sourceFile: path.basename(absSource),
+      sourcePath: absSource,
+      compileCommandsPath: db?.dbPath || null,
+      filesScanned: {
+        cpp: collected.cppFiles.length,
+        cuda: collected.cudaFiles.length,
+        headers: collected.headerFiles.length,
+        python: collected.pyFiles.length,
+        compiledTus: selectedCpp.length,
+        total: collected.allCppCudaFiles.length + collected.pyFiles.length
+      },
+      toolchain: toolchain || { compiler: 'static-scan', version: '0.4', arch: process.arch },
+      gpuPreset: resolvedPreset,
+      functions,
+      structs: [...structsMap.values()],
+      kernels,
+      hostFindings,
+      pythonSummaries,
+      ...(tuErrors.length > 0 ? { tuErrors } : {})
+    };
+    return emitOutputs(report);
+  }
 
   // Standalone JSON profiler path: Kineto Chrome Trace, Scalene JSON, py-spy Speedscope JSON, or cProfile JSON
   if (isJsonSource(absSource) || profiler === 'kineto' || profiler === 'scalene' || profiler === 'py-spy' || profiler === 'speedscope' || profiler === 'cprofile') {
@@ -406,11 +776,18 @@ export function runAnalysis({
   const srcText = fs.readFileSync(absSource, 'utf8').replace(/\r\n/g, '\n');
   const srcLines = srcText.split('\n');
 
+  const singleDb = compileCommandsPath ? loadCompileDatabase(absSource, compileCommandsPath) : loadCompileDatabase(absSource, null);
+  const singleDbFlags = lookupCompileFlags(singleDb, absSource);
+  const effectiveIncludes = mergeUniqueList(allIncludes, singleDbFlags?.includeDirs || []);
+  const effectiveDefines = mergeUniqueList(defines, singleDbFlags?.defines || []);
+  const effectiveStd = singleDbFlags?.std || std;
+
   const adapter = selectCpuAdapter(compiler, compilerPath);
   const comp = adapter.compile({
     sourcePath: absSource,
     buildDir: effectiveBuildDir,
-    includeDirs: allIncludes,
+    includeDirs: effectiveIncludes,
+    extraFlags: buildAdapterExtraFlags(adapter.id, effectiveDefines, effectiveStd),
     arch: arch || (adapter.id === 'msvc' ? 'AVX2' : 'native'),
     linkExe: !staticOnly,
     compilerPath
@@ -419,7 +796,7 @@ export function runAnalysis({
     throw new Error(comp.error);
   }
 
-  const structsMap = scanIncludedStructs(srcText, absSource, allIncludes);
+  const structsMap = scanIncludedStructs(srcText, absSource, effectiveIncludes);
   const hostFindings = scanHostCudaSource({ sourceText: srcText, filePath: absSource });
   const fnMap = parseFunctions(srcText);
   const vecByLine = adapter.parseRemarks

@@ -448,7 +448,64 @@ export function formatPythonMarkdown(report) {
   return out.join('\n');
 }
 
+export function formatProjectStaticMarkdown(report) {
+  const out = [];
+  const fsInfo = report.filesScanned || {};
+  out.push(`# MouseTrap Multi-File Project Static Analysis: \`${report.sourceFile}\``);
+  out.push(
+    `- **Files Scanned**: ${fsInfo.total ?? 0} total (${fsInfo.cpp ?? 0} C++, ${fsInfo.cuda ?? 0} CUDA, ${fsInfo.headers ?? 0} headers, ${fsInfo.python ?? 0} Python; ${fsInfo.compiledTus ?? 0} TUs compiled)` +
+    (report.compileCommandsPath ? ` | **compile_commands.json**: \`${report.compileCommandsPath}\`` : '')
+  );
+  out.push('');
+
+  out.push(...formatHostFindingsMarkdown(report.hostFindings));
+
+  if ((report.functions || []).length > 0) {
+    out.push('### Compiled C++ Functions (Vectorization & Locks)');
+    out.push('| File | Function | Lines | SIMD | Remark | Root Cause / Blocker | Mem Util | Locks |');
+    out.push('|---|---|---|---|---|---|---:|---|');
+    for (const fn of report.functions.slice(0, 30)) {
+      const simdName = fn.simdLabel || 'AVX2';
+      const maxL = fn.maxLanes || 8;
+      const simd = fn.vectorized ? `${simdName} ${fn.lanes}/${maxL}` : `scalar 1/${maxL}`;
+      const rem = fn.vecRemark?.tag || '-';
+      const rc = fn.rootCause ? `L${fn.rootCause.line}: \`${fn.rootCause.code}\`` : (fn.vectorized ? 'vectorized' : '-');
+      const locks = [
+        fn.asm?.mtxLocks ? `_Mtx_lock x${fn.asm.mtxLocks}@L${fn.asm.mtxLine}` : '',
+        fn.asm?.xchgLocks ? `xchg/lock x${fn.asm.xchgLocks}@L${fn.asm.xchgLine}` : ''
+      ].filter(Boolean).join(', ') || 'none';
+      out.push(`| \`${fn.sourceFile || '-'}\` | \`${fn.fnName}\` | L${fn.lines[0]}-L${fn.lines[1]} | ${simd} | ${rem} | ${rc} | ${fn.mem?.memUtilPct ?? 0}% | ${locks} |`);
+    }
+    out.push('');
+  }
+
+  if ((report.structs || []).length > 0) {
+    const interesting = report.structs.filter(s => s.hasMutex || s.sameCacheLineAtomics || s.atomicFields.length >= 2);
+    if (interesting.length > 0) {
+      out.push('### Sync / Shared Struct Layouts');
+      for (const s of interesting) {
+        const note = s.hasMutex
+          ? `std::mutex @ +${s.mutexFields[0].offset}B (${s.hasCv ? '+ cv' : ''})`
+          : (s.sameCacheLineAtomics ? `FALSE SHARING: atomics gap ${s.atomicGap}B < 64B` : `aligned atomics gap ${s.atomicGap}B >= 64B`);
+        out.push(`- \`${s.id}\` (${s.sourceFile}:L${s.lines[0]}, ${s.totalSize}B): **${note}**`);
+      }
+      out.push('');
+    }
+  }
+
+  if ((report.pythonSummaries || []).length > 0) {
+    out.push('### Python Static Candidates');
+    for (const p of report.pythonSummaries) {
+      out.push(`- \`${p.file}\`: **${p.verdict}** (${p.staticCandidateCount} LUT candidates, ${p.opChainCount} op chains)`);
+    }
+    out.push('');
+  }
+
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
+  if (report.mode === 'project-static') return formatProjectStaticMarkdown(report);
   if (report.mode === 'python') return formatPythonMarkdown(report);
   if (report.mode === 'ncu') return formatNcuMarkdown(report);
   if (report.mode === 'nsys') return formatNsysMarkdown(report);

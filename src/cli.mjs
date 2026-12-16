@@ -22,9 +22,12 @@ function usage() {
   console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
-  node cli.mjs analyze <file.cpp|file.cu|file.ptx|ncu.csv|nsys.csv|file.py|trace.json|dynamo.log> [options]
+  node cli.mjs analyze <file_or_dir> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
     --profiler <name>      auto | ncu | nsys | kineto | dynamo | scalene | py-spy | cprofile
+    --compile-commands <p> Path to CMake compile_commands.json (auto-discovered if omitted)
+    --bin <exePath>        Execute pre-built benchmark binary and fuse metrics with source TUs
+    --bin-args <str>       Optional CLI arguments passed to --bin executable
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
@@ -109,6 +112,9 @@ try {
     const defines = [];
     let std = 'c++17';
     let buildDir = null;
+    let compileCommandsPath = null;
+    let binPath = null;
+    let binArgs = null;
     let compiler = 'auto';
     let profiler = 'auto';
     let arch = null;
@@ -146,6 +152,9 @@ try {
       else if (a === '--arch' && args[i + 1]) arch = args[++i];
       else if (a === '--gpu-preset' && args[i + 1]) gpuPreset = args[++i];
       else if (a === '--build-dir' && args[i + 1]) buildDir = args[++i];
+      else if (a === '--compile-commands' && args[i + 1]) compileCommandsPath = args[++i];
+      else if (a === '--bin' && args[i + 1]) binPath = args[++i];
+      else if (a === '--bin-args' && args[i + 1]) binArgs = args[++i];
       else if (a === '--static') staticOnly = true;
       else if (a === '--peak-bw' && args[i + 1]) peakBwGBs = parseFloat(args[++i]);
       else if (a === '--numa-bw' && args[i + 1]) numaBwGBs = parseFloat(args[++i]);
@@ -176,6 +185,9 @@ try {
       defines,
       std,
       buildDir,
+      compileCommandsPath,
+      binPath,
+      binArgs,
       compiler,
       profiler,
       arch,

@@ -24,7 +24,10 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        sourcePath: { type: 'string', description: 'Absolute path to .cpp, .cu, .ptx, .csv, .py, or Kineto .json file' },
+        sourcePath: { type: 'string', description: 'Absolute path to .cpp, .cu, .ptx, .csv, .py, Kineto .json file, or multi-file project directory' },
+        compileCommandsPath: { type: 'string', description: 'Optional path to CMake compile_commands.json (auto-discovered if omitted)' },
+        binPath: { type: 'string', description: 'Optional pre-built executable path emitting MouseTrap metrics JSON to fuse with source TUs' },
+        binArgs: { type: 'string', description: 'Optional command-line arguments string passed to binPath' },
         includeDirs: { type: 'array', items: { type: 'string' }, description: 'Optional extra include directories (-I)' },
         defines: { type: 'array', items: { type: 'string' }, description: 'Optional preprocessor macro defines (-D) for CUDA' },
         arch: { type: 'string', description: 'Optional target architecture (e.g. AVX2, native, sm_80, sm_86, sm_90)' },
@@ -55,7 +58,8 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        sourcePath: { type: 'string', description: 'Absolute path to .cpp, .cu, .ptx, or .py file' },
+        sourcePath: { type: 'string', description: 'Absolute path to .cpp, .cu, .ptx, .py file, or multi-file project directory' },
+        compileCommandsPath: { type: 'string', description: 'Optional path to CMake compile_commands.json (auto-discovered if omitted)' },
         includeDirs: { type: 'array', items: { type: 'string' }, description: 'Optional extra include directories' },
         arch: { type: 'string', description: 'Optional target architecture (e.g. sm_80, sm_90)' },
         blockDim: { type: 'number', description: 'Optional CUDA blockDim override' },

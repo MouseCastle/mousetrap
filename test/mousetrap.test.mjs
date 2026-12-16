@@ -8,8 +8,10 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runAnalysis } from '../src/core/engine.mjs';
-import { parseClangRemarks, parseUnixAsmForFunction } from '../src/adapters/native/clang.mjs';
-import { parseGccRemarks } from '../src/adapters/native/gcc.mjs';
+import { parseClangRemarks, parseUnixAsmForFunction, resolveClangToolchain } from '../src/adapters/native/clang.mjs';
+import { parseGccRemarks, resolveGccToolchain } from '../src/adapters/native/gcc.mjs';
+import { resolveMsvcToolchain } from '../src/adapters/native/msvc.mjs';
+import { extractCompileFlags } from '../src/core/compile-db.mjs';
 import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/native/cuda.mjs';
 import { parseNcuCsv, parseNcuCsvDetailed } from '../src/adapters/native/ncu.mjs';
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
@@ -2041,6 +2043,167 @@ try {
     assert.ok(Array.isArray(staticRes.report.hostFindings) && staticRes.report.hostFindings.length >= 2);
     assert.ok(staticRes.report.hostFindings.some(f => f.verdict === 'HOST_LOCK_OR_HEAP_CHURN'));
     assert.match(staticRes.markdown, /### Host-Device & Pipeline Architecture Findings/);
+  });
+
+  // 32. Multi-file CMake project: compile_commands.json + @response.rsp + directory project-static + --bin runtime fusion
+  test('32. Multi-file CMake project (compile_commands.json, @rsp, project-static dir scan, and --bin fusion)', () => {
+    // A. Unit test extractCompileFlags for MSVC, POSIX, and nvcc -gencode flags
+    const extractedNvcc = extractCompileFlags({
+      directory: TMP_BUILD,
+      file: 'kernel.cu',
+      command: 'nvcc -Iinclude -isystem /opt/cuda/inc -DENABLE_FP16=1 -std=c++20 -gencode arch=compute_90,code=sm_90 -c -o kernel.o -MD -MF kernel.d kernel.cu'
+    });
+    assert.equal(extractedNvcc.std, 'c++20');
+    assert.equal(extractedNvcc.arch, 'sm_90');
+    assert.ok(extractedNvcc.defines.includes('ENABLE_FP16=1'));
+    assert.equal(extractedNvcc.includeDirs.length, 2);
+
+    // B. Build a real 2-TU CMake-style project with header mutex/false-sharing + @flags.rsp + compile_commands.json
+    const projDir = path.join(TMP_BUILD, 'cmake_proj');
+    const incDir = path.join(projDir, 'include');
+    const srcDir = path.join(projDir, 'src');
+    const buildDir = path.join(projDir, 'build');
+    fs.mkdirSync(incDir, { recursive: true });
+    fs.mkdirSync(srcDir, { recursive: true });
+    fs.mkdirSync(buildDir, { recursive: true });
+
+    const ringHpp = path.join(incDir, 'shared_ring.hpp');
+    fs.writeFileSync(ringHpp, [
+      '#pragma once',
+      '#include <atomic>',
+      '#include <mutex>',
+      'struct SharedRing {',
+      '  std::atomic<uint64_t> head{0};',
+      '  std::atomic<uint64_t> tail{0};',
+      '  std::mutex mtx;',
+      '};',
+      'float hot_kernel(const float* src, float* dst, int n);',
+      ''
+    ].join('\n'), 'utf8');
+
+    const kernelsCpp = path.join(srcDir, 'kernels.cpp');
+    fs.writeFileSync(kernelsCpp, [
+      '#include "shared_ring.hpp"',
+      '#include <vector>',
+      'float hot_kernel(const float* src, float* dst, int n) {',
+      '  float acc = 0.0f;',
+      '  for (int i = 0; i < n; ++i) {',
+      '    float v = src[i] * SCALE_FACTOR;',
+      '    acc += v;',
+      '    dst[i] = v + acc * 1e-4f;',
+      '  }',
+      '  return acc;',
+      '}',
+      'void step_churn(SharedRing& r, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    std::lock_guard<std::mutex> lk(r.mtx);',
+      '    std::vector<int> scratch(8, i);',
+      '    r.head.store(static_cast<uint64_t>(scratch[0]));',
+      '  }',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const mainCpp = path.join(srcDir, 'main.cpp');
+    fs.writeFileSync(mainCpp, [
+      '#include "shared_ring.hpp"',
+      '#include "mousetrap_probe.h"',
+      '#include <cstring>',
+      '#include <cstdlib>',
+      '#include <vector>',
+      'int main(int argc, char** argv) {',
+      '  int iters = 2;',
+      '  for (int i = 1; i + 1 < argc; ++i) {',
+      '    if (std::strcmp(argv[i], "--iters") == 0) iters = std::atoi(argv[i + 1]);',
+      '  }',
+      '  const int N = 16384;',
+      '  std::vector<float> src(N, 1.25f), dst(N, 0.0f);',
+      '  mousetrap::Run run("CMakePrebuilt", 1, iters, N);',
+      '  auto& st = run.stage("Compute - HotKernel", "hot_kernel", "Main");',
+      '  float sink = 0.0f;',
+      '  for (int it = 0; it < iters + 1; ++it) {',
+      '    if (it == 1) run.mark_measure_start();',
+      '    auto sc = st.work_scope(it >= 1, static_cast<size_t>(N) * 8);',
+      '    sink += hot_kernel(src.data(), dst.data(), N);',
+      '  }',
+      '  run.finish(sink > 0.0f);',
+      '  mousetrap::emit_json();',
+      '  return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const rspPath = path.join(buildDir, 'flags.rsp');
+    fs.writeFileSync(rspPath, `-DSCALE_FACTOR=1.5f -I"${incDir.replace(/\\/g, '/')}"\n`, 'utf8');
+
+    const ccJsonPath = path.join(buildDir, 'compile_commands.json');
+    fs.writeFileSync(ccJsonPath, JSON.stringify([
+      {
+        directory: buildDir,
+        file: kernelsCpp,
+        arguments: ['c++', '@flags.rsp', '-std=c++17', '-c', kernelsCpp, '-o', 'kernels.o']
+      },
+      {
+        directory: buildDir,
+        file: mainCpp,
+        arguments: ['c++', '@flags.rsp', `-I${path.join(ROOT, 'include')}`, '-std=c++17', '-c', mainCpp, '-o', 'main.o']
+      }
+    ], null, 2), 'utf8');
+
+    // Build pre-built executable using host compiler (Windows MSVC / Unix Clang or GCC)
+    const prebuiltExe = path.join(buildDir, process.platform === 'win32' ? 'cmake_demo.exe' : 'cmake_demo');
+    const probeInc = path.join(ROOT, 'include');
+    let buildRes;
+    if (process.platform === 'win32') {
+      const msvc = resolveMsvcToolchain();
+      buildRes = spawnSync(
+        msvc.bin,
+        ['/nologo', '/O2', '/std:c++17', '/EHsc', `/I${incDir}`, `/I${probeInc}`, '/DSCALE_FACTOR=1.5f', `/Fe${prebuiltExe}`, kernelsCpp, mainCpp],
+        { cwd: buildDir, env: msvc.env, encoding: 'utf8' }
+      );
+    } else {
+      const tc = resolveClangToolchain() || resolveGccToolchain();
+      assert.ok(tc, 'Host C++ compiler required for Test 32');
+      buildRes = spawnSync(
+        tc.bin,
+        ['-O3', '-std=c++17', `-I${incDir}`, `-I${probeInc}`, '-DSCALE_FACTOR=1.5f', '-pthread', '-o', prebuiltExe, kernelsCpp, mainCpp],
+        { cwd: buildDir, encoding: 'utf8' }
+      );
+    }
+    assert.equal(buildRes.status, 0, `Prebuilt CMake demo compile failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+    assert.ok(fs.existsSync(prebuiltExe));
+
+    // C. Directory target (`project-static`) auto-discovers parent `build/compile_commands.json` + expands `@flags.rsp`
+    const dirRes = runAnalysis({
+      sourcePath: srcDir,
+      staticOnly: true,
+      buildDir: path.join(TMP_BUILD, 'cmake_proj_static_b')
+    });
+    assert.equal(dirRes.report.mode, 'project-static');
+    assert.ok(dirRes.report.compileCommandsPath && dirRes.report.compileCommandsPath.endsWith('compile_commands.json'));
+    assert.ok(dirRes.report.functions.some(f => f.fnName === 'hot_kernel' && f.found),
+      'Directory project-static must compile kernels.cpp via compile_commands.json + @flags.rsp and extract hot_kernel');
+    assert.ok(dirRes.report.structs.some(s => s.id === 'SharedRing' && s.sameCacheLineAtomics),
+      'Must detect SharedRing false-sharing struct from included header');
+    assert.ok(dirRes.report.hostFindings.some(f => f.verdict === 'HOST_LOCK_OR_HEAP_CHURN'),
+      'Must detect hot-loop lock/heap churn across project files');
+    assert.match(dirRes.markdown, /Multi-File Project Static Analysis/);
+
+    // D. Pre-built executable fusion (`--bin` + `--bin-args`) targeting multi-file directory
+    const binRes = runAnalysis({
+      sourcePath: srcDir,
+      binPath: prebuiltExe,
+      binArgs: '--iters 3',
+      buildDir: path.join(TMP_BUILD, 'cmake_proj_bin_b')
+    });
+    assert.equal(binRes.report.mode, 'runtime');
+    assert.equal(binRes.report.runs[0].id, 'CMakePrebuilt');
+    assert.equal(binRes.report.runs[0].measureIters, 3, 'Must forward --bin-args "--iters 3"');
+    assert.ok(binRes.report.matchedTus.includes('kernels.cpp'), 'Must match and compile only critical-path TU kernels.cpp');
+    const hotStage = binRes.report.runs[0].stages.find(s => s.id === 'hot_kernel');
+    assert.ok(hotStage && hotStage.facts && hotStage.facts.found,
+      'Must fuse pre-built runtime stage metrics with per-TU compiler facts for hot_kernel');
+    assert.ok(binRes.report.hostFindings.some(f => f.verdict === 'HOST_LOCK_OR_HEAP_CHURN'));
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);
