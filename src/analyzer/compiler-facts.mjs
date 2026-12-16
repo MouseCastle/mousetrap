@@ -198,7 +198,7 @@ export function parseVecReport(logText, srcPath) {
   const baseLower = path.basename(srcPath).toLowerCase();
   const byLine = new Map();
   for (const line of logText.split(/\r?\n/)) {
-    const m = line.match(/^(.*)\((\d+)\)\s*:\s*info\s+(C5001|C5002):\s*(.*)$/i);
+    const m = line.match(/^(.*)\((\d+)\)\s*:\s*(?:info|[^:\s]+)\s+(C5001|C5002)\s*:\s*(.*)$/i);
     if (!m) continue;
     const filePart = m[1].trim().toLowerCase();
     if (!filePart.endsWith(baseLower)) continue;

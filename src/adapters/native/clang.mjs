@@ -8,6 +8,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
+function withEnglishLocale(baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    LC_ALL: 'C',
+    LANG: 'C',
+    LANGUAGE: 'C',
+    VSLANG: '1033'
+  };
+}
+
 function detectIsa(archHint = '') {
   const h = String(archHint || '').toLowerCase();
   if (h.includes('arm') || h.includes('aarch64') || h.includes('neon') || h.includes('apple')) return 'arm64';
@@ -17,7 +27,7 @@ function detectIsa(archHint = '') {
 
 export function resolveClangToolchain(explicitPath = '') {
   const bin = explicitPath || 'clang++';
-  const res = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const res = spawnSync(bin, ['--version'], { env: withEnglishLocale(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (res.error || res.status !== 0) return null;
   const text = `${res.stdout || ''}\n${res.stderr || ''}`;
   const isApple = /Apple clang/i.test(text);
@@ -66,9 +76,12 @@ export function compileClang({
     ...extraFlags
   ];
 
+  const childEnv = withEnglishLocale();
+
   // 1. Emit annotated ASM + capture -Rpass remarks
   const asmRes = spawnSync(tc.bin, [...baseArgs, '-S', '-fverbose-asm', '-o', asmPath, sourcePath], {
     cwd: buildDir,
+    env: childEnv,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024
   });
@@ -87,6 +100,7 @@ export function compileClang({
     const linkFlags = process.platform === 'linux' ? ['-pthread'] : (process.platform === 'darwin' ? ['-pthread'] : []);
     const exeRes = spawnSync(tc.bin, [...baseArgs, ...linkFlags, '-o', exePath, sourcePath], {
       cwd: buildDir,
+      env: childEnv,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024
     });
@@ -108,7 +122,7 @@ export function compileClang({
     asmPath,
     asmText,
     exePath: linkExe && fs.existsSync(exePath) ? exePath : null,
-    env: process.env
+    env: childEnv
   };
 }
 

@@ -33,7 +33,7 @@ import {
   isSpeedscopeJsonObject,
   isCProfileJsonObject
 } from '../adapters/index.mjs';
-import { diagnosePython } from '../analyzer/python-verdict.mjs';
+import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
 import {
   scanIncludedStructs,
   parseFunctions,
@@ -327,7 +327,7 @@ export function runAnalysis({
     const rawHead = fs.readFileSync(absSource, 'utf8').slice(0, 2048);
     const kind = (profiler === 'ncu' || profiler === 'nsys')
       ? profiler
-      : (/kernel name/i.test(rawHead) && (/metric name/i.test(rawHead) || /gpu__time_duration|sm__throughput/i.test(rawHead)) ? 'ncu' : 'nsys');
+      : (/kernel name/i.test(rawHead) && (/metric name/i.test(rawHead) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|block size|grid size/i.test(rawHead)) ? 'ncu' : 'nsys');
     if (kind === 'ncu') {
       const ncu = analyzeNcuCsvFile({ csvPath: absSource });
       const report = {
@@ -338,7 +338,8 @@ export function runAnalysis({
         sourcePath: absSource,
         gpuPreset: resolvedPreset,
         totalDurationUs: ncu.totalDurationUs,
-        kernels: ncu.kernels
+        kernels: ncu.kernels,
+        schemaHealth: ncu.schemaHealth
       };
       return emitOutputs(report);
     }
@@ -380,6 +381,7 @@ export function runAnalysis({
     if (!cuRes.ok) throw new Error(cuRes.error);
     const ncuReport = ncuCsvPath ? analyzeNcuCsvFile({ csvPath: path.resolve(ncuCsvPath), ptxKernels: cuRes.kernels }) : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
+    const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
     const report = {
       schema: 'mousetrap-ir/0.3',
       mode: 'cuda',
@@ -389,6 +391,7 @@ export function runAnalysis({
       gpuPreset: resolvedPreset,
       toolchain: cuRes.toolchain,
       kernels: cuRes.kernels,
+      ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
       ...(ncuReport ? { ncu: ncuReport } : {}),
       ...(nsysReport ? { nsys: nsysReport } : {})
     };

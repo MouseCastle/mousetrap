@@ -1,7 +1,7 @@
 /**
  * mousetrap · Portable MSVC Toolchain Adapter
  * - Auto-discovers MSVC via PATH (ONLY when INCLUDE is also configured) or Windows vswhere.exe + vcvars64.bat.
- * - Locale-agnostic version detection (works on English/Korean/Japanese Windows).
+ * - Locale-agnostic version detection and C/English locale env forcing (works across localized Windows installs).
  * - Compiles C++17 targets with `/O2 /arch:AVX2 /Qvec-report:2 /FAs` and captures compiler output + ASM listing.
  */
 import fs from 'node:fs';
@@ -9,6 +9,16 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 let cachedToolchain = null;
+
+function withEnglishLocale(baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    LC_ALL: 'C',
+    LANG: 'C',
+    LANGUAGE: 'C',
+    VSLANG: '1033'
+  };
+}
 
 function findVsInstallViaVswhere() {
   if (process.platform !== 'win32') return null;
@@ -67,7 +77,7 @@ function findClExeInVsInstall(vsInstallDir) {
 }
 
 function probeClVersion(bin, env) {
-  const res = spawnSync(bin, [], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const res = spawnSync(bin, [], { env: withEnglishLocale(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (res.error) return null;
   const text = `${res.stderr || ''}\n${res.stdout || ''}`;
   const m = text.match(/\b(\d{2}\.\d+(?:\.\d+)?)\b/);
@@ -78,7 +88,7 @@ function probeClVersion(bin, env) {
 export function resolveMsvcToolchain(explicitPath = '') {
   if (explicitPath && fs.existsSync(explicitPath)) {
     const binDir = path.dirname(explicitPath);
-    const env = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}` };
+    const env = withEnglishLocale({ ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH || ''}` });
     const ver = probeClVersion(explicitPath, env);
     return { bin: explicitPath, binDir, env, version: ver || 'cl' };
   }
@@ -89,18 +99,19 @@ export function resolveMsvcToolchain(explicitPath = '') {
   const hasIncludeEnv = Boolean((process.env.INCLUDE || process.env.Include || '').trim());
   const hasLibEnv = Boolean((process.env.LIB || process.env.Lib || '').trim());
   if (hasIncludeEnv && hasLibEnv) {
-    const directVer = probeClVersion('cl', process.env);
+    const baseEnv = withEnglishLocale(process.env);
+    const directVer = probeClVersion('cl', baseEnv);
     if (directVer) {
       let resolvedBin = 'cl';
       if (process.platform === 'win32') {
-        const w = spawnSync('where', ['cl'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+        const w = spawnSync('where', ['cl'], { env: baseEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
         const first = (w.stdout || '').trim().split(/\r?\n/)[0];
         if (first && fs.existsSync(first)) resolvedBin = first;
       }
       cachedToolchain = {
         bin: resolvedBin,
         binDir: path.isAbsolute(resolvedBin) ? path.dirname(resolvedBin) : null,
-        env: process.env,
+        env: baseEnv,
         version: directVer
       };
       return cachedToolchain;
@@ -112,7 +123,7 @@ export function resolveMsvcToolchain(explicitPath = '') {
   if (vsDir) {
     const vcEnv = captureVcvars64Env(vsDir);
     const clBin = findClExeInVsInstall(vsDir) || 'cl';
-    const env = vcEnv || process.env;
+    const env = withEnglishLocale(vcEnv || process.env);
     const ver = probeClVersion(clBin, env);
     if (ver) {
       cachedToolchain = {
@@ -160,7 +171,7 @@ export function compileMsvc({
 
   const res = spawnSync(tc.bin, args, {
     cwd: buildDir,
-    env: tc.env,
+    env: withEnglishLocale(tc.env),
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024
   });

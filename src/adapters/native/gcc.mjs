@@ -8,14 +8,25 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { parseUnixAsmForFunction } from './clang.mjs';
 
+function withEnglishLocale(baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    LC_ALL: 'C',
+    LANG: 'C',
+    LANGUAGE: 'C',
+    VSLANG: '1033'
+  };
+}
+
 export function resolveGccToolchain(explicitPath = '') {
   const bin = explicitPath || 'g++';
-  const res = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const childEnv = withEnglishLocale();
+  const res = spawnSync(bin, ['--version'], { env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   if (res.error || res.status !== 0) return null;
   const text = `${res.stdout || ''}\n${res.stderr || ''}`;
   if (/Apple clang|clang/i.test(text)) return null; // macOS aliases g++ -> clang++
   const verM = text.match(/(\d+\.\d+(?:\.\d+)?)/);
-  const targetRes = spawnSync(bin, ['-dumpmachine'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const targetRes = spawnSync(bin, ['-dumpmachine'], { env: childEnv, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
   const target = (targetRes.stdout || '').trim() || process.arch;
   return {
     bin,
@@ -58,8 +69,10 @@ export function compileGcc({
     ...extraFlags
   ];
 
+  const childEnv = withEnglishLocale();
   const asmRes = spawnSync(tc.bin, [...baseArgs, '-S', '-fverbose-asm', '-o', asmPath, sourcePath], {
     cwd: buildDir,
+    env: childEnv,
     encoding: 'utf8',
     maxBuffer: 64 * 1024 * 1024
   });
@@ -76,6 +89,7 @@ export function compileGcc({
   if (linkExe) {
     const exeRes = spawnSync(tc.bin, [...baseArgs, '-pthread', '-o', exePath, sourcePath], {
       cwd: buildDir,
+      env: childEnv,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024
     });
@@ -97,7 +111,7 @@ export function compileGcc({
     asmPath,
     asmText,
     exePath: linkExe && fs.existsSync(exePath) ? exePath : null,
-    env: process.env
+    env: childEnv
   };
 }
 

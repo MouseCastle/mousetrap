@@ -58,7 +58,8 @@ export function isDynamoLogText(text) {
   return (
     /Graph Break Count:\s*\d+/i.test(s) ||
     /\[__graph_breaks\]|\[__recompiles\]/i.test(s) ||
-    /Graph break in user code at/i.test(s) ||
+    /Graph break\s+(?:in|from)\s+user\s+code\s+at/i.test(s) ||
+    (/Graph break/i.test(s) && /Explanation:/i.test(s)) ||
     /Recompiling function\s+\S+\s+in\s+/i.test(s)
   );
 }
@@ -135,9 +136,14 @@ export function parseDynamoLog(rawText) {
       inUserStack = false;
       continue;
     }
-    const rM = l.match(/^\s*Reason:\s*(.+)$/);
+    const rM = l.match(/^\s*(?:Reason|Explanation):\s*(.*)$/i);
     if (rM && !l.includes('[__graph_breaks]')) {
-      curExplainReason = rM[1].trim();
+      const inlineReason = rM[1].trim();
+      if (inlineReason) {
+        curExplainReason = inlineReason;
+      } else if (i + 1 < lines.length && lines[i + 1].trim()) {
+        curExplainReason = lines[i + 1].trim();
+      }
       continue;
     }
     if (/^\s*User Stack:/i.test(l)) {
@@ -164,22 +170,55 @@ export function parseDynamoLog(rawText) {
   // Pass 2: `TORCH_LOGS="graph_breaks,recompiles"` structured log lines
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
-    // Graph break log: `Graph break in user code at /path/file.py:42`
-    const gbM = l.match(/Graph break(?:\s+in\s+user\s+code)?\s+at\s+(\S+:\d+)/i);
+    // Graph break log: `Graph break in user code at /path/file.py:42` or indented PyTorch 2.5+/2.6+ `Graph break ...` + `Explanation:`
+    const gbM = l.match(/Graph break(?:\s+(?:in|from)\s+user\s+code)?\s+at\s+(\S+:\d+)/i);
     if (gbM) {
       const loc = splitFileLine(gbM[1]);
       if (loc) {
         let reason = '';
         let func = '<unknown>';
-        for (let j = i + 1; j < Math.min(lines.length, i + 12); j++) {
+        for (let j = i + 1; j < Math.min(lines.length, i + 14); j++) {
           const next = lines[j];
-          if (/Graph break(?:\s+in\s+user\s+code)?\s+at|Recompiling function/i.test(next)) break;
-          const rm = next.match(/Reason:\s*(.+)$/i);
-          if (rm && !reason) reason = rm[1].trim();
+          if (/Graph break(?:\s+(?:in|from)\s+user\s+code)?\s+at|Recompiling function/i.test(next)) break;
+          const rm = next.match(/(?:Reason|Explanation):\s*(.*)$/i);
+          if (rm && !reason) {
+            reason = rm[1].trim() || (j + 1 < lines.length ? lines[j + 1].trim() : '');
+          }
           const fm = next.match(/File\s+"([^"]+)",\s+line\s+(\d+),\s+in\s+(\S+)/);
           if (fm && func === '<unknown>') func = fm[3].trim();
         }
         addBreak(loc.file, loc.line, func, reason || 'graph break', 'torch-logs');
+      }
+      continue;
+    }
+    if (/^\s*(?:\[[^\]]*__graph_breaks[^\]]*\]\s*)?Graph break\b/i.test(l) && !/Graph Break Count:/i.test(l)) {
+      let reason = '';
+      let foundFile = null;
+      let foundLine = null;
+      let func = '<unknown>';
+      const inlineReasonM = l.match(/Graph break\s*:\s*(.+)$/i);
+      if (inlineReasonM) reason = inlineReasonM[1].trim();
+      for (let j = i + 1; j < Math.min(lines.length, i + 16); j++) {
+        const next = lines[j];
+        if (/Graph break\b|Recompiling function/i.test(next)) break;
+        const rm = next.match(/(?:Reason|Explanation):\s*(.*)$/i);
+        if (rm && !reason) {
+          reason = rm[1].trim() || (j + 1 < lines.length ? lines[j + 1].trim() : '');
+        }
+        const fm = next.match(/File\s+"([^"]+)",\s+line\s+(\d+),\s+in\s+(\S+)/);
+        if (fm && !foundFile) {
+          foundFile = fm[1].trim();
+          foundLine = Number(fm[2]);
+          func = fm[3].trim();
+        }
+        const atM = next.match(/^\s*at\s+(\S+:\d+)/i);
+        if (atM && !foundFile) {
+          const loc = splitFileLine(atM[1]);
+          if (loc) { foundFile = loc.file; foundLine = loc.line; }
+        }
+      }
+      if (foundFile && foundLine) {
+        addBreak(foundFile, foundLine, func, reason || 'graph break', 'torch-logs');
       }
       continue;
     }
@@ -210,9 +249,32 @@ export function parseDynamoLog(rawText) {
   const totalBreaks = declaredBreakCount != null ? declaredBreakCount : breaks.reduce((a, x) => a + x.count, 0);
   const totalRecompiles = recompiles.reduce((a, x) => a + x.count, 0);
 
+  const matchedFields = [];
+  if (graphCount !== null) matchedFields.push('graphCount');
+  if (declaredBreakCount !== null) matchedFields.push('graphBreakCount');
+  if (breaks.length > 0) matchedFields.push('breaks');
+  if (recompiles.length > 0) matchedFields.push('recompiles');
+
+  const missingCoreFields = [];
+  const warnings = [];
+  let schemaStatus = 'ok';
+  if (text.trim().length > 0 && breaks.length === 0 && recompiles.length === 0 && graphCount === null) {
+    schemaStatus = 'mismatch';
+    missingCoreFields.push('graphCount', 'breaks', 'recompiles');
+    warnings.push("Unrecognized torch._dynamo log format; capture via torch._dynamo.explain() or TORCH_LOGS='graph_breaks,recompiles'.");
+  }
+  const schemaHealth = {
+    status: schemaStatus,
+    profiler: 'dynamo',
+    matchedFields,
+    missingCoreFields,
+    warnings
+  };
+
   return {
     ok: true,
     profiler: 'dynamo',
+    schemaHealth,
     summary: {
       graphCount,
       graphBreakCount: totalBreaks,

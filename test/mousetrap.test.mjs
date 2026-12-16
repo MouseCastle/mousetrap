@@ -11,7 +11,7 @@ import { runAnalysis } from '../src/core/engine.mjs';
 import { parseClangRemarks, parseUnixAsmForFunction } from '../src/adapters/native/clang.mjs';
 import { parseGccRemarks } from '../src/adapters/native/gcc.mjs';
 import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/native/cuda.mjs';
-import { parseNcuCsv } from '../src/adapters/native/ncu.mjs';
+import { parseNcuCsv, parseNcuCsvDetailed } from '../src/adapters/native/ncu.mjs';
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
 import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
 import { matchPythonLut, loadLutRules, validateLutDocument } from '../src/adapters/python/lut.mjs';
@@ -20,7 +20,7 @@ import { parseDynamoLog } from '../src/adapters/python/dynamo.mjs';
 import { parseScaleneJson, parseSpeedscopeJson, parseCProfileJson } from '../src/adapters/python/cpu-prof.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
-import { parseFunctions, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
+import { parseFunctions, parseVecReport, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
 import { analyzeRun } from '../src/analyzer/critical-path.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1738,6 +1738,156 @@ try {
     assert.equal(diffFlaky.status, 2, 'C++ CONCURRENCY_FLAKE must trigger SEMANTIC_DRIFT exit code 2');
     assert.match(diffFlaky.stdout, /SEMANTIC_DRIFT/);
     assert.match(diffFlaky.stdout, /CONCURRENCY_FLAKE/);
+  });
+
+  // 30. Profiler & Compiler Version Compatibility Guardrail (locale-agnostic MSVC, NCU/NSYS/Kineto/Dynamo/Scalene schemaHealth)
+  test('30. Compiler locale-agnostic MSVC C5001/C5002 & profiler schemaHealth / multi-version aliases', () => {
+    // 1. Localized Korean MSVC output parses identically to English `info C5001`/`info C5002`
+    const enLog = [
+      `kernels.cpp(8) : info C5001: loop vectorized`,
+      `kernels.cpp(14) : info C5002: loop not vectorized due to reason '1105'`
+    ].join('\n');
+    const koLog = [
+      `kernels.cpp(8) : 정보 C5001: 루프가 벡터화되었습니다.`,
+      `kernels.cpp(14) : 정보 C5002: 루프가 벡터화되지 않았습니다. 이유: '1105'`
+    ].join('\n');
+    const enMap = parseVecReport(enLog, '/repo/kernels.cpp');
+    const koMap = parseVecReport(koLog, '/repo/kernels.cpp');
+    assert.equal(koMap.size, 2);
+    assert.deepEqual(
+      { code: koMap.get(8).code, vectorized: koMap.get(8).vectorized, category: koMap.get(8).category },
+      { code: enMap.get(8).code, vectorized: enMap.get(8).vectorized, category: enMap.get(8).category }
+    );
+    assert.deepEqual(
+      { code: koMap.get(14).code, reason: koMap.get(14).reason, tag: koMap.get(14).tag, vectorized: koMap.get(14).vectorized, category: koMap.get(14).category },
+      { code: enMap.get(14).code, reason: enMap.get(14).reason, tag: enMap.get(14).tag, vectorized: enMap.get(14).vectorized, category: enMap.get(14).category }
+    );
+
+    // 2A. NCU unknown/renamed future metrics -> NCU_SCHEMA_INCOMPLETE + schemaHealth.status='partial' + Markdown [SCHEMA WARNING]
+    const ncuFutureCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void future_kernel(float*)","gpu__time_duration.sum","us","120.0"',
+      '"0","void future_kernel(float*)","sm__future_v14_throughput.avg.pct","%","77.5"',
+      '"0","void future_kernel(float*)","hbm4__future_bw.avg.pct","%","68.0"'
+    ].join('\n');
+    const ncuFuturePath = path.join(TMP_BUILD, 'ncu_future_unknown.csv');
+    fs.writeFileSync(ncuFuturePath, ncuFutureCsv, 'utf8');
+    const ncuFutureRes = runAnalysis({ sourcePath: ncuFuturePath, profiler: 'ncu' });
+    assert.equal(ncuFutureRes.report.kernels[0].verdict, 'NCU_SCHEMA_INCOMPLETE');
+    assert.equal(ncuFutureRes.report.schemaHealth.status, 'partial');
+    assert.ok(ncuFutureRes.report.schemaHealth.missingCoreFields.includes('smThroughputPct'));
+    assert.ok(ncuFutureRes.report.schemaHealth.warnings.some(w => /ncu --csv --page raw/i.test(w)));
+    assert.ok(ncuFutureRes.report.schemaHealth.warnings.some(w => /sm__future_v14_throughput/.test(w)));
+    assert.match(ncuFutureRes.markdown, /> \[SCHEMA WARNING\]/);
+
+    // 2B. NCU missing duration as well -> schemaHealth.status='mismatch'
+    const ncuMismatchCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void unknown_all(float*)","custom__unknown_metric.sum","","42"'
+    ].join('\n');
+    const ncuMismatch = parseNcuCsvDetailed(ncuMismatchCsv);
+    assert.equal(ncuMismatch.schemaHealth.status, 'mismatch');
+    assert.equal(ncuMismatch.kernels[0].verdict, 'NCU_SCHEMA_INCOMPLETE');
+
+    // 2C. NCU Volta (`dram__throughput...`) + Hopper (`sm__pipe_tensor_op_hmma...`) + bank conflict alias -> status='ok'
+    const ncuMultiArchCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void volta_gemv(float*)","gpu__time_duration.sum","us","80.0"',
+      '"0","void volta_gemv(float*)","dram__throughput.avg.pct_of_peak_sustained_elapsed","%","82.5"',
+      '"0","void volta_gemv(float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","24.0"',
+      '"1","void hopper_gemm(half*)","gpu__time_duration.sum","us","140.0"',
+      '"1","void hopper_gemm(half*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","75.0"',
+      '"1","void hopper_gemm(half*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","35.0"',
+      '"1","void hopper_gemm(half*)","sm__pipe_tensor_op_hmma.avg.pct_of_peak_sustained_active","%","71.0"',
+      '"1","void hopper_gemm(half*)","l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum","","512"'
+    ].join('\n');
+    const ncuMultiArch = parseNcuCsvDetailed(ncuMultiArchCsv);
+    assert.equal(ncuMultiArch.schemaHealth.status, 'ok');
+    const hopperK = ncuMultiArch.kernels.find(k => k.shortName === 'hopper_gemm');
+    const voltaK = ncuMultiArch.kernels.find(k => k.shortName === 'volta_gemv');
+    assert.equal(hopperK.verdict, 'NCU_TENSOR_COMPUTE_BOUND');
+    assert.equal(hopperK.smemBankConflicts, 512);
+    assert.equal(voltaK.verdict, 'NCU_DRAM_BW_BOUND');
+
+    // 2D. NSYS CUDA 12+ `cudaLaunchKernelExC` / `cuLaunchKernelEx` + `Time(%)` + `[CUDA memcpy HtoD]` + zero-sum partial
+    const nsysModernCsv = [
+      'Time(%),Total Time (ns),Num Calls,Avg (ns),Name',
+      '65.0,6500000,1000,6500,cudaLaunchKernelExC',
+      '35.0,3500000,500,7000,cuLaunchKernelEx',
+      '',
+      'Time(%),Total Time (ns),Instances,Avg (ns),Name',
+      '100.0,12000000,1500,8000,tiny_fused_op',
+      '',
+      'Time(%),Total Time (ns),Count,Avg (ns),Operation',
+      '100.0,400000,10,40000,[CUDA memcpy HtoD]'
+    ].join('\n');
+    const nsysModern = parseNsysStatsCsv(nsysModernCsv);
+    assert.equal(nsysModern.schemaHealth.status, 'ok');
+    assert.equal(nsysModern.verdict, 'GPU_LAUNCH_BOUND');
+    assert.equal(nsysModern.apiSummary.launchApiUs, 10000);
+    assert.equal(nsysModern.memSummary.h2dUs, 400);
+
+    const nsysEmptyDataCsv = 'Time(%),Total Time (ns),Num Calls,Avg (ns),Name\n0.0,0,0,0,cudaLaunchKernel';
+    const nsysEmpty = parseNsysStatsCsv(nsysEmptyDataCsv);
+    assert.equal(nsysEmpty.schemaHealth.status, 'partial');
+
+    // 3. Kineto trace without `with_stack=True` + `cuda_driver` `cuLaunchKernelEx` -> status='partial' + hint
+    const kinetoNoStack = {
+      traceEvents: [
+        { ph: 'X', cat: 'cuda_driver', name: 'cuLaunchKernelEx', ts: 10, dur: 25, tid: 1, args: { correlation: 77 } },
+        { ph: 'X', cat: 'kernel', name: 'void flash_fwd(half*)', ts: 40, dur: 400, tid: 7, args: { correlation: 77 } }
+      ]
+    };
+    const kinetoNoStackPath = path.join(TMP_BUILD, 'kineto_no_stack.json');
+    fs.writeFileSync(kinetoNoStackPath, JSON.stringify(kinetoNoStack), 'utf8');
+    const kNoStackRes = runAnalysis({ sourcePath: kinetoNoStackPath });
+    assert.equal(kNoStackRes.report.schemaHealth.status, 'partial');
+    assert.equal(kNoStackRes.report.summary.totalLaunchCount, 1);
+    assert.ok(kNoStackRes.report.schemaHealth.warnings.some(w => /with_stack=True/.test(w)));
+    assert.match(kNoStackRes.markdown, /> \[SCHEMA WARNING\]/);
+
+    // 4. Scalene 2.x unprefixed keys -> status='ok', plus zero-sum schema drift -> status='partial'
+    const scaleneV2 = {
+      elapsed_time_sec: 1.5,
+      files: {
+        '/app/infer.py': {
+          lines: [
+            { lineno: 42, line: 'res = [x * 2 for x in data]', cpu_percent_python: 78.5, cpu_percent_c: 4.5, sys_percent: 1.0, gpu_percent: 0.0, copy_mb_s: 12.0 }
+          ]
+        }
+      }
+    };
+    const scV2Parsed = parseScaleneJson(scaleneV2);
+    assert.equal(scV2Parsed.schemaHealth.status, 'ok');
+    assert.equal(scV2Parsed.hotLocations.length, 1);
+    assert.equal(scV2Parsed.hotLocations[0].line, 42);
+    assert.equal(scV2Parsed.hotLocations[0].pythonPct, 78.5);
+
+    const scaleneDrift = {
+      elapsed_time_sec: 1.0,
+      files: {
+        '/app/infer.py': {
+          lines: [{ lineno: 10, line: 'pass', v3_py_pct: 90.0 }]
+        }
+      }
+    };
+    const scDriftParsed = parseScaleneJson(scaleneDrift);
+    assert.equal(scDriftParsed.schemaHealth.status, 'partial');
+
+    // 5. Dynamo PyTorch 2.5+/2.6+ `Explanation:` format -> ok, and unrecognized non-empty log -> mismatch
+    const dynamoModernLog = [
+      'Graph break from user code at:',
+      '  File "/app/model.py", line 55, in forward',
+      '  Explanation: Tensor.item() cannot be traced inside torch.compile'
+    ].join('\n');
+    const dynModern = parseDynamoLog(dynamoModernLog);
+    assert.equal(dynModern.schemaHealth.status, 'ok');
+    assert.equal(dynModern.breaks.length, 1);
+    assert.equal(dynModern.breaks[0].line, 55);
+
+    const dynUnknown = parseDynamoLog('2026-01-01 INFO something completely unrelated to dynamo\n');
+    assert.equal(dynUnknown.schemaHealth.status, 'mismatch');
+    assert.ok(dynUnknown.schemaHealth.warnings.some(w => /torch\._dynamo\.explain/i.test(w)));
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

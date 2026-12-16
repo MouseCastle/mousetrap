@@ -121,7 +121,7 @@ export function parseKinetoTrace(rawJsonOrObj) {
     const args = e.args || {};
     const corr = args.correlation ?? args.corr ?? args['External id'] ?? null;
 
-    if (cat === 'python_function' || cat === 'cpu_op' || cat === 'cuda_runtime' || cat === 'kernel' || cat === 'gpu_memcpy') {
+    if (cat === 'python_function' || cat === 'cpu_op' || cat === 'cuda_runtime' || cat === 'cuda_driver' || cat === 'kernel' || cat === 'gpu_memcpy' || cat === 'memcpy') {
       if (ts < minTs) minTs = ts;
       if (endTs > maxEndTs) maxEndTs = endTs;
     }
@@ -234,10 +234,10 @@ export function parseKinetoTrace(rawJsonOrObj) {
     const frames = pyFramesByTid.get(rt.tid);
     const frame = findEnclosingPyFrame(frames, rt.ts);
     const loc = frame ? getLoc(frame) : null;
-    const isSync = /cuda(?:Stream|Device|Event|Ctx)Synchronize\b/i.test(rt.name);
-    const isLaunch = /cudaLaunchKernel|cudaGraphLaunch/i.test(rt.name);
-    const isSyncMemcpy = /^cudaMemcpy(?:2D|3D|Peer)?(?:_v\d+)?$/i.test(rt.name);
-    const isAlloc = /^cuda(?:Malloc|Free|HostAlloc)/i.test(rt.name);
+    const isSync = /(?:cuda(?:Stream|Device|Event|Ctx)|cu(?:Stream|Ctx|Event))Synchronize\b/i.test(rt.name);
+    const isLaunch = /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?|cudaGraphLaunch|cuGraphLaunch)\b/i.test(rt.name);
+    const isSyncMemcpy = /^(?:cuda|cu)Memcpy(?:2D|3D|Peer|HtoD|DtoH)?(?:_v\d+)?$/i.test(rt.name);
+    const isAlloc = /^(?:cuda(?:Malloc|Free|HostAlloc)|cuMemAlloc)/i.test(rt.name);
 
     if (isSync) {
       totalSyncUs += rt.dur;
@@ -340,9 +340,37 @@ export function parseKinetoTrace(rawJsonOrObj) {
     })
     .sort((a, b) => b.wallSharePct - a.wallSharePct || (b.syncUs + b.launchUs + b.gpuKernelUs) - (a.syncUs + a.launchUs + a.gpuKernelUs));
 
+  const matchedFields = [];
+  if (pyFramesByTid.size > 0) matchedFields.push('python_function');
+  if (cpuOps.length > 0) matchedFields.push('cpu_op');
+  if (cudaRuntime.length > 0) matchedFields.push('cuda_runtime');
+  if (gpuKernels.length > 0) matchedFields.push('kernel');
+  if (gpuMemcpys.length > 0) matchedFields.push('gpu_memcpy');
+
+  const missingCoreFields = [];
+  const warnings = [];
+  let schemaStatus = 'ok';
+  if ((gpuKernels.length > 0 || cpuOps.length > 0) && pyFramesByTid.size === 0) {
+    schemaStatus = 'partial';
+    missingCoreFields.push('python_function');
+    warnings.push('No python_function frames found in Kineto trace; capture with torch.profiler.profile(..., with_stack=True) for file:line attribution.');
+  } else if (gpuKernels.length === 0 && cpuOps.length === 0 && cudaRuntime.length === 0 && pyFramesByTid.size === 0) {
+    schemaStatus = 'mismatch';
+    missingCoreFields.push('python_function', 'cpu_op', 'kernel');
+    warnings.push('Kineto JSON contained traceEvents but no recognized python_function, cpu_op, cuda_runtime/cuda_driver, or kernel X-events.');
+  }
+  const schemaHealth = {
+    status: schemaStatus,
+    profiler: 'kineto',
+    matchedFields,
+    missingCoreFields,
+    warnings
+  };
+
   return {
     ok: true,
     profiler: 'kineto',
+    schemaHealth,
     summary: {
       traceWallUs,
       gpuBusyUs,

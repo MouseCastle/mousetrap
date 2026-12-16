@@ -48,7 +48,7 @@ function splitNsysSections(rows) {
     if (s.kind !== 'api_or_kern') continue;
     const nameCol = s.header.findIndex(c => /^name$/i.test(c));
     const names = s.data.slice(0, 8).map(r => r[nameCol] || '').join(' ');
-    if (/\bcuda(?:Launch|Stream|Device|Memcpy|Memset|Graph|Event|Malloc|Free)\w*/.test(names)) {
+    if (/\b(?:cuda(?:Launch|Stream|Device|Memcpy|Memset|Graph|Event|Malloc|Free)|cu(?:LaunchKernel|StreamSynchronize|CtxSynchronize|EventSynchronize|GraphLaunch|GraphInstantiate|Memcpy|MemAlloc|CtxCreate|LibraryLoad))\w*/.test(names)) {
       s.kind = 'api';
     } else {
       s.kind = 'kern';
@@ -100,13 +100,13 @@ export function parseNsysStatsCsv(csvText) {
 
   const totalApiUs = +apiRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const syncApiUs = +apiRows
-    .filter(x => /cuda(?:Stream|Device|Event|Ctx)Synchronize\b/i.test(x.name))
+    .filter(x => /(?:cuda(?:Stream|Device|Event|Ctx)|cu(?:Stream|Ctx|Event))Synchronize\b/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const launchApiUs = +apiRows
-    .filter(x => /cudaLaunchKernel|cudaGraphLaunch/i.test(x.name))
+    .filter(x => /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?|cudaGraphLaunch|cuGraphLaunch)\b/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const graphRebuildUs = +apiRows
-    .filter(x => /cudaGraphInstantiate|cudaGraphExecUpdate/i.test(x.name))
+    .filter(x => /(?:cudaGraphInstantiate|cudaGraphExecUpdate|cuGraphInstantiate|cuGraphExecUpdate)/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const syncMemcpyApiUs = +apiRows
     .filter(x => /^cudaMemcpy(?:2D|3D|Peer)?(?:_v\d+)?$/i.test(x.name))
@@ -195,12 +195,33 @@ export function parseNsysStatsCsv(csvText) {
       shortName: demangleCudaSymbolShort(k.name.split('(')[0].replace(/^void\s+/, '').trim())
     }));
 
+  const matchedFields = [];
+  if (apiRows.length > 0) matchedFields.push('apiSummary');
+  if (kernRows.length > 0) matchedFields.push('kernelSummary');
+  if (memRows.length > 0) matchedFields.push('memSummary');
+  const missingCoreFields = [];
+  const warnings = [];
+  let schemaStatus = 'ok';
+  if (totalApiUs === 0 && totalGpuKernelUs === 0) {
+    schemaStatus = 'partial';
+    missingCoreFields.push('totalApiUs', 'totalGpuKernelUs');
+    warnings.push('Nsight Systems CSV sections parsed, but both totalApiUs and totalGpuKernelUs summed to 0; check `nsys stats --format csv` reports and unit columns.');
+  }
+  const schemaHealth = {
+    status: schemaStatus,
+    profiler: 'nsys',
+    matchedFields,
+    missingCoreFields,
+    warnings
+  };
+
   return {
     ok: true,
     profiler: 'nsys',
     verdict,
     action,
     findings,
+    schemaHealth,
     apiSummary: {
       totalApiUs,
       allocInitUs,

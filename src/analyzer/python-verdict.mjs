@@ -22,6 +22,27 @@ import { analyzeOpChains } from './python-chain.mjs';
 
 const HOT_SHARE_THRESHOLD_PCT = 5.0;
 
+const SCHEMA_STATUS_RANK = { ok: 0, partial: 1, mismatch: 2 };
+
+export function mergeSchemaHealth(list = []) {
+  const valid = list.filter(x => x && typeof x === 'object' && x.status);
+  if (valid.length === 0) return null;
+  if (valid.length === 1) return valid[0];
+  let worst = 'ok';
+  for (const h of valid) {
+    if ((SCHEMA_STATUS_RANK[h.status] ?? 0) > (SCHEMA_STATUS_RANK[worst] ?? 0)) {
+      worst = h.status;
+    }
+  }
+  return {
+    status: worst,
+    profiler: [...new Set(valid.map(h => h.profiler).filter(Boolean))].join('+'),
+    matchedFields: [...new Set(valid.flatMap(h => h.matchedFields || []))],
+    missingCoreFields: [...new Set(valid.flatMap(h => h.missingCoreFields || []))],
+    warnings: [...new Set(valid.flatMap(h => h.warnings || []))]
+  };
+}
+
 function sameSourceFile(locFile, locBase, targetPath) {
   if (!targetPath) return true;
   const normTarget = normalizePyFilePath(targetPath).toLowerCase();
@@ -578,11 +599,18 @@ export function diagnosePython({
     topAction = 'No Python site exceeded the 5% critical threshold or triggered compiler graph breaks.';
   }
 
+  const schemaHealth = mergeSchemaHealth([
+    kineto?.schemaHealth,
+    dynamo?.schemaHealth,
+    cpuProf?.schemaHealth
+  ]);
+
   return {
     ok: true,
     confidence: 'profiler-confirmed',
     verdict: topVerdict,
     action: topAction,
+    ...(schemaHealth ? { schemaHealth } : {}),
     summary: {
       parser: scanResult?.parser || `${profilersUsed.join('+')}-only`,
       profilers: profilersUsed,

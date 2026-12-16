@@ -4,6 +4,22 @@
  * while staying immediately readable in terminals and GitHub PRs.
  */
 
+function formatSchemaWarningCallout(schemaHealth) {
+  if (!schemaHealth || schemaHealth.status === 'ok') return [];
+  const statusTag = String(schemaHealth.status || 'partial').toUpperCase();
+  const missingNote = schemaHealth.missingCoreFields?.length
+    ? ` Missing core fields: ${schemaHealth.missingCoreFields.join(', ')}.`
+    : '';
+  const lines = [
+    `> [SCHEMA WARNING] Profiler \`${schemaHealth.profiler || 'unknown'}\` reported \`${statusTag}\` schema health.${missingNote}`
+  ];
+  for (const w of (schemaHealth.warnings || [])) {
+    lines.push(`> - ${w}`);
+  }
+  lines.push('');
+  return lines;
+}
+
 export function formatRunMarkdown(run, opts = {}) {
   const isPython = Boolean(opts.isPython);
   const out = [];
@@ -145,6 +161,7 @@ export function formatStaticMarkdown(report) {
 export function formatCudaMarkdown(report) {
   const out = [];
   out.push(`# MouseTrap CUDA Analysis: \`${report.sourceFile}\``);
+  out.push(...formatSchemaWarningCallout(report.schemaHealth));
   out.push(`- **Toolchain**: ${report.toolchain.compiler} ${report.toolchain.version} (${report.toolchain.arch})`);
   const verdictRank = {
     GPU_REG_SPILL: 0,
@@ -242,6 +259,7 @@ export function formatCudaMarkdown(report) {
 export function formatNcuMarkdown(report) {
   const out = [];
   out.push(`# MouseTrap Nsight Compute (ncu) Analysis: \`${report.sourceFile}\``);
+  out.push(...formatSchemaWarningCallout(report.schemaHealth));
   out.push(`- **Kernels**: ${(report.kernels || []).length} | **Total GPU Duration**: ${report.totalDurationUs ?? 0} us`);
   out.push('');
   out.push('| Kernel | Duration | SM % | DRAM % | Tensor % | L1/L2 Hit | Sectors/Req | Ach. Occ | Top Stall | Verdict |');
@@ -272,6 +290,7 @@ export function formatNsysMarkdown(report) {
   const k = report.kernelSummary || {};
   const m = report.memSummary || {};
   out.push(`# MouseTrap Nsight Systems (nsys) Timeline Analysis: \`${report.sourceFile}\``);
+  out.push(...formatSchemaWarningCallout(report.schemaHealth));
   out.push(`- **Verdict**: **${report.verdict}**`);
   out.push(`- **Action**: ${report.action}`);
   out.push(`- **CUDA API**: total ${a.totalApiUs ?? 0} us (sync ${a.syncApiUs ?? 0} us [${a.syncShareOfApiPct ?? 0}%], launch ${a.launchApiUs ?? 0} us [${a.launchShareOfApiPct ?? 0}%], graph rebuild ${a.graphRebuildUs ?? 0} us)`);
@@ -298,6 +317,7 @@ export function formatPythonMarkdown(report) {
   const out = [];
   const s = report.summary || {};
   out.push(`# MouseTrap Python Bottleneck Analysis: \`${report.sourceFile}\``);
+  out.push(...formatSchemaWarningCallout(report.schemaHealth));
   out.push(
     `- **Verdict**: **${report.verdict}** (\`${report.confidence}\`)` +
     ` | **Parser**: ${s.parser || '-'}${s.pythonVersion ? ` (${s.pythonVersion})` : ''}` +

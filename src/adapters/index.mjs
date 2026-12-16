@@ -8,7 +8,7 @@ import { compileMsvc, resolveMsvcToolchain } from './native/msvc.mjs';
 import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './native/clang.mjs';
 import { compileGcc, resolveGccToolchain, parseGccRemarks } from './native/gcc.mjs';
 import { compileCuda, analyzePtxFile, analyzePtxText } from './native/cuda.mjs';
-import { analyzeNcuCsvFile, parseNcuCsv, fusePtxAndNcu } from './native/ncu.mjs';
+import { analyzeNcuCsvFile, parseNcuCsv, parseNcuCsvDetailed, fusePtxAndNcu } from './native/ncu.mjs';
 import { analyzeNsysCsvFile, parseNsysStatsCsv } from './native/nsys.mjs';
 import { scanPythonFile, resolvePythonInterpreter, fallbackJsPythonScan } from './python/ast-scan.mjs';
 import {
@@ -102,6 +102,7 @@ export {
   analyzePtxText,
   analyzeNcuCsvFile,
   parseNcuCsv,
+  parseNcuCsvDetailed,
   fusePtxAndNcu,
   analyzeNsysCsvFile,
   parseNsysStatsCsv,

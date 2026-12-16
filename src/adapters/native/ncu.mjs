@@ -74,12 +74,12 @@ function bytesFromUnit(val, unit = '') {
 const METRIC_MAP = [
   { key: 'durationUs',            re: /^(?:gpu__time_duration\.sum|duration)$/i, isDuration: true },
   { key: 'smThroughputPct',       re: /^(?:sm__throughput\.avg\.pct_of_peak_sustained_elapsed|compute \(sm\) throughput)$/i },
-  { key: 'dramThroughputPct',     re: /^(?:gpu__dram_throughput\.avg\.pct_of_peak_sustained_elapsed|memory throughput|dram throughput)$/i },
-  { key: 'tensorPipePct',         re: /^(?:sm__pipe_tensor_cycles_active\.avg\.pct_of_peak_sustained_active|tensor(?: core)? throughput)$/i },
+  { key: 'dramThroughputPct',     re: /^(?:(?:gpu__)?dram__throughput\.avg\.pct_of_peak_sustained_elapsed|gpu__dram_throughput\.avg\.pct_of_peak_sustained_elapsed|(?:gpu__)?hbm__throughput\.avg\.pct_of_peak_sustained_elapsed|memory throughput|dram throughput|hbm throughput)$/i },
+  { key: 'tensorPipePct',         re: /^(?:sm__pipe_tensor_cycles_active\.avg\.pct_of_peak_sustained_active|sm__pipe_tensor_op_(?:hmma|imma|dmma|qmma).*pct_of_peak_sustained_active|sm__inst_executed_pipe_tensor.*|tensor(?: core)? throughput)$/i },
   { key: 'l1HitPct',              re: /^(?:l1tex__t_sector_hit_rate\.pct|l1\/tex hit rate)$/i },
   { key: 'l2HitPct',              re: /^(?:lts__t_sector_hit_rate\.pct|l2 hit rate)$/i },
   { key: 'globalLdSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld\.ratio$/i },
-  { key: 'smemBankConflicts',     re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_(?:ld|st)\.sum$/i },
+  { key: 'smemBankConflicts',     re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared(?:_op_(?:ld|st))?\.sum$/i },
   { key: 'achievedOccupancyPct',  re: /^(?:sm__warps_active\.avg\.pct_of_peak_sustained_active|achieved occupancy)$/i },
   { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i },
   { key: 'occupancyLimitWarps',   re: /^launch__occupancy_limit_warps$/i },
@@ -93,6 +93,8 @@ const METRIC_MAP = [
   { key: 'stallWait',             re: /^smsp__average_warps_issue_stalled_wait_per_issue_active\.ratio$/i },
   { key: 'stallNotSelected',      re: /^smsp__average_warps_issue_stalled_not_selected_per_issue_active\.ratio$/i }
 ];
+
+const NCU_META_COL_RE = /^(?:id|process id|process name|host name|kernel name|context|stream|block size|grid size|device|cc|section name|rule name|rule type|rule description|estimated speedup type|estimated speedup|metric name|metric unit|metric value)$/i;
 
 function matchMetric(name) {
   const clean = String(name || '').trim();
@@ -195,6 +197,10 @@ export function classifyNcuKernel(rec) {
   } else if (occ != null && occ < 30 && (sm == null || sm < 40) && (dram == null || dram < 40)) {
     verdict = 'NCU_LOW_UTIL_OCCUPANCY';
     action = 'Low SM & DRAM utilization with low achieved occupancy; check grid size (wave quantization), register cap (__launch_bounds__), or dynamic smem footprint.';
+  } else if (sm == null && dram == null) {
+    verdict = 'NCU_SCHEMA_INCOMPLETE';
+    action = 'Core SM/DRAM throughput columns were missing or unrecognized; re-capture with `ncu --csv --page raw` (or `--set full`) so roofline bottlenecks can be classified.';
+    findings.push('Core SM/DRAM throughput metrics were missing from NCU CSV; refusing false-positive NCU_BALANCED_OK.');
   }
 
   return {
@@ -207,12 +213,15 @@ export function classifyNcuKernel(rec) {
   };
 }
 
-export function parseNcuCsv(csvText) {
+export function parseNcuCsvDetailed(csvText) {
   const rows = parseCsvRows(csvText);
   // Skip ncu preamble lines (`==PROF== ...`) until header row
   const hdrIdx = rows.findIndex(r =>
     r.some(c => /^kernel name$/i.test(c)) &&
-    (r.some(c => /^metric name$/i.test(c)) || r.some(c => /gpu__time_duration|sm__throughput|dram_throughput/i.test(c)))
+    (
+      r.some(c => /^metric name$/i.test(c)) ||
+      r.some(c => /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|sm__pipe_tensor|block size|grid size|^id$/i.test(c))
+    )
   );
   if (hdrIdx < 0) {
     throw new Error('Unrecognized Nsight Compute CSV format (expected "Kernel Name" + "Metric Name" or raw metric columns).');
@@ -230,7 +239,11 @@ export function parseNcuCsv(csvText) {
 
   const byKey = new Map();
   const smemTrack = new WeakMap(); // { alloc: number|null, parts: number }
+  const matchedFieldsSet = new Set();
+  const unrecognizedMetricsSet = new Set();
+
   const applyMetric = (rec, spec, val, unit) => {
+    matchedFieldsSet.add(spec.key);
     if (spec.isDuration) {
       rec.durationUs = durationToUs(val, unit);
     } else if (spec.isBytes) {
@@ -262,8 +275,14 @@ export function parseNcuCsv(csvText) {
         byKey.set(mapKey, rec);
       }
       const rec = byKey.get(mapKey);
-      const spec = matchMetric(r[mNameCol]);
-      if (!spec) continue;
+      const rawMetricName = String(r[mNameCol] || '').trim();
+      const spec = matchMetric(rawMetricName);
+      if (!spec) {
+        if (rawMetricName && !NCU_META_COL_RE.test(rawMetricName)) {
+          unrecognizedMetricsSet.add(rawMetricName);
+        }
+        continue;
+      }
       const val = toNum(r[mValCol]);
       if (val == null) continue;
       const unit = mUnitCol >= 0 ? r[mUnitCol] : '';
@@ -279,8 +298,12 @@ export function parseNcuCsv(csvText) {
     }
     const metricCols = [];
     for (let c = 0; c < hdr.length; c++) {
-      const spec = matchMetric(hdr[c]);
+      const colName = String(hdr[c] || '').trim();
+      const spec = matchMetric(colName);
       if (spec) metricCols.push({ c, spec, unit: unitsRow[c] || '' });
+      else if (colName && !NCU_META_COL_RE.test(colName)) {
+        unrecognizedMetricsSet.add(colName);
+      }
     }
     for (let i = startRow; i < rows.length; i++) {
       const r = rows[i];
@@ -299,9 +322,51 @@ export function parseNcuCsv(csvText) {
     }
   }
 
-  return [...byKey.values()]
+  const kernels = [...byKey.values()]
     .map(classifyNcuKernel)
     .sort((a, b) => (b.durationUs || 0) - (a.durationUs || 0));
+
+  const missingCoreFields = [];
+  const warnings = [];
+  let status = 'ok';
+  const unrecognizedSample = [...unrecognizedMetricsSet].slice(0, 8);
+
+  if (kernels.length === 0) {
+    status = 'mismatch';
+    missingCoreFields.push('durationUs', 'smThroughputPct', 'dramThroughputPct');
+    warnings.push('NCU CSV header matched, but zero kernel rows were parsed; re-capture with `ncu --csv --page raw`.');
+  } else {
+    const anySm = kernels.some(k => k.smThroughputPct != null);
+    const anyDram = kernels.some(k => k.dramThroughputPct != null);
+    const anyDur = kernels.some(k => k.durationUs != null);
+    if (!anySm && !anyDram) {
+      missingCoreFields.push('smThroughputPct', 'dramThroughputPct');
+      if (!anyDur) {
+        missingCoreFields.push('durationUs');
+        status = 'mismatch';
+      } else {
+        status = 'partial';
+      }
+      warnings.push('Core NCU throughput metrics (smThroughputPct, dramThroughputPct) were missing across all kernels; re-capture with `ncu --csv --page raw` (verdict set to NCU_SCHEMA_INCOMPLETE instead of NCU_BALANCED_OK).');
+      if (unrecognizedSample.length > 0) {
+        warnings.push(`Unrecognized NCU metric names (${unrecognizedMetricsSet.size} total): ${unrecognizedSample.join(', ')}`);
+      }
+    }
+  }
+
+  const schemaHealth = {
+    status,
+    profiler: 'ncu',
+    matchedFields: [...matchedFieldsSet],
+    missingCoreFields,
+    warnings
+  };
+
+  return { kernels, schemaHealth };
+}
+
+export function parseNcuCsv(csvText) {
+  return parseNcuCsvDetailed(csvText).kernels;
 }
 
 export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
@@ -333,13 +398,14 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
 
 export function analyzeNcuCsvFile({ csvPath, ptxKernels = [] }) {
   const csvText = fs.readFileSync(csvPath, 'utf8');
-  const parsed = parseNcuCsv(csvText);
+  const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText);
   const kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed) : parsed;
   const totalDurationUs = +kernels.reduce((acc, k) => acc + (k.durationUs || 0), 0).toFixed(2);
   return {
     ok: true,
     profiler: 'ncu',
     totalDurationUs,
-    kernels
+    kernels,
+    schemaHealth
   };
 }

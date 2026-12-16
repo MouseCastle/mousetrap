@@ -16,6 +16,16 @@ import { resolveMsvcToolchain } from './msvc.mjs';
 
 let cachedNvcc = null;
 
+function withEnglishLocale(baseEnv = process.env) {
+  return {
+    ...baseEnv,
+    LC_ALL: 'C',
+    LANG: 'C',
+    LANGUAGE: 'C',
+    VSLANG: '1033'
+  };
+}
+
 /**
  * Hardware SM resource limits by compute capability (NVIDIA CUDA Programming Guide / Occupancy Calculator).
  * All sm_70+ architectures allocate 256 registers per warp across 4 SM sub-partitions (warp schedulers).
@@ -44,7 +54,7 @@ export function resolveNvccToolchain(explicitPath = '') {
   if (cachedNvcc) return cachedNvcc;
 
   const tryBin = (bin) => {
-    const r = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    const r = spawnSync(bin, ['--version'], { env: withEnglishLocale(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
     if (r.error || r.status !== 0) return null;
     const verM = `${r.stdout || ''}\n${r.stderr || ''}`.match(/release\s+(\d+\.\d+)/i);
     return { bin, compiler: 'nvcc', version: verM ? verM[1] : 'nvcc', isa: 'ptx', platform: process.platform };
@@ -607,12 +617,12 @@ export function compileCuda({
   const cubinPath = path.join(buildDir, `${stem}.cubin`);
   const ptxPath = path.join(buildDir, `${stem}.ptx`);
 
-  let env = process.env;
+  let env = withEnglishLocale(process.env);
   const ccbinArgs = [];
   if (process.platform === 'win32') {
     try {
       const msvc = resolveMsvcToolchain();
-      env = msvc.env;
+      env = withEnglishLocale(msvc.env);
       if (msvc.binDir) ccbinArgs.push('-ccbin', msvc.binDir);
     } catch { /* rely on nvcc default */ }
   }

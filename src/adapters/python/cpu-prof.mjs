@@ -48,19 +48,28 @@ export function parseScaleneJson(rawJsonOrObj) {
   let totalSysPct = 0;
   let totalGpuPct = 0;
   let maxCopyMbS = 0;
+  let totalLineRows = 0;
+  const matchedFieldsSet = new Set();
+
+  const pickMetric = (obj, k1, k2) => {
+    if (obj[k1] != null) { matchedFieldsSet.add(k1); return Number(obj[k1]) || 0; }
+    if (obj[k2] != null) { matchedFieldsSet.add(k2); return Number(obj[k2]) || 0; }
+    return 0;
+  };
 
   const hotLocations = [];
   for (const [rawFile, fInfo] of Object.entries(data.files || {})) {
     const file = normalizePyFilePath(rawFile);
     const basename = path.posix.basename(file);
     const linesArr = Array.isArray(fInfo?.lines) ? fInfo.lines : [];
+    totalLineRows += linesArr.length;
     for (const ln of linesArr) {
-      const pyPct = Number(ln.n_cpu_percent_python || 0) || 0;
-      const cPct = Number(ln.n_cpu_percent_c || 0) || 0;
-      const sysPct = Number(ln.n_sys_percent || 0) || 0;
-      const gpuPct = Number(ln.n_gpu_percent || 0) || 0;
-      const copyMbS = Number(ln.n_copy_mb_s || 0) || 0;
-      const peakMb = Number(ln.n_peak_mb || 0) || 0;
+      const pyPct = pickMetric(ln, 'n_cpu_percent_python', 'cpu_percent_python');
+      const cPct = pickMetric(ln, 'n_cpu_percent_c', 'cpu_percent_c');
+      const sysPct = pickMetric(ln, 'n_sys_percent', 'sys_percent');
+      const gpuPct = pickMetric(ln, 'n_gpu_percent', 'gpu_percent');
+      const copyMbS = pickMetric(ln, 'n_copy_mb_s', 'copy_mb_s');
+      const peakMb = pickMetric(ln, 'n_peak_mb', 'peak_mb');
       const wallSharePct = +(pyPct + cPct + sysPct).toFixed(1);
 
       totalPyPct += pyPct;
@@ -94,9 +103,26 @@ export function parseScaleneJson(rawJsonOrObj) {
   const nativeShareOfCpuPct = +((totalNativePct / combinedCpuPct) * 100).toFixed(1);
   const pythonShareOfCpuPct = +((totalPyPct / combinedCpuPct) * 100).toFixed(1);
 
+  const missingCoreFields = [];
+  const warnings = [];
+  let schemaStatus = 'ok';
+  if (totalLineRows > 0 && totalPyPct === 0 && totalNativePct === 0 && totalSysPct === 0 && totalGpuPct === 0 && maxCopyMbS === 0) {
+    schemaStatus = 'partial';
+    missingCoreFields.push('cpu_percent_python', 'cpu_percent_c', 'gpu_percent', 'copy_mb_s');
+    warnings.push('Scalene JSON had non-empty line arrays, but all CPU/GPU/copy metrics summed to 0; possible Scalene schema drift or empty sample run.');
+  }
+  const schemaHealth = {
+    status: schemaStatus,
+    profiler: 'scalene',
+    matchedFields: [...matchedFieldsSet],
+    missingCoreFields,
+    warnings
+  };
+
   return {
     ok: true,
     profiler: 'scalene',
+    schemaHealth,
     summary: {
       totalWallUs,
       elapsedSec: +elapsedSec.toFixed(3),
@@ -257,9 +283,18 @@ export function parseSpeedscopeJson(rawJsonOrObj) {
   hotLocations.sort((a, b) => b.selfPct - a.selfPct || b.inclusivePct - a.inclusivePct);
   topNativeFrames.sort((a, b) => b.selfPct - a.selfPct);
 
+  const schemaHealth = {
+    status: totalWeight > 0 ? 'ok' : 'partial',
+    profiler: 'py-spy',
+    matchedFields: ['shared.frames', 'profiles', ...(totalWeight > 0 ? ['samples'] : [])],
+    missingCoreFields: totalWeight > 0 ? [] : ['samples'],
+    warnings: totalWeight > 0 ? [] : ['Speedscope JSON parsed, but total sample/event weight summed to 0.']
+  };
+
   return {
     ok: true,
     profiler: 'py-spy',
+    schemaHealth,
     summary: {
       totalWallUs,
       pythonPct: pythonShareOfCpuPct,
@@ -372,9 +407,18 @@ export function parseCProfileJson(rawJsonOrObj) {
   hotLocations.sort((a, b) => b.inclusivePct - a.inclusivePct || b.selfPct - a.selfPct);
   topNativeFrames.sort((a, b) => b.selfPct - a.selfPct);
 
+  const schemaHealth = {
+    status: entries.length > 0 && totalSelfUs > 0 ? 'ok' : 'partial',
+    profiler: 'cprofile',
+    matchedFields: ['entries', ...(totalSelfUs > 0 ? ['selfUs'] : [])],
+    missingCoreFields: entries.length > 0 && totalSelfUs > 0 ? [] : ['selfUs'],
+    warnings: entries.length > 0 && totalSelfUs > 0 ? [] : ['cProfile JSON contained zero timed entries.']
+  };
+
   return {
     ok: true,
     profiler: 'cprofile',
+    schemaHealth,
     summary: {
       totalWallUs: +denom.toFixed(2),
       threadsProfiled: Number(data.threadsProfiled || 1),
