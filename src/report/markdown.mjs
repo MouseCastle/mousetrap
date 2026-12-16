@@ -504,13 +504,44 @@ export function formatProjectStaticMarkdown(report) {
   return out.join('\n');
 }
 
+export function formatAgentPlanMarkdown(agentPlan) {
+  if (!agentPlan || typeof agentPlan !== 'object') return '';
+  const out = [];
+  out.push('### Agent Next-Step Plan');
+  out.push(`- **Status**: \`${agentPlan.status}\`` + (agentPlan.stopReason ? ` — ${agentPlan.stopReason}` : ''));
+  if (agentPlan.primaryTarget) {
+    const pt = agentPlan.primaryTarget;
+    const gainNote = pt.expectedMaxWallGainPct != null ? ` (max wall gain ~${pt.expectedMaxWallGainPct}%)` : '';
+    out.push(`- **Primary Target** (\`${pt.kind}\`): **[${pt.verdict}] \`${pt.target}\`**${gainNote}`);
+    out.push(`  - **Action**: ${pt.action}`);
+    if (pt.requiredContractChecks?.length > 0) {
+      out.push(`  - **Contract Checks**: ${pt.requiredContractChecks.join(' | ')}`);
+    }
+  }
+  if (agentPlan.doNotTouch?.length > 0) {
+    out.push(`- **Do NOT Touch (${agentPlan.doNotTouch.length})**:`);
+    for (const d of agentPlan.doNotTouch.slice(0, 6)) {
+      out.push(`  - \`${d.target}\`: ${d.reason}`);
+    }
+  }
+  if (agentPlan.verificationSteps?.length > 0) {
+    out.push(`- **Verification**: ${agentPlan.verificationSteps.join(' -> ')}`);
+  }
+  out.push('');
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
-  if (report.mode === 'project-static') return formatProjectStaticMarkdown(report);
-  if (report.mode === 'python') return formatPythonMarkdown(report);
-  if (report.mode === 'ncu') return formatNcuMarkdown(report);
-  if (report.mode === 'nsys') return formatNsysMarkdown(report);
-  if (report.mode === 'cuda') return formatCudaMarkdown(report);
-  if (report.mode === 'static') return formatStaticMarkdown(report);
+  const appendPlan = (md) => {
+    if (!report?.agentPlan) return md;
+    return `${md}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
+  };
+  if (report.mode === 'project-static') return appendPlan(formatProjectStaticMarkdown(report));
+  if (report.mode === 'python') return appendPlan(formatPythonMarkdown(report));
+  if (report.mode === 'ncu') return appendPlan(formatNcuMarkdown(report));
+  if (report.mode === 'nsys') return appendPlan(formatNsysMarkdown(report));
+  if (report.mode === 'cuda') return appendPlan(formatCudaMarkdown(report));
+  if (report.mode === 'static') return appendPlan(formatStaticMarkdown(report));
   const out = [];
   out.push(`# MouseTrap Bottleneck Report: \`${report.sourceFile}\``);
   out.push(
@@ -532,5 +563,5 @@ export function formatFullReportMarkdown(report) {
   if (isPython && report.pythonAnalysis) {
     out.push(formatPythonMarkdown({ ...report.pythonAnalysis, sourceFile: report.sourceFile }));
   }
-  return out.join('\n');
+  return appendPlan(out.join('\n'));
 }

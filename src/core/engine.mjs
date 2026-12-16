@@ -44,6 +44,7 @@ import {
 } from '../analyzer/compiler-facts.mjs';
 import { analyzeRun, diffRuns } from '../analyzer/critical-path.mjs';
 import { scanHostCudaSource, scanHostCudaFiles } from '../analyzer/host-cuda-scan.mjs';
+import { buildAgentPlan, evaluateCheckGate } from '../analyzer/agent-plan.mjs';
 import {
   loadCompileDatabase,
   lookupCompileFlags,
@@ -224,6 +225,9 @@ export function runAnalysis({
   });
 
   const emitOutputs = (report) => {
+    if (!report.agentPlan) {
+      report.agentPlan = buildAgentPlan(report);
+    }
     if (outJsonPath) {
       const absOut = path.resolve(outJsonPath);
       fs.mkdirSync(path.dirname(absOut), { recursive: true });
@@ -884,4 +888,48 @@ export function runDiffFiles(baseJsonPath, headJsonPath) {
   const headRun = head.runs ? head.runs[head.runs.length - 1] : head;
   const diff = diffRuns(baseRun, headRun);
   return { diff, markdown: formatDiffMarkdown(diff) };
+}
+
+export function runCheck({
+  baselinePath = null,
+  maxArchDefects = 0,
+  ...analyzeOpts
+}) {
+  const { report, markdown: baseMarkdown } = runAnalysis(analyzeOpts);
+  let diff = null;
+  if (baselinePath) {
+    const absBase = path.resolve(baselinePath);
+    if (!fs.existsSync(absBase)) {
+      throw new Error(`Baseline IR JSON not found: ${absBase}`);
+    }
+    const base = JSON.parse(fs.readFileSync(absBase, 'utf8'));
+    const baseRun = base.runs ? base.runs[base.runs.length - 1] : base;
+    const headRun = report.runs ? report.runs[report.runs.length - 1] : null;
+    if (baseRun && headRun) {
+      diff = diffRuns(baseRun, headRun);
+    }
+  }
+
+  const gate = evaluateCheckGate({ report, diff, maxArchDefects });
+  const headerLines = [
+    `## MouseTrap Check Gate: **${gate.pass ? 'PASS' : `FAIL (exit ${gate.exitCode})`}** | Plan Status: \`${gate.agentPlan.status}\``
+  ];
+  if (gate.reasons.length > 0) {
+    for (const r of gate.reasons) headerLines.push(`- **Gate Failure**: ${r}`);
+  }
+  headerLines.push('');
+  const diffMd = diff ? `${formatDiffMarkdown(diff)}\n` : '';
+  const markdown = `${headerLines.join('\n')}\n${diffMd}${baseMarkdown}`;
+
+  return {
+    pass: gate.pass,
+    exitCode: gate.exitCode,
+    reasons: gate.reasons,
+    highArchDefectCount: gate.highArchDefectCount,
+    criticalKernelDefectCount: gate.criticalKernelDefectCount,
+    agentPlan: gate.agentPlan,
+    report,
+    diff,
+    markdown
+  };
 }

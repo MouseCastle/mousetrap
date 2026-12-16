@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runAnalysis } from '../src/core/engine.mjs';
+import { runAnalysis, runCheck } from '../src/core/engine.mjs';
+import { buildAgentPlan } from '../src/analyzer/agent-plan.mjs';
 import { parseClangRemarks, parseUnixAsmForFunction, resolveClangToolchain } from '../src/adapters/native/clang.mjs';
 import { parseGccRemarks, resolveGccToolchain } from '../src/adapters/native/gcc.mjs';
 import { resolveMsvcToolchain } from '../src/adapters/native/msvc.mjs';
@@ -229,7 +230,7 @@ try {
     assert.equal(res.status, 0);
     const msgs = res.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l));
     assert.equal(msgs[0].result.serverInfo.name, 'mousetrap');
-    assert.equal(msgs[1].result.tools.length, 3);
+    assert.equal(msgs[1].result.tools.length, 4);
     assert.match(msgs[2].result.content[0].text, /total_energy \+= v;/);
   });
 
@@ -2204,6 +2205,205 @@ try {
     assert.ok(hotStage && hotStage.facts && hotStage.facts.found,
       'Must fuse pre-built runtime stage metrics with per-TU compiler facts for hot_kernel');
     assert.ok(binRes.report.hostFindings.some(f => f.verdict === 'HOST_LOCK_OR_HEAP_CHURN'));
+  });
+
+  // 33. Deterministic agentPlan + `mousetrap check` gate exit codes (0, 2, 3) + doNotTouch & TARGET_MET
+  test('33. agentPlan & mousetrap check exit codes (exit 3 high arch, exit 2 drift/regression, exit 0 TARGET_MET)', () => {
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+
+    // A. exit 3 on high-severity HOT_DEVICE_ALLOC_SYNC in static directory check
+    const badArchDir = path.join(TMP_BUILD, 'check_bad_arch');
+    fs.mkdirSync(badArchDir, { recursive: true });
+    fs.writeFileSync(path.join(badArchDir, 'hot_alloc.cu'), [
+      'class Runner {',
+      'public:',
+      '  void step(float* out, int n) {',
+      '    float* tmp = nullptr;',
+      '    cudaMalloc(&tmp, n * sizeof(float));',
+      '    cudaFree(tmp);',
+      '  }',
+      '};',
+      ''
+    ].join('\n'), 'utf8');
+
+    const badCheck = spawnSync(process.execPath, [cliPath, 'check', badArchDir, '--static', '--json'], { encoding: 'utf8' });
+    assert.equal(badCheck.status, 3, `Expected exit 3 on HOT_DEVICE_ALLOC_SYNC, got ${badCheck.status}:\n${badCheck.stdout}\n${badCheck.stderr}`);
+    const badJson = JSON.parse(badCheck.stdout);
+    assert.equal(badJson.pass, false);
+    assert.equal(badJson.exitCode, 3);
+    assert.equal(badJson.agentPlan.status, 'ACTION_REQUIRED');
+    assert.equal(badJson.agentPlan.primaryTarget.kind, 'architecture');
+    assert.equal(badJson.agentPlan.primaryTarget.verdict, 'HOT_DEVICE_ALLOC_SYNC');
+
+    // B. exit 2 on --baseline regression / SEMANTIC_DRIFT
+    const baseIr = {
+      schema: 'mousetrap-ir/0.3',
+      mode: 'runtime',
+      runs: [{
+        id: 'BaseClean',
+        pass: true,
+        wallUs: 100.0,
+        stages: [{
+          id: 'fast_step',
+          role: 'Compute - Fast',
+          thread: 'Main',
+          us: 98.0,
+          pctOfCompute: 98.0,
+          facts: { found: true, vectorized: true, vecRemark: { code: 'C5001', tag: 'C5001' } },
+          diagnosis: { verdict: 'COMPUTE_BOUND', severity: 'low', wastedEffort: false }
+        }]
+      }]
+    };
+    const baseIrPath = path.join(TMP_BUILD, 'check_base.json');
+    fs.writeFileSync(baseIrPath, JSON.stringify(baseIr, null, 2), 'utf8');
+
+    const driftCpp = path.join(TMP_BUILD, 'check_drift.cpp');
+    fs.writeFileSync(driftCpp, [
+      '#include "mousetrap_probe.h"',
+      '#include <vector>',
+      'static std::vector<float> ref_fn(const std::vector<float>& x) { return x; }',
+      'static std::vector<float> bad_fn(const std::vector<float>& x) { auto y = x; y[0] += 5.0f; return y; }',
+      'int main() {',
+      '  std::vector<std::vector<float>> cases = {{1.0f, 2.0f, 3.0f, 4.0f}};',
+      '  auto eq = mousetrap::verify_equivalence(ref_fn, bad_fn, cases, 1e-5, 1e-6, true);',
+      '  mousetrap::Run run("CandDrift", 0, 1, 4);',
+      '  auto& st = run.stage("Compute - Fast", "bad_fn", "Main");',
+      '  run.mark_measure_start();',
+      '  { auto sc = st.work_scope(true, 32); volatile auto r = bad_fn(cases[0]); (void)r; }',
+      '  run.attach_equivalence(eq);',
+      '  run.finish(true);',
+      '  mousetrap::emit_json();',
+      '  return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+    const driftCheck = spawnSync(
+      process.execPath,
+      [cliPath, 'check', driftCpp, '--baseline', baseIrPath, '--build-dir', path.join(TMP_BUILD, 'check_drift_b'), '--json'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(driftCheck.status, 2, `Expected exit 2 on SEMANTIC_DRIFT, got ${driftCheck.status}:\n${driftCheck.stdout}\n${driftCheck.stderr}`);
+    const driftJson = JSON.parse(driftCheck.stdout);
+    assert.equal(driftJson.pass, false);
+    assert.ok(driftJson.reasons.some(r => /SEMANTIC_DRIFT/.test(r)));
+
+    // C. exit 0 + status='TARGET_MET' when clean & vectorized, plus doNotTouch for <5% cold stage & VERIFY_SCHEMA on partial schemaHealth
+    const cleanDir = path.join(TMP_BUILD, 'check_clean_dir');
+    fs.mkdirSync(cleanDir, { recursive: true });
+    fs.writeFileSync(path.join(cleanDir, 'clean.cu'), [
+      'class Clean {',
+      'public:',
+      '  void init(float** p) { cudaMalloc(p, 1024); }',
+      '  void forward(float* d, float* h, cudaStream_t s) { cudaMemcpyAsync(d, h, 256, cudaMemcpyHostToDevice, s); }',
+      '};',
+      ''
+    ].join('\n'), 'utf8');
+    const cleanCheck = runCheck({ sourcePath: cleanDir, staticOnly: true });
+    assert.equal(cleanCheck.pass, true);
+    assert.equal(cleanCheck.exitCode, 0);
+    assert.equal(cleanCheck.agentPlan.status, 'TARGET_MET');
+    assert.ok(cleanCheck.agentPlan.stopReason && cleanCheck.agentPlan.stopReason.length > 10);
+    assert.match(cleanCheck.markdown, /### Agent Next-Step Plan/);
+
+    const syntheticPlan = buildAgentPlan({
+      mode: 'runtime',
+      hostFindings: [],
+      runs: [{
+        id: 'BalancedRun',
+        wallUs: 100,
+        stages: [
+          {
+            id: 'main_vec', role: 'Compute - Vec', thread: 'T1', us: 97, pctOfCompute: 97,
+            facts: { found: true, vectorized: true },
+            diagnosis: { verdict: 'COMPUTE_BOUND', severity: 'low', wastedEffort: false }
+          },
+          {
+            id: 'cold_log', role: 'Cold - Log', thread: 'T1', us: 3, pctOfCompute: 3,
+            facts: { found: true, vectorized: false },
+            diagnosis: { verdict: 'MINOR_STAGE', severity: 'low', wastedEffort: false }
+          }
+        ],
+        priorities: [{
+          target: 'Compute - Vec (main_vec)', verdict: 'COMPUTE_BOUND', severity: 'low', costUs: 97, maxWallSavingIfHalvedPct: 48.5, action: 'ok'
+        }],
+        wastedEffortWarnings: []
+      }],
+      opChains: [{ target: 'pipe.py:L20 (producer)', staticSafety: 'BLOCK_SHARED_BOUNDARY_ESCAPE', safetyReasons: ['Escapes to work_q'] }]
+    });
+    assert.equal(syntheticPlan.status, 'TARGET_MET');
+    assert.ok(syntheticPlan.doNotTouch.some(d => /cold_log/.test(d.target)), 'Cold <5% stage must appear in doNotTouch');
+    assert.ok(syntheticPlan.doNotTouch.some(d => /producer/.test(d.target)), 'BLOCK_SHARED_BOUNDARY_ESCAPE chain must appear in doNotTouch');
+
+    const schemaPlan = buildAgentPlan({
+      mode: 'ncu',
+      schemaHealth: { status: 'partial', profiler: 'ncu', warnings: ['Missing core throughput columns'] }
+    });
+    assert.equal(schemaPlan.status, 'VERIFY_SCHEMA');
+  });
+
+  // 34. `mousetrap init-agent` scaffolder + MCP `mousetrap_check` tool over JSON-RPC 2.0
+  test('34. mousetrap init-agent (SKILL.md + --with-bench) & MCP mousetrap_check tool', () => {
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const scaffoldDir = path.join(TMP_BUILD, 'agent_bootstrap');
+    fs.mkdirSync(scaffoldDir, { recursive: true });
+
+    const initRes = spawnSync(
+      process.execPath,
+      [cliPath, 'init-agent', scaffoldDir, '--domain', 'cpp-cuda', '--with-bench'],
+      { encoding: 'utf8' }
+    );
+    assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+
+    const skillPath = path.join(scaffoldDir, '.agents', 'skills', 'mousetrap-workflow', 'SKILL.md');
+    const benchPath = path.join(scaffoldDir, 'bench', 'mousetrap_smoke.cpp');
+    assert.ok(fs.existsSync(skillPath), 'init-agent must create .agents/skills/mousetrap-workflow/SKILL.md');
+    assert.ok(fs.existsSync(benchPath), 'init-agent --with-bench must create bench/mousetrap_smoke.cpp');
+
+    const skillText = fs.readFileSync(skillPath, 'utf8');
+    assert.match(skillText, /^---\r?\nname:\s*mousetrap-workflow/m);
+    assert.match(skillText, /Phase 1/);
+    assert.match(skillText, /Phase 2/);
+    assert.match(skillText, /Phase 3/);
+    assert.match(skillText, /TARGET_MET/);
+
+    const benchText = fs.readFileSync(benchPath, 'utf8');
+    assert.match(benchText, /mousetrap_probe\.h/);
+    assert.match(benchText, /verify_equivalence/);
+
+    // Verify scaffolded smoke benchmark compiles and runs cleanly with MouseTrap!
+    const smokeRes = runAnalysis({ sourcePath: benchPath, buildDir: path.join(TMP_BUILD, 'smoke_b') });
+    assert.equal(smokeRes.report.mode, 'runtime');
+    assert.equal(smokeRes.report.runs[0].pass, true);
+    assert.equal(smokeRes.report.runs[0].equivalence.pass, true);
+
+    // MCP `mousetrap_check` over JSON-RPC 2.0
+    const checkDir = path.join(TMP_BUILD, 'mcp_check_proj');
+    fs.mkdirSync(checkDir, { recursive: true });
+    fs.writeFileSync(path.join(checkDir, 'dirty.cu'), [
+      'void forward(float* d, float* h) {',
+      '  cudaMemcpy(d, h, 4096, cudaMemcpyHostToDevice);',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const rpcPayload = [
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'mousetrap_check', arguments: { sourcePath: checkDir, staticOnly: true } } })
+    ].join('\n') + '\n';
+
+    const mcpRes = spawnSync(process.execPath, [cliPath, 'mcp'], { input: rpcPayload, encoding: 'utf8', timeout: 15000 });
+    assert.equal(mcpRes.status, 0, mcpRes.stderr);
+    const rpcLines = mcpRes.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l));
+    const listResp = rpcLines.find(m => m.id === 2);
+    assert.ok(listResp.result.tools.some(t => t.name === 'mousetrap_check'), 'tools/list must expose mousetrap_check');
+    const checkResp = rpcLines.find(m => m.id === 3);
+    assert.ok(!checkResp.result.isError, checkResp.result.content[0].text);
+    const checkBody = JSON.parse(checkResp.result.content[0].text);
+    assert.equal(checkBody.pass, false);
+    assert.equal(checkBody.exitCode, 3);
+    assert.equal(checkBody.agentPlan.primaryTarget.verdict, 'PAGEABLE_SYNC_TRANSFER');
+    assert.match(checkBody.markdown, /MouseTrap Check Gate/);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

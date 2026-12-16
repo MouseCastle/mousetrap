@@ -1,0 +1,400 @@
+/**
+ * mousetrap · Deterministic Agent Action Plan & Check Gate (v0.4)
+ *
+ * Produces a single, mechanical `agentPlan` object on every MouseTrap report so AI coding
+ * agents follow the One-Change-At-A-Time Rule, respect `doNotTouch` guardrails, verify
+ * semantic contracts, and STOP immediately when `status === 'TARGET_MET'`.
+ *
+ * Also implements `evaluateCheckGate` for deterministic CI / agent-shell exit codes:
+ *   - exit 0: Clean (equivalence passed, <= maxArchDefects high-severity arch defects, zero regressions)
+ *   - exit 2: SEMANTIC_DRIFT (equivalence failed) or wall-time / vectorization regression vs baseline
+ *   - exit 3: High-severity architectural defect budget exceeded (or critical GPU_REG_SPILL)
+ */
+
+const CLEAN_VERDICTS = new Set([
+  'BALANCED_OK',
+  'NCU_BALANCED_OK',
+  'GPU_STATIC_OK',
+  'GPU_COMPUTE_ACTIVE',
+  'PY_STATIC_CLEAN',
+  'PY_NON_CRITICAL_COLD',
+  'MINOR_STAGE',
+  'NON_CRITICAL_IDLE'
+]);
+
+const HIGH_ARCH_VERDICTS = new Set([
+  'PAGEABLE_SYNC_TRANSFER',
+  'HOT_DEVICE_ALLOC_SYNC',
+  'HOST_SYNC_BARRIER_IN_LOOP'
+]);
+
+const CRITICAL_KERNEL_VERDICTS = new Set([
+  'GPU_REG_SPILL'
+]);
+
+function dedupDoNotTouch(items) {
+  const seen = new Set();
+  const out = [];
+  for (const item of items) {
+    if (!item?.target) continue;
+    const key = String(item.target).trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ target: key, reason: item.reason });
+  }
+  return out;
+}
+
+function collectDoNotTouch(report) {
+  const raw = [];
+
+  // Runtime runs: wastedEffortWarnings + cold (<5% compute) stages
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (activeRun) {
+    for (const w of (activeRun.wastedEffortWarnings || [])) {
+      raw.push({
+        target: w.target,
+        reason: w.reason || 'Off critical path / waiting thread (0% wall-time ROI if optimized first).'
+      });
+    }
+    for (const st of (activeRun.stages || [])) {
+      if (Number(st.pctOfCompute || 0) < 5.0 || st.diagnosis?.verdict === 'MINOR_STAGE') {
+        raw.push({
+          target: `${st.role} (${st.id})`,
+          reason: `Cold stage (${st.pctOfCompute ?? 0}% of compute, <5% threshold) — do NOT waste effort optimizing.`
+        });
+      }
+    }
+  }
+
+  // Python wasted-effort warnings
+  const pyWasted = [
+    ...(report?.wastedEffortWarnings || []),
+    ...(report?.pythonAnalysis?.wastedEffortWarnings || [])
+  ];
+  for (const w of pyWasted) {
+    raw.push({
+      target: w.target,
+      reason: w.reason || 'Below 5% critical-path wall threshold (PY_NON_CRITICAL_COLD).'
+    });
+  }
+
+  // Unsafe op-chains (live-out alias or cross-thread/queue shared boundary escape)
+  const chains = [
+    ...(report?.opChains || []),
+    ...(report?.pythonAnalysis?.opChains || [])
+  ];
+  for (const ch of chains) {
+    if (ch.staticSafety === 'BLOCK_LIVE_OUT_ALIAS' || ch.staticSafety === 'BLOCK_SHARED_BOUNDARY_ESCAPE') {
+      raw.push({
+        target: ch.target,
+        reason: `${ch.staticSafety}: ${(ch.safetyReasons || []).join(' ') || 'In-place mutation is unsafe due to live-out alias or shared boundary escape.'}`
+      });
+    }
+  }
+
+  return dedupDoNotTouch(raw);
+}
+
+function isStageWithinRooflineCeiling(stage) {
+  if (!stage) return true;
+  const v = stage.diagnosis?.verdict;
+  if (!v || CLEAN_VERDICTS.has(v)) return true;
+  // Already-vectorized compute-bound stage with low severity is within roofline ceiling
+  if (v === 'COMPUTE_BOUND' && (stage.facts?.vectorized || !stage.facts?.found)) {
+    return true;
+  }
+  // Low-impact stage (<10% of compute) with no critical blocker
+  if (Number(stage.pctOfCompute || 0) < 10.0 && stage.diagnosis?.severity !== 'critical') {
+    return true;
+  }
+  return false;
+}
+
+function selectPrimaryTarget(report) {
+  const hostFindings = Array.isArray(report?.hostFindings) ? report.hostFindings : [];
+  const highArch = hostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict));
+
+  // 1. High-severity host-device / pipeline architectural defect (fix architecture before micro-optimizing kernels)
+  if (highArch.length > 0) {
+    const f = highArch[0];
+    return {
+      kind: 'architecture',
+      target: `${f.basename || f.file}:L${f.line} (${f.func})`,
+      file: f.file || f.basename || null,
+      line: f.line || null,
+      verdict: f.verdict,
+      expectedMaxWallGainPct: null,
+      action: f.action,
+      requiredContractChecks: [
+        ...(f.contractCheck ? [f.contractCheck] : []),
+        'Verify numerical/behavioral equivalence with verify_equivalence() after refactoring.'
+      ]
+    };
+  }
+
+  // 2. Runtime critical-path stage bottleneck
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (activeRun && report.language !== 'python') {
+    const stageById = new Map((activeRun.stages || []).map(s => [s.id, s]));
+    for (const p of (activeRun.priorities || [])) {
+      if (CLEAN_VERDICTS.has(p.verdict)) continue;
+      // Match stage if this priority corresponds to a stage (not global SYNC_OVERHEAD)
+      const matchedStage = (activeRun.stages || []).find(s => `${s.role} (${s.id})` === p.target) || stageById.get(p.target);
+      if (matchedStage && isStageWithinRooflineCeiling(matchedStage)) continue;
+      const rc = matchedStage?.facts?.rootCause;
+      return {
+        kind: 'runtime-stage',
+        target: p.target,
+        file: matchedStage?.facts?.sourceFile || report.sourceFile || null,
+        line: rc?.line || matchedStage?.facts?.lines?.[0] || null,
+        verdict: p.verdict,
+        expectedMaxWallGainPct: p.maxWallSavingIfHalvedPct ?? null,
+        action: p.action,
+        requiredContractChecks: [
+          'Preserve bit/tolerance equivalence via mousetrap::verify_equivalence() and keep inputs immutable.',
+          'Check mousetrap diff baseline.json candidate.json exits 0 with zero C5001 -> C5002 regressions.'
+        ]
+      };
+    }
+  }
+
+  // 3. CUDA / PTX / NCU / NSYS kernel & timeline bottlenecks
+  const ncuKernels = report?.ncu?.kernels || (report?.mode === 'ncu' ? report.kernels : []) || [];
+  const actionableNcu = ncuKernels.find(k => k.verdict && !CLEAN_VERDICTS.has(k.verdict) && k.verdict !== 'NCU_SCHEMA_INCOMPLETE');
+  if (actionableNcu) {
+    return {
+      kind: 'kernel',
+      target: actionableNcu.shortName || actionableNcu.kernelName,
+      file: report.sourceFile || null,
+      line: null,
+      verdict: actionableNcu.verdict,
+      expectedMaxWallGainPct: null,
+      action: actionableNcu.action,
+      requiredContractChecks: [
+        'Re-verify kernel outputs against reference tensor with verify_equivalence() (rtol/atol).',
+        'Re-profile with ncu --csv --page raw to confirm stall/bandwidth shift.'
+      ]
+    };
+  }
+
+  const ptxKernels = report?.mode === 'cuda' || report?.mode === 'project-static' ? (report.kernels || []) : [];
+  const actionablePtx = ptxKernels.find(k => k.verdict && !CLEAN_VERDICTS.has(k.verdict));
+  if (actionablePtx) {
+    return {
+      kind: 'kernel',
+      target: actionablePtx.shortName || actionablePtx.kernelName,
+      file: actionablePtx.sourceFile || report.sourceFile || null,
+      line: null,
+      verdict: actionablePtx.verdict,
+      expectedMaxWallGainPct: null,
+      action: (actionablePtx.findings && actionablePtx.findings[0]) || 'Reduce register spills / improve occupancy or vectorized global loads.',
+      requiredContractChecks: [
+        'Validate numerical equivalence and thread-block boundary guards after tuning __launch_bounds__ or tile sizes.'
+      ]
+    };
+  }
+
+  const nsysObj = report?.nsys || (report?.mode === 'nsys' ? report : null);
+  if (nsysObj && nsysObj.verdict && !CLEAN_VERDICTS.has(nsysObj.verdict)) {
+    return {
+      kind: 'kernel',
+      target: report.sourceFile || 'nsys-timeline',
+      file: report.sourceFile || null,
+      line: null,
+      verdict: nsysObj.verdict,
+      expectedMaxWallGainPct: null,
+      action: nsysObj.action,
+      requiredContractChecks: [
+        'Verify async stream ordering via cudaStreamWaitEvent and re-capture nsys timeline.'
+      ]
+    };
+  }
+
+  // 4. Medium-severity host-device / pipeline architecture defects
+  const medArch = hostFindings.filter(f => f.severity !== 'high');
+  if (medArch.length > 0) {
+    const f = medArch[0];
+    return {
+      kind: 'architecture',
+      target: `${f.basename || f.file}:L${f.line} (${f.func})`,
+      file: f.file || f.basename || null,
+      line: f.line || null,
+      verdict: f.verdict,
+      expectedMaxWallGainPct: null,
+      action: f.action,
+      requiredContractChecks: [
+        ...(f.contractCheck ? [f.contractCheck] : []),
+        'Verify functional equivalence via verify_equivalence().'
+      ]
+    };
+  }
+
+  // 5. Python hotspots (direct python mode or pythonAnalysis attached to runtime probe)
+  const pyObj = report?.mode === 'python' ? report : report?.pythonAnalysis;
+  if (pyObj && Array.isArray(pyObj.priorities) && pyObj.priorities.length > 0) {
+    const p = pyObj.priorities.find(x => x.verdict && !CLEAN_VERDICTS.has(x.verdict));
+    if (p) {
+      return {
+        kind: 'python-hotspot',
+        target: p.target || `${report.sourceFile}:L${p.line || 0} (${p.func || '<unknown>'})`,
+        file: p.file || report.sourceFile || null,
+        line: p.line || null,
+        verdict: p.verdict,
+        expectedMaxWallGainPct: p.wallSharePct != null ? +(p.wallSharePct * 0.5).toFixed(1) : null,
+        action: p.action,
+        requiredContractChecks: [
+          'Gate rewrite with mousetrap_probe.verify_equivalence() (output contract, numeric rtol/atol, input immutability).'
+        ]
+      };
+    }
+  }
+
+  // 6. Static / project-static C++ blocked vectorization functions
+  if (report?.mode === 'static' || report?.mode === 'project-static') {
+    const blockedFn = (report.functions || []).find(f => !f.vectorized && f.vecRemark?.code === 'C5002');
+    if (blockedFn) {
+      return {
+        kind: 'runtime-stage',
+        target: `${blockedFn.sourceFile || report.sourceFile}:L${blockedFn.rootCause?.line || blockedFn.lines?.[0] || 0} (${blockedFn.fnName})`,
+        file: blockedFn.sourceFile || report.sourceFile || null,
+        line: blockedFn.rootCause?.line || blockedFn.lines?.[0] || null,
+        verdict: 'SIMD_BLOCKED',
+        expectedMaxWallGainPct: null,
+        action: blockedFn.vecRemark?.explanation
+          ? `Resolve ${blockedFn.vecRemark.tag} (${blockedFn.vecRemark.explanation}) inside ${blockedFn.fnName}.`
+          : `Refactor inner loop in ${blockedFn.fnName} to enable SIMD auto-vectorization.`,
+        requiredContractChecks: [
+          'Verify scalar vs vectorized output equivalence with mousetrap::verify_equivalence() (watch FP reduction rounding tolerances).'
+        ]
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Compute deterministic `agentPlan` for any MouseTrap IR report.
+ */
+export function buildAgentPlan(report) {
+  const doNotTouch = collectDoNotTouch(report);
+
+  if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
+    return {
+      status: 'VERIFY_SCHEMA',
+      stopReason: null,
+      primaryTarget: null,
+      doNotTouch,
+      verificationSteps: [
+        ...(report.schemaHealth.warnings || []),
+        'Re-capture profiler output with full required columns/stack frames before trusting optimization verdicts.'
+      ]
+    };
+  }
+
+  const primaryTarget = selectPrimaryTarget(report);
+  if (!primaryTarget) {
+    return {
+      status: 'TARGET_MET',
+      stopReason: 'All critical-path stages (>=10% wall) are within hardware roofline ceilings and zero high-severity host-device architecture defects remain. Stop optimizing to avoid premature complexity.',
+      primaryTarget: null,
+      doNotTouch,
+      verificationSteps: [
+        'Archive current IR JSON as baseline and guard future edits via `mousetrap check <src> --baseline baseline.json`.'
+      ]
+    };
+  }
+
+  const verificationSteps = [
+    `Apply ONE atomic edit targeting only \`${primaryTarget.target}\` (do not touch items in doNotTouch).`,
+    'Re-run benchmark with verify_equivalence() enabled.',
+    'Run `mousetrap diff baseline.json candidate.json` (must exit 0 with zero SEMANTIC_DRIFT or regressions).'
+  ];
+
+  return {
+    status: 'ACTION_REQUIRED',
+    stopReason: null,
+    primaryTarget,
+    doNotTouch,
+    verificationSteps
+  };
+}
+
+/**
+ * Evaluate deterministic `mousetrap check` exit codes:
+ *   0 = clean pass
+ *   2 = SEMANTIC_DRIFT or baseline regression (wall-time / vectorization)
+ *   3 = High-severity architectural defect budget exceeded (or critical GPU_REG_SPILL)
+ */
+export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0 }) {
+  const agentPlan = report?.agentPlan || buildAgentPlan(report);
+  const reasons = [];
+
+  // Check 1: SEMANTIC_DRIFT (live run equivalence or diff equivalence) or baseline regressions -> exit 2
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
+  if (failedEqRun) {
+    reasons.push(`SEMANTIC_DRIFT: run \`${failedEqRun.id}\` failed verify_equivalence().`);
+  }
+  if (diff?.equivalence?.pass === false) {
+    reasons.push('SEMANTIC_DRIFT: candidate failed equivalence gate vs baseline.');
+  }
+  if (Array.isArray(diff?.regressions) && diff.regressions.length > 0) {
+    for (const reg of diff.regressions) reasons.push(`REGRESSION: ${reg}`);
+  }
+  if (reasons.length > 0) {
+    return {
+      pass: false,
+      exitCode: 2,
+      reasons,
+      highArchDefectCount: (report?.hostFindings || []).filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
+      criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,
+      agentPlan
+    };
+  }
+
+  // Check 2: High-severity host-device architecture defects or critical kernel register spill -> exit 3
+  const highArchDefects = (report?.hostFindings || []).filter(
+    f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)
+  );
+  const criticalKernels = (report?.kernels || []).filter(
+    k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)
+  );
+  const totalCriticalArch = highArchDefects.length + criticalKernels.length;
+  const limit = Number.isFinite(Number(maxArchDefects)) ? Math.max(0, Number(maxArchDefects)) : 0;
+
+  if (totalCriticalArch > limit) {
+    if (highArchDefects.length > 0) {
+      reasons.push(
+        `High-severity architecture defects (${highArchDefects.length}) exceeded --max-arch-defects (${limit}): ` +
+        highArchDefects.slice(0, 4).map(d => `${d.verdict}@${d.basename || d.file}:L${d.line}`).join(', ')
+      );
+    }
+    if (criticalKernels.length > 0) {
+      reasons.push(
+        `Critical GPU kernel defects (${criticalKernels.length}): ` +
+        criticalKernels.slice(0, 4).map(k => `${k.verdict}@${k.shortName || k.kernelName}`).join(', ')
+      );
+    }
+    return {
+      pass: false,
+      exitCode: 3,
+      reasons,
+      highArchDefectCount: highArchDefects.length,
+      criticalKernelDefectCount: criticalKernels.length,
+      agentPlan
+    };
+  }
+
+  return {
+    pass: true,
+    exitCode: 0,
+    reasons: [],
+    highArchDefectCount: highArchDefects.length,
+    criticalKernelDefectCount: criticalKernels.length,
+    agentPlan
+  };
+}

@@ -6,9 +6,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runAnalysis, runDiffFiles } from '../core/engine.mjs';
+import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
 
-export { runAnalysis, runDiffFiles };
+export { runAnalysis, runDiffFiles, runCheck };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let SERVER_VERSION = '0.3.0';
@@ -81,6 +81,25 @@ export const TOOLS = [
       },
       required: ['baseJsonPath', 'headJsonPath']
     }
+  },
+  {
+    name: 'mousetrap_check',
+    description: 'Run Roofline & Host-Device Architecture Gate returning structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sourcePath: { type: 'string', description: 'Absolute path to source file or project directory' },
+        staticOnly: { type: 'boolean', description: 'If true, run static/project-static check without executing' },
+        compileCommandsPath: { type: 'string', description: 'Optional path to CMake compile_commands.json' },
+        binPath: { type: 'string', description: 'Optional pre-built executable path emitting MouseTrap metrics JSON' },
+        binArgs: { type: 'string', description: 'Optional CLI arguments string passed to binPath' },
+        baselinePath: { type: 'string', description: 'Optional baseline IR JSON path to gate against regressions / SEMANTIC_DRIFT' },
+        maxArchDefects: { type: 'number', description: 'Maximum allowed high-severity host-device architecture defects (default 0)' },
+        includeDirs: { type: 'array', items: { type: 'string' } },
+        lutPaths: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['sourcePath']
+    }
   }
 ];
 
@@ -134,6 +153,15 @@ export function startMcpServer() {
           text = runAnalysis({ ...args, staticOnly: true }).markdown;
         } else if (name === 'mousetrap_diff') {
           text = runDiffFiles(args.baseJsonPath, args.headJsonPath).markdown;
+        } else if (name === 'mousetrap_check') {
+          const res = runCheck(args);
+          text = JSON.stringify({
+            pass: res.pass,
+            exitCode: res.exitCode,
+            reasons: res.reasons,
+            agentPlan: res.agentPlan,
+            markdown: res.markdown
+          }, null, 2);
         } else {
           throw new Error(`Unknown tool: ${name}`);
         }

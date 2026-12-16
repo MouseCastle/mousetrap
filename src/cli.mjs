@@ -11,15 +11,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runAnalysis, runDiffFiles } from './core/engine.mjs';
+import { runAnalysis, runDiffFiles, runCheck } from './core/engine.mjs';
 import { startMcpServer } from './mcp/server.mjs';
 import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
+const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
 
 function usage() {
-  console.log(`MouseTrap v0.3 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.4 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]
@@ -57,9 +58,92 @@ Usage:
     --export-html <file>   Export static single-file HTML report
     --json                 Print IR JSON to stdout instead of Markdown
 
+  node cli.mjs check <file_or_dir> [analyze options] [--baseline <base.json>] [--max-arch-defects <N=0>] [--json]
+    Exits: 0 = pass | 2 = SEMANTIC_DRIFT or regression vs --baseline | 3 = high-severity arch defect exceeded
   node cli.mjs diff <base.json> <head.json> [--json]
   node cli.mjs init-lut [outPath] [--template minimal|pytorch|data-etl] [--force]
+  node cli.mjs init-agent [targetDir] [--domain cpp-cuda|python|mixed] [--with-bench] [--force]
   node cli.mjs mcp         Start stdio JSON-RPC 2.0 MCP server`);
+}
+
+function parseAnalyzeFlags(argv, startIdx) {
+  const opts = {
+    includeDirs: [],
+    defines: [],
+    std: 'c++17',
+    buildDir: null,
+    compileCommandsPath: null,
+    binPath: null,
+    binArgs: null,
+    compiler: 'auto',
+    profiler: 'auto',
+    arch: null,
+    gpuPreset: null,
+    staticOnly: false,
+    peakBwGBs: DEFAULT_PEAK_BW_GBS,
+    numaBwGBs: 24.0,
+    barBwGBs: 12.0,
+    vramBwGBs: null,
+    nvlinkBwGBs: null,
+    blockDim: null,
+    dynamicSmemBytes: 0,
+    ptxasLogPath: null,
+    ncuCsvPath: null,
+    nsysCsvPath: null,
+    kinetoPath: null,
+    dynamoLogPath: null,
+    scalenePath: null,
+    pyspyPath: null,
+    cprofilePath: null,
+    profileCpu: false,
+    lutPaths: [],
+    pythonBin: '',
+    outJsonPath: null,
+    exportHtmlPath: null,
+    baselinePath: null,
+    maxArchDefects: 0,
+    asJson: false
+  };
+
+  for (let i = startIdx; i < argv.length; i++) {
+    const a = argv[i];
+    if ((a === '--include' || a === '-I') && argv[i + 1]) opts.includeDirs.push(argv[++i]);
+    else if ((a === '--define' || a === '-D') && argv[i + 1]) opts.defines.push(argv[++i]);
+    else if (a === '--std' && argv[i + 1]) opts.std = argv[++i];
+    else if (a === '--compiler' && argv[i + 1]) opts.compiler = argv[++i];
+    else if (a === '--profiler' && argv[i + 1]) opts.profiler = argv[++i];
+    else if (a === '--arch' && argv[i + 1]) opts.arch = argv[++i];
+    else if (a === '--gpu-preset' && argv[i + 1]) opts.gpuPreset = argv[++i];
+    else if (a === '--build-dir' && argv[i + 1]) opts.buildDir = argv[++i];
+    else if (a === '--compile-commands' && argv[i + 1]) opts.compileCommandsPath = argv[++i];
+    else if (a === '--bin' && argv[i + 1]) opts.binPath = argv[++i];
+    else if (a === '--bin-args' && argv[i + 1]) opts.binArgs = argv[++i];
+    else if (a === '--static') opts.staticOnly = true;
+    else if (a === '--peak-bw' && argv[i + 1]) opts.peakBwGBs = parseFloat(argv[++i]);
+    else if (a === '--numa-bw' && argv[i + 1]) opts.numaBwGBs = parseFloat(argv[++i]);
+    else if (a === '--bar-bw' && argv[i + 1]) opts.barBwGBs = parseFloat(argv[++i]);
+    else if (a === '--vram-bw' && argv[i + 1]) opts.vramBwGBs = parseFloat(argv[++i]);
+    else if (a === '--nvlink-bw' && argv[i + 1]) opts.nvlinkBwGBs = parseFloat(argv[++i]);
+    else if (a === '--block-dim' && argv[i + 1]) opts.blockDim = parseInt(argv[++i], 10);
+    else if (a === '--dynamic-smem' && argv[i + 1]) opts.dynamicSmemBytes = parseInt(argv[++i], 10);
+    else if (a === '--ptxas-log' && argv[i + 1]) opts.ptxasLogPath = argv[++i];
+    else if (a === '--ncu-csv' && argv[i + 1]) opts.ncuCsvPath = argv[++i];
+    else if (a === '--nsys-csv' && argv[i + 1]) opts.nsysCsvPath = argv[++i];
+    else if (a === '--kineto' && argv[i + 1]) opts.kinetoPath = argv[++i];
+    else if (a === '--dynamo-log' && argv[i + 1]) opts.dynamoLogPath = argv[++i];
+    else if (a === '--scalene' && argv[i + 1]) opts.scalenePath = argv[++i];
+    else if ((a === '--pyspy' || a === '--py-spy') && argv[i + 1]) opts.pyspyPath = argv[++i];
+    else if (a === '--cprofile' && argv[i + 1]) opts.cprofilePath = argv[++i];
+    else if (a === '--profile-cpu') opts.profileCpu = true;
+    else if (a === '--lut' && argv[i + 1]) opts.lutPaths.push(argv[++i]);
+    else if (a === '--python' && argv[i + 1]) opts.pythonBin = argv[++i];
+    else if (a === '--out' && argv[i + 1]) opts.outJsonPath = argv[++i];
+    else if (a === '--export-html' && argv[i + 1]) opts.exportHtmlPath = argv[++i];
+    else if (a === '--baseline' && argv[i + 1]) opts.baselinePath = argv[++i];
+    else if (a === '--max-arch-defects' && argv[i + 1]) opts.maxArchDefects = parseInt(argv[++i], 10);
+    else if (a === '--json') opts.asJson = true;
+  }
+  return opts;
 }
 
 const args = process.argv.slice(2);
@@ -97,6 +181,68 @@ try {
     fs.mkdirSync(path.dirname(absOut), { recursive: true });
     fs.copyFileSync(tplPath, absOut);
     console.log(`[mousetrap] Created ${absOut} from template "${templateName}" (see docs/LUT_GUIDE.md).`);
+  } else if (cmd === 'init-agent') {
+    let targetDir = '.';
+    let domain = 'mixed';
+    let withBench = false;
+    let force = false;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--domain' && args[i + 1]) domain = args[++i];
+      else if (a === '--with-bench') withBench = true;
+      else if (a === '--force') force = true;
+      else if (!a.startsWith('-')) targetDir = a;
+    }
+    const validDomains = new Set(['cpp-cuda', 'python', 'mixed']);
+    if (!validDomains.has(domain)) {
+      throw new Error(`Unknown --domain "${domain}" (expected: cpp-cuda | python | mixed)`);
+    }
+    const absTarget = path.resolve(targetDir);
+    const skillDest = path.join(absTarget, '.agents', 'skills', 'mousetrap-workflow', 'SKILL.md');
+    if (fs.existsSync(skillDest) && !force) {
+      throw new Error(`Skill file already exists: ${skillDest} (pass --force to overwrite)`);
+    }
+    const tplSkillPath = path.join(AGENT_TEMPLATES_DIR, 'SKILL.md');
+    let skillContent = fs.readFileSync(tplSkillPath, 'utf8');
+    const domainFocusNote = domain === 'cpp-cuda'
+      ? 'Primary focus: C++ / CUDA host-device orchestration, SIMD vectorization, PTX/NCU/NSYS, and `mousetrap_probe.h`.'
+      : (domain === 'python'
+        ? 'Primary focus: Python profiler-first (`--profile-cpu`, `--kineto`, `--scalene`, `--dynamo-log`), declarative `.mousetrap.lut.json`, and `mousetrap_probe.py`.'
+        : 'Primary focus: Mixed C++/CUDA + Python pipelines using `mousetrap check`, `mousetrap analyze`, and `mousetrap diff`.');
+    skillContent = skillContent.replace('{{DOMAIN_FOCUS}}', domainFocusNote);
+    fs.mkdirSync(path.dirname(skillDest), { recursive: true });
+    fs.writeFileSync(skillDest, skillContent, 'utf8');
+    console.log(`[mousetrap] Created ${skillDest} (domain: ${domain}).`);
+
+    if (withBench) {
+      const benchDest = path.join(absTarget, 'bench', 'mousetrap_smoke.cpp');
+      if (fs.existsSync(benchDest) && !force) {
+        throw new Error(`Smoke benchmark already exists: ${benchDest} (pass --force to overwrite)`);
+      }
+      const tplBenchPath = path.join(AGENT_TEMPLATES_DIR, 'mousetrap_smoke.cpp');
+      fs.mkdirSync(path.dirname(benchDest), { recursive: true });
+      fs.copyFileSync(tplBenchPath, benchDest);
+      console.log(`[mousetrap] Created ${benchDest}.`);
+    }
+  } else if (cmd === 'check') {
+    const sourcePath = args[1];
+    if (!sourcePath) { usage(); process.exit(1); }
+    const { asJson, ...opts } = parseAnalyzeFlags(args, 2);
+    const res = runCheck({ sourcePath, ...opts });
+    if (asJson) {
+      console.log(JSON.stringify({
+        pass: res.pass,
+        exitCode: res.exitCode,
+        reasons: res.reasons,
+        highArchDefectCount: res.highArchDefectCount,
+        criticalKernelDefectCount: res.criticalKernelDefectCount,
+        agentPlan: res.agentPlan,
+        diff: res.diff
+      }, null, 2));
+    } else {
+      console.log(res.markdown);
+    }
+    process.exitCode = res.exitCode;
   } else if (cmd === 'diff') {
     const base = args[1];
     const head = args[2];
@@ -108,112 +254,8 @@ try {
   } else if (cmd === 'analyze') {
     const sourcePath = args[1];
     if (!sourcePath) { usage(); process.exit(1); }
-    const includeDirs = [];
-    const defines = [];
-    let std = 'c++17';
-    let buildDir = null;
-    let compileCommandsPath = null;
-    let binPath = null;
-    let binArgs = null;
-    let compiler = 'auto';
-    let profiler = 'auto';
-    let arch = null;
-    let gpuPreset = null;
-    let staticOnly = false;
-    let peakBwGBs = DEFAULT_PEAK_BW_GBS;
-    let numaBwGBs = 24.0;
-    let barBwGBs = 12.0;
-    let vramBwGBs = null;
-    let nvlinkBwGBs = null;
-    let blockDim = null;
-    let dynamicSmemBytes = 0;
-    let ptxasLogPath = null;
-    let ncuCsvPath = null;
-    let nsysCsvPath = null;
-    let kinetoPath = null;
-    let dynamoLogPath = null;
-    let scalenePath = null;
-    let pyspyPath = null;
-    let cprofilePath = null;
-    let profileCpu = false;
-    const lutPaths = [];
-    let pythonBin = '';
-    let outJsonPath = null;
-    let exportHtmlPath = null;
-    let asJson = false;
-
-    for (let i = 2; i < args.length; i++) {
-      const a = args[i];
-      if ((a === '--include' || a === '-I') && args[i + 1]) includeDirs.push(args[++i]);
-      else if ((a === '--define' || a === '-D') && args[i + 1]) defines.push(args[++i]);
-      else if (a === '--std' && args[i + 1]) std = args[++i];
-      else if (a === '--compiler' && args[i + 1]) compiler = args[++i];
-      else if (a === '--profiler' && args[i + 1]) profiler = args[++i];
-      else if (a === '--arch' && args[i + 1]) arch = args[++i];
-      else if (a === '--gpu-preset' && args[i + 1]) gpuPreset = args[++i];
-      else if (a === '--build-dir' && args[i + 1]) buildDir = args[++i];
-      else if (a === '--compile-commands' && args[i + 1]) compileCommandsPath = args[++i];
-      else if (a === '--bin' && args[i + 1]) binPath = args[++i];
-      else if (a === '--bin-args' && args[i + 1]) binArgs = args[++i];
-      else if (a === '--static') staticOnly = true;
-      else if (a === '--peak-bw' && args[i + 1]) peakBwGBs = parseFloat(args[++i]);
-      else if (a === '--numa-bw' && args[i + 1]) numaBwGBs = parseFloat(args[++i]);
-      else if (a === '--bar-bw' && args[i + 1]) barBwGBs = parseFloat(args[++i]);
-      else if (a === '--vram-bw' && args[i + 1]) vramBwGBs = parseFloat(args[++i]);
-      else if (a === '--nvlink-bw' && args[i + 1]) nvlinkBwGBs = parseFloat(args[++i]);
-      else if (a === '--block-dim' && args[i + 1]) blockDim = parseInt(args[++i], 10);
-      else if (a === '--dynamic-smem' && args[i + 1]) dynamicSmemBytes = parseInt(args[++i], 10);
-      else if (a === '--ptxas-log' && args[i + 1]) ptxasLogPath = args[++i];
-      else if (a === '--ncu-csv' && args[i + 1]) ncuCsvPath = args[++i];
-      else if (a === '--nsys-csv' && args[i + 1]) nsysCsvPath = args[++i];
-      else if (a === '--kineto' && args[i + 1]) kinetoPath = args[++i];
-      else if (a === '--dynamo-log' && args[i + 1]) dynamoLogPath = args[++i];
-      else if (a === '--scalene' && args[i + 1]) scalenePath = args[++i];
-      else if ((a === '--pyspy' || a === '--py-spy') && args[i + 1]) pyspyPath = args[++i];
-      else if (a === '--cprofile' && args[i + 1]) cprofilePath = args[++i];
-      else if (a === '--profile-cpu') profileCpu = true;
-      else if (a === '--lut' && args[i + 1]) lutPaths.push(args[++i]);
-      else if (a === '--python' && args[i + 1]) pythonBin = args[++i];
-      else if (a === '--out' && args[i + 1]) outJsonPath = args[++i];
-      else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
-      else if (a === '--json') asJson = true;
-    }
-
-    const { report, markdown } = runAnalysis({
-      sourcePath,
-      includeDirs,
-      defines,
-      std,
-      buildDir,
-      compileCommandsPath,
-      binPath,
-      binArgs,
-      compiler,
-      profiler,
-      arch,
-      gpuPreset,
-      peakBwGBs,
-      numaBwGBs,
-      barBwGBs,
-      vramBwGBs,
-      nvlinkBwGBs,
-      blockDim,
-      dynamicSmemBytes,
-      ptxasLogPath,
-      ncuCsvPath,
-      nsysCsvPath,
-      kinetoPath,
-      dynamoLogPath,
-      scalenePath,
-      pyspyPath,
-      cprofilePath,
-      profileCpu,
-      lutPaths,
-      pythonBin,
-      staticOnly,
-      exportHtmlPath,
-      outJsonPath
-    });
+    const { asJson, baselinePath: _b, maxArchDefects: _m, ...opts } = parseAnalyzeFlags(args, 2);
+    const { report, markdown } = runAnalysis({ sourcePath, ...opts });
     console.log(asJson ? JSON.stringify(report, null, 2) : markdown);
   } else {
     console.error(`Unknown command: ${cmd}`);

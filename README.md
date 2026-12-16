@@ -14,7 +14,10 @@
 - **Multi-Domain & Dual-Roofline Classification**: Automatically separates `SIMD_BLOCKED`, `MEMORY_BW_BOUND` (including shared DRAM bus pressure & decode-regime HBM limits), `TENSOR_COMPUTE_BOUND`, `GPU_LAUNCH_BOUND`, `GPU_SYNC_STALL`, `COMM_EXPOSED_BOUND` (PCIe/NVLink overlap), `SYNC_LOCK_BOUND`, `NUMA_REMOTE_BOUND`, `PCIE_BAR_BOUND`, and `COMPUTE_BOUND`.
 - **Wasted-Effort Guard (`NON_CRITICAL_IDLE` / `PY_NON_CRITICAL_COLD`)**: Flags non-critical threads and `<5%` cold Python sites so you don't waste hours optimizing stages that yield `~0%` wall-time gain.
 - **Runtime Semantic Equivalence Gate (`SEMANTIC_DRIFT`)**: Both C++17 ([`include/mousetrap_probe.h`](./include/mousetrap_probe.h)) and Python ([`include/mousetrap_probe.py`](./include/mousetrap_probe.py)) ship zero-dependency `verify_equivalence()` helpers checking input immutability (catches unsafe in-place buffer mutation), output contract, numerical `rtol`/`atol` + `topk`, and downstream parity—automatically failing `mousetrap diff` with exit code `2` on any drift.
-- **Agent-Native MCP Server + Static HTML Export**: Exposes `mousetrap_analyze`, `mousetrap_static_scan`, and `mousetrap_diff` over stdio JSON-RPC 2.0 (NDJSON + `Content-Length`), plus `--export-html` for shareable single-file reports.
+- **Context-Aware C++/CUDA Host-Device Orchestration Scanner**: Separates cold lifecycle code (`init()`, constructors, destructors) from hot loops/step methods to catch synchronous `cudaMemcpy`, hot-path `cudaMalloc`/`cudaFree`, in-loop `cudaStreamSynchronize`/`cudaDeviceSynchronize`, default-stream serialization, ungraphed decode launch fanout, and hot-loop lock/heap churn with zero cold false positives.
+- **Multi-File CMake & Pre-Built Binary Fusion (`compile_commands.json` + `--bin`)**: Analyzes full source directories (`project-static`) with automatic `compile_commands.json` + `@response.rsp` flag discovery, or executes pre-built CMake benchmarks (`--bin <exe> --bin-args "..."`) and compiles only matched critical-path TUs for compiler/ASM fusion.
+- **Deterministic `agentPlan`, `mousetrap check` Gate & `init-agent`**: Every report emits a single `agentPlan` (`primaryTarget`, `doNotTouch`, `status: ACTION_REQUIRED | TARGET_MET | VERIFY_SCHEMA`, `verificationSteps`). `mousetrap check` gates CI/agent loops with exit codes (`0` clean, `2` `SEMANTIC_DRIFT`/regression, `3` high-severity arch defect), and `mousetrap init-agent` scaffolds `.agents/skills/mousetrap-workflow/SKILL.md` (+ optional `--with-bench` smoke harness).
+- **Agent-Native MCP Server + Static HTML Export**: Exposes `mousetrap_analyze`, `mousetrap_static_scan`, `mousetrap_check`, and `mousetrap_diff` over stdio JSON-RPC 2.0 (NDJSON + `Content-Length`), plus `--export-html` for shareable single-file reports.
 
 ---
 
@@ -65,7 +68,14 @@ node src/cli.mjs analyze model.py --dynamo-log explain.log
 node src/cli.mjs analyze etl.py --scalene scalene.json
 node src/cli.mjs analyze pyspy_speedscope.json
 
-# 7. Compare two saved IR snapshots (exits with code 2 on vectorization regression or SEMANTIC_DRIFT)
+# 7. Multi-file CMake project static audit, pre-built binary fusion, CI/agent check gate, and workflow bootstrap
+node src/cli.mjs analyze ./src --static --compile-commands build/compile_commands.json
+node src/cli.mjs analyze ./src --bin ./build/bench_smoke --out .mousetrap/baseline.json
+node src/cli.mjs check ./src --static                                     # exit 0 clean | 3 high-severity arch defect
+node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json  # exit 2 on SEMANTIC_DRIFT/regression
+node src/cli.mjs init-agent . --domain cpp-cuda --with-bench              # scaffolds .agents/skills/mousetrap-workflow/SKILL.md + bench/mousetrap_smoke.cpp
+
+# 8. Compare two saved IR snapshots (exits with code 2 on vectorization regression or SEMANTIC_DRIFT)
 node src/cli.mjs diff build/base.json build/head.json
 ```
 
@@ -145,8 +155,9 @@ Example MCP client config:
 ```
 
 Exposed tools:
-- `mousetrap_analyze` — Analyze `.cpp` (compile + execute), `.cu`/`.ptx` (static CUDA/PTX + optional `ncuCsvPath`/`nsysCsvPath`), direct `ncu`/`nsys` `.csv` exports, or `.py` / profiler traces (`kinetoPath`, `dynamoLogPath`, `scalenePath`, `pyspyPath`, `cprofilePath`, `profileCpu`, `lutPaths`) and return compact Markdown diagnosis.
-- `mousetrap_static_scan` — Compile-only C++/CUDA/PTX static audit or Python AST + declarative LUT (`lutPaths`) + Op-Chain Fast-Route scan without execution.
+- `mousetrap_analyze` — Analyze `.cpp`, `.cu`/`.ptx`, `ncu`/`nsys` `.csv`, `.py` / profiler traces, or multi-file project directories (supports `compileCommandsPath`, `binPath`, `binArgs`, `ncuCsvPath`, `nsysCsvPath`, `kinetoPath`, `dynamoLogPath`, `scalenePath`, `pyspyPath`, `cprofilePath`, `profileCpu`, `lutPaths`) and return compact Markdown diagnosis + `agentPlan`.
+- `mousetrap_static_scan` — Compile-only single-file or directory (`project-static`) C++/CUDA/PTX + Host-Device orchestration audit or Python AST + declarative LUT (`lutPaths`) + Op-Chain Fast-Route scan without execution.
+- `mousetrap_check` — Run the deterministic Roofline & Host-Device Architecture Gate returning structured JSON `{ pass, exitCode, reasons, agentPlan, markdown }` (`0` clean, `2` `SEMANTIC_DRIFT`/regression, `3` high-severity arch defect exceeded).
 - `mousetrap_diff` — Compare two saved IR snapshots for wall-time speedup, bottleneck shifts, vectorization regressions, and `SEMANTIC_DRIFT` equivalence gate failures.
 
 ---
@@ -155,7 +166,7 @@ Exposed tools:
 
 MouseTrap's normalized IR (`mousetrap-ir/0.3`) decouples **language/toolchain/profiler adapters** from **bottleneck diagnosis** so new languages and hardware domains plug into the same Roofline, critical-path, and MCP pipeline:
 
-- **Now (`v0.3.0`)**: C/C++ (MSVC, Clang/Apple Clang, GCC), CUDA/PTX (`nvcc`/`ptxas`/direct `.ptx` inference kernels), Nsight Compute (`ncu --csv`) & Nsight Systems (`nsys stats --format csv`), library-agnostic Python AST + declarative project LUT (`mousetrap-lut/1`, `init-lut`, starter templates) + Op-Chain Fast-Route & static in-place safety pre-check + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` (`--profile-cpu`) adapters, C++17 & Python Runtime Semantic Equivalence Gates (`include/mousetrap_probe.h` & `include/mousetrap_probe.py`), GPU presets (`l4`, `rtx4090`, `a100`, `h100`, `b200`), Dual-Roofline + Host-GPU/NVLink overlap classification, CLI + stdio MCP (NDJSON + `Content-Length`) + static HTML export.
+- **Now (`v0.4.0`)**: Everything in `v0.3.0` plus Context-Aware C++/CUDA Host-Device Orchestration static scanner (`host-cuda-scan.mjs`, 6 hot-path rules with zero cold init/dtor FPs), Multi-File CMake support (`compile_commands.json` + `@response.rsp` discovery, `project-static` directory scan, `--bin`/`--bin-args` pre-built executable fusion), deterministic `agentPlan` (`primaryTarget`, `doNotTouch`, `TARGET_MET`/`VERIFY_SCHEMA`), `mousetrap check` gate (`exit 0/2/3`) & MCP `mousetrap_check`, `mousetrap init-agent` workflow bootstrapper, compiler C/English locale forcing + locale-agnostic MSVC parsing, and standardized profiler `schemaHealth` guardrails across `ncu`/`nsys`/Kineto/`torch._dynamo`/Scalene/`py-spy`/`cProfile`.
 - **Planned**:
   - **Rust & Additional Native Toolchains**: Rust (`rustc --emit=asm` / LLVM remarks) and automated host STREAM bandwidth calibration.
   - **Multi-GPU Collective Overlap**: Distributed NCCL trace window correlation across ranks (AllReduce/AllGather compute overlap).

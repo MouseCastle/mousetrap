@@ -238,8 +238,8 @@ export function diffRuns(baseRun, headRun) {
     });
   }
 
-  const baseTop = baseRun.priorities[0];
-  const headTop = headRun.priorities[0];
+  const baseTop = (baseRun.priorities || [])[0];
+  const headTop = (headRun.priorities || [])[0];
 
   let semanticDrift = false;
   const eq = headRun.equivalence || null;
