@@ -22,6 +22,8 @@ import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, parseVecReport, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
 import { analyzeRun } from '../src/analyzer/critical-path.mjs';
+import { scanHostCudaSource } from '../src/analyzer/host-cuda-scan.mjs';
+import { formatHostFindingsMarkdown } from '../src/report/markdown.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -1918,6 +1920,127 @@ try {
     const dynUnknown = parseDynamoLog('2026-01-01 INFO something completely unrelated to dynamo\n');
     assert.equal(dynUnknown.schemaHealth.status, 'mismatch');
     assert.ok(dynUnknown.schemaHealth.warnings.some(w => /torch\._dynamo\.explain/i.test(w)));
+  });
+
+  // 31. Context-Aware C++/CUDA Host-Device Orchestration Static Scanner (zero FP on cold init/dtor)
+  test('31. Context-aware C++/CUDA host-device orchestration scanner (6 hot-path rules + zero cold FP)', () => {
+    const dirtyCu = [
+      '#include <vector>',
+      '#include <mutex>',
+      'class Engine {',
+      '  float* d_buf = nullptr;',
+      '  float* h_pinned = nullptr;',
+      '  std::mutex mtx;',
+      'public:',
+      '  Engine() {',
+      '    cudaMalloc(&d_buf, 1024 * sizeof(float));',
+      '  }',
+      '  void init(size_t n) {',
+      '    for (size_t i = 0; i < 4; ++i) {',
+      '      cudaMalloc(&d_buf, n * sizeof(float));',
+      '      cudaHostAlloc(&h_pinned, n * sizeof(float), 0);',
+      '      cudaMemcpy(d_buf, h_pinned, n * sizeof(float), cudaMemcpyHostToDevice);',
+      '    }',
+      '  }',
+      '  ~Engine() {',
+      '    cudaFree(d_buf);',
+      '    cudaFreeHost(h_pinned);',
+      '  }',
+      '  void decode_step(float* host_in, float* host_out, int layers, cudaStream_t stream, cudaEvent_t done_ev) {',
+      '    // Comment mention of cudaMalloc() and cudaMemcpy() must be ignored',
+      '    cudaMemcpy(d_buf, host_in, 4096, cudaMemcpyHostToDevice);',
+      '    float* tmp = nullptr;',
+      '    cudaMalloc(&tmp, 4096);',
+      '    cudaMemcpyAsync(d_buf, host_in, 4096, cudaMemcpyHostToDevice, stream);',
+      '    norm_kernel<<<64, 256>>>(d_buf, tmp);',
+      '    for (int l = 0; l < layers; ++l) {',
+      '      std::lock_guard<std::mutex> lk(mtx);',
+      '      std::vector<float> scratch(256);',
+      '      rmsnorm_k<<<32, 256, 0, stream>>>(d_buf);',
+      '      rope_k<<<32, 256, 0, stream>>>(d_buf);',
+      '      silu_k<<<32, 256, 0, stream>>>(d_buf);',
+      '      cudaStreamSynchronize(stream);',
+      '    }',
+      '    cudaFree(tmp);',
+      '    cudaEventRecord(done_ev, stream);',
+      '    cudaEventSynchronize(done_ev);',
+      '  }',
+      '};',
+      ''
+    ].join('\n');
+
+    const findings = scanHostCudaSource({ sourceText: dirtyCu, filePath: '/repo/src/engine.cu' });
+    const rules = new Set(findings.map(f => f.ruleId));
+    const verdicts = new Set(findings.map(f => f.verdict));
+
+    assert.ok(rules.has('cuda.sync_memcpy_in_hot_path'), 'Must catch hot-path sync cudaMemcpy');
+    assert.ok(rules.has('cuda.dynamic_alloc_in_hot_path'), 'Must catch hot-path cudaMalloc/cudaFree');
+    assert.ok(rules.has('cuda.blocking_sync_in_loop'), 'Must catch cudaStreamSynchronize inside loop');
+    assert.ok(rules.has('cuda.default_stream_serialization'), 'Must catch default-stream launch alongside cudaMemcpyAsync');
+    assert.ok(rules.has('cuda.ungraphed_micro_launch_loop'), 'Must catch >=3 kernel launches in loop without graph capture');
+    assert.ok(rules.has('cpp.hot_loop_heap_or_lock'), 'Must catch mutex lock & local vector alloc inside loop');
+
+    assert.ok(verdicts.has('PAGEABLE_SYNC_TRANSFER'));
+    assert.ok(verdicts.has('HOT_DEVICE_ALLOC_SYNC'));
+    assert.ok(verdicts.has('HOST_SYNC_BARRIER_IN_LOOP'));
+    assert.ok(verdicts.has('DEFAULT_STREAM_SERIALIZED'));
+    assert.ok(verdicts.has('DECODE_LAUNCH_FANOUT'));
+    assert.ok(verdicts.has('HOST_LOCK_OR_HEAP_CHURN'));
+
+    // Zero false positives on cold Engine(), Engine::init(), Engine::~Engine(), or end-of-batch cudaEventSynchronize
+    assert.ok(findings.every(f => f.func === 'Engine::decode_step'),
+      `Expected zero findings in cold lifecycle functions, got: ${JSON.stringify(findings.map(f => [f.func, f.ruleId, f.line]))}`);
+    assert.ok(!findings.some(f => /cudaEventSynchronize/.test(f.code)),
+      'End-of-batch cudaEventSynchronize outside loop must not trigger');
+
+    // Markdown table helper renders properly
+    const md = formatHostFindingsMarkdown(findings).join('\n');
+    assert.match(md, /### Host-Device & Pipeline Architecture Findings/);
+    assert.match(md, /PAGEABLE_SYNC_TRANSFER/);
+    assert.match(md, /HOT_DEVICE_ALLOC_SYNC/);
+
+    // Clean pipelined engine with pre-allocated arena, explicit stream, CUDA Graph capture -> 0 findings
+    const cleanCu = [
+      'class CleanEngine {',
+      '  float* d_arena = nullptr;',
+      'public:',
+      '  void init() { cudaMalloc(&d_arena, 1 << 20); }',
+      '  ~CleanEngine() { cudaFree(d_arena); }',
+      '  void forward(float* h_pin, int steps, cudaStream_t s, cudaEvent_t ev, cudaGraphExec_t graph) {',
+      '    cudaMemcpyAsync(d_arena, h_pin, 4096, cudaMemcpyHostToDevice, s);',
+      '    for (int i = 0; i < steps; ++i) {',
+      '      cudaGraphLaunch(graph, s);',
+      '    }',
+      '    cudaEventRecord(ev, s);',
+      '    cudaEventSynchronize(ev);',
+      '  }',
+      '};',
+      ''
+    ].join('\n');
+    const cleanFindings = scanHostCudaSource({ sourceText: cleanCu, filePath: '/repo/src/clean.cu' });
+    assert.equal(cleanFindings.length, 0, `Clean engine must produce 0 findings, got: ${JSON.stringify(cleanFindings)}`);
+
+    // Live static C++ analysis attaches hostFindings to report + Markdown
+    const cppChurnPath = path.join(TMP_BUILD, 'host_churn.cpp');
+    fs.writeFileSync(cppChurnPath, [
+      '#include <vector>',
+      '#include <mutex>',
+      'std::mutex g_mtx;',
+      'float run_batch(const float* in, int n) {',
+      '  float acc = 0.0f;',
+      '  for (int i = 0; i < n; ++i) {',
+      '    std::lock_guard<std::mutex> guard(g_mtx);',
+      '    std::vector<float> tmp(16, in[i]);',
+      '    acc += tmp[0];',
+      '  }',
+      '  return acc;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+    const staticRes = runAnalysis({ sourcePath: cppChurnPath, staticOnly: true, buildDir: path.join(TMP_BUILD, 'host_churn_b') });
+    assert.ok(Array.isArray(staticRes.report.hostFindings) && staticRes.report.hostFindings.length >= 2);
+    assert.ok(staticRes.report.hostFindings.some(f => f.verdict === 'HOST_LOCK_OR_HEAP_CHURN'));
+    assert.match(staticRes.markdown, /### Host-Device & Pipeline Architecture Findings/);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

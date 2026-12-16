@@ -42,6 +42,7 @@ import {
   extractFunctionFacts
 } from '../analyzer/compiler-facts.mjs';
 import { analyzeRun, diffRuns } from '../analyzer/critical-path.mjs';
+import { scanHostCudaSource } from '../analyzer/host-cuda-scan.mjs';
 import { DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS, buildDomainCeilings, resolveGpuPreset } from '../analyzer/roofline.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../report/markdown.mjs';
 import { renderExportHtml } from '../report/export-html.mjs';
@@ -382,6 +383,9 @@ export function runAnalysis({
     const ncuReport = ncuCsvPath ? analyzeNcuCsvFile({ csvPath: path.resolve(ncuCsvPath), ptxKernels: cuRes.kernels }) : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
+    const hostFindings = isCudaSource(absSource)
+      ? scanHostCudaSource({ sourceText: fs.readFileSync(absSource, 'utf8'), filePath: absSource })
+      : [];
     const report = {
       schema: 'mousetrap-ir/0.3',
       mode: 'cuda',
@@ -391,6 +395,7 @@ export function runAnalysis({
       gpuPreset: resolvedPreset,
       toolchain: cuRes.toolchain,
       kernels: cuRes.kernels,
+      hostFindings,
       ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
       ...(ncuReport ? { ncu: ncuReport } : {}),
       ...(nsysReport ? { nsys: nsysReport } : {})
@@ -415,6 +420,7 @@ export function runAnalysis({
   }
 
   const structsMap = scanIncludedStructs(srcText, absSource, allIncludes);
+  const hostFindings = scanHostCudaSource({ sourceText: srcText, filePath: absSource });
   const fnMap = parseFunctions(srcText);
   const vecByLine = adapter.parseRemarks
     ? adapter.parseRemarks(comp.log, absSource)
@@ -450,7 +456,8 @@ export function runAnalysis({
       sourcePath: absSource,
       toolchain: comp.toolchain,
       functions: [...fnFactsMap.values()].filter(f => f.found && f.fnName !== 'main'),
-      structs: [...structsMap.values()]
+      structs: [...structsMap.values()],
+      hostFindings
     };
   } else {
     const exec = spawnSync(comp.exePath, [], {
@@ -485,7 +492,8 @@ export function runAnalysis({
       peakBwGBs,
       domainCeilings,
       runs: analyzedRuns,
-      diff: autoDiff
+      diff: autoDiff,
+      hostFindings
     };
   }
 

@@ -20,6 +20,30 @@ function formatSchemaWarningCallout(schemaHealth) {
   return lines;
 }
 
+export function formatHostFindingsMarkdown(hostFindings = []) {
+  if (!Array.isArray(hostFindings) || hostFindings.length === 0) return [];
+  const out = [];
+  out.push('### Host-Device & Pipeline Architecture Findings');
+  out.push('| Location | Severity | Verdict | Rule | Action |');
+  out.push('|---|---|---|---|---|');
+  for (const f of hostFindings.slice(0, 20)) {
+    const loc = `${f.basename || f.file}:L${f.line} (${f.func})`;
+    const sev = String(f.severity || 'medium').toUpperCase();
+    out.push(`| \`${loc}\` | **${sev}** | **${f.verdict}** | \`${f.ruleId}\` | ${f.action} |`);
+  }
+  out.push('');
+  for (let i = 0; i < Math.min(hostFindings.length, 8); i++) {
+    const f = hostFindings[i];
+    out.push(`${i + 1}. **[${f.verdict}] \`${f.basename || f.file}:L${f.line}\` (${f.func})**`);
+    if (f.code) out.push(`   - **Code**: \`${f.code}\``);
+    out.push(`   - **Evidence**: ${f.evidence}`);
+    out.push(`   - **Action**: ${f.action}`);
+    if (f.contractCheck) out.push(`   - **Contract Check**: ${f.contractCheck}`);
+  }
+  out.push('');
+  return out;
+}
+
 export function formatRunMarkdown(run, opts = {}) {
   const isPython = Boolean(opts.isPython);
   const out = [];
@@ -155,6 +179,7 @@ export function formatStaticMarkdown(report) {
       out.push('');
     }
   }
+  out.push(...formatHostFindingsMarkdown(report.hostFindings));
   return out.join('\n');
 }
 
@@ -247,6 +272,7 @@ export function formatCudaMarkdown(report) {
     for (const u of uniqueUnc) out.push(`- ${u}`);
     out.push('');
   }
+  out.push(...formatHostFindingsMarkdown(report.hostFindings));
   if (report.ncu) {
     out.push(formatNcuMarkdown({ ...report.ncu, sourceFile: `${report.sourceFile} + ncu` }));
   }
@@ -442,6 +468,9 @@ export function formatFullReportMarkdown(report) {
   const isPython = report.language === 'python';
   for (const run of report.runs) {
     out.push(formatRunMarkdown(run, { isPython }));
+  }
+  if (!isPython && report.hostFindings?.length > 0) {
+    out.push(...formatHostFindingsMarkdown(report.hostFindings));
   }
   if (isPython && report.pythonAnalysis) {
     out.push(formatPythonMarkdown({ ...report.pythonAnalysis, sourceFile: report.sourceFile }));
