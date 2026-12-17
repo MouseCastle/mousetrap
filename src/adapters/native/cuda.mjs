@@ -563,6 +563,164 @@ export function estimateSmOccupancy({
   };
 }
 
+/**
+ * Evaluate runtime GPU launch geometry cliffs on hot kernels (>= 10% GPU time):
+ *   1. GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF: dynamic smem drops occupancy <= 25% (from >= 50%) or exceeds 48 KB default limit
+ *   2. GPU_TINY_GRID_UNDERUTILIZED: totalBlocks < floor(0.5 * numSms) when SM count is known
+ *   3. GPU_WAVE_QUANTIZATION_TAIL: 2..4 waves with a nearly-empty final wave (tailBlocks / waveCapacity <= 0.25)
+ */
+export function evaluateLaunchGeometry({
+  kernelName = '',
+  totalBlocks = null,
+  threadsPerBlock = null,
+  registers = null,
+  staticSmemBytes = 0,
+  dynamicSmemBytes = 0,
+  totalSmemBytes = null,
+  arch = 'sm_86',
+  numSms = null,
+  activeBlocksPerSm = null,
+  occupancyLimitWarps = null,
+  theoreticalOccupancyPct = null,
+  achievedOccupancyPct = null
+} = {}) {
+  const spec = resolveArchSpec(arch);
+  const effBlockDim = Number.isFinite(Number(threadsPerBlock)) && Number(threadsPerBlock) > 0
+    ? Number(threadsPerBlock)
+    : null;
+  const effStaticSmem = Math.max(0, Number(staticSmemBytes) || 0);
+  const explicitDynSmem = Math.max(0, Number(dynamicSmemBytes) || 0);
+  const effDynamicSmem = explicitDynSmem > 0
+    ? explicitDynSmem
+    : (Number(totalSmemBytes) > 0 && effStaticSmem === 0 ? Number(totalSmemBytes) : 0);
+
+  let runtimeOccupancy = null;
+  let baselineNoDynOccupancy = null;
+  const hasResourceInputs = (registers != null && Number.isFinite(Number(registers))) ||
+    effDynamicSmem > 0 || effStaticSmem > 0 || effBlockDim != null;
+
+  if (hasResourceInputs) {
+    runtimeOccupancy = estimateSmOccupancy({
+      registers: registers != null ? Number(registers) : null,
+      staticSmemBytes: effStaticSmem,
+      dynamicSmemBytes: effDynamicSmem,
+      blockDim: effBlockDim || 256,
+      arch: spec.arch
+    });
+    if (effDynamicSmem > 0) {
+      baselineNoDynOccupancy = estimateSmOccupancy({
+        registers: registers != null ? Number(registers) : null,
+        staticSmemBytes: effStaticSmem,
+        dynamicSmemBytes: 0,
+        blockDim: effBlockDim || 256,
+        arch: spec.arch
+      });
+    }
+  }
+
+  let effActiveBlocksPerSm = Number.isFinite(Number(activeBlocksPerSm)) && Number(activeBlocksPerSm) >= 1
+    ? Math.floor(Number(activeBlocksPerSm))
+    : null;
+
+  const warpsPerBlock = effBlockDim ? Math.max(1, Math.ceil(effBlockDim / 32)) : null;
+  if (effActiveBlocksPerSm == null && occupancyLimitWarps != null && warpsPerBlock) {
+    const byLim = Math.floor(Number(occupancyLimitWarps) / warpsPerBlock);
+    if (byLim >= 1) effActiveBlocksPerSm = byLim;
+  }
+  if (effActiveBlocksPerSm == null && runtimeOccupancy?.activeBlocksPerSm >= 1 && (registers != null || effDynamicSmem > 0 || effStaticSmem > 0)) {
+    effActiveBlocksPerSm = runtimeOccupancy.activeBlocksPerSm;
+  }
+  if (effActiveBlocksPerSm == null && warpsPerBlock) {
+    const occPct = theoreticalOccupancyPct ?? achievedOccupancyPct;
+    if (occPct != null && Number.isFinite(Number(occPct)) && Number(occPct) > 0) {
+      const estWarps = Math.round((Number(occPct) / 100) * spec.maxWarpsPerSm);
+      const byOcc = Math.max(1, Math.floor(estWarps / warpsPerBlock));
+      effActiveBlocksPerSm = byOcc;
+    }
+  }
+  if (effActiveBlocksPerSm == null && runtimeOccupancy?.activeBlocksPerSm >= 1) {
+    effActiveBlocksPerSm = runtimeOccupancy.activeBlocksPerSm;
+  }
+
+  const effOccPct = runtimeOccupancy?.occupancyPct ?? theoreticalOccupancyPct ?? achievedOccupancyPct ?? null;
+  const findings = [];
+  let verdict = null;
+  let action = null;
+
+  // 1. Dynamic shared memory occupancy cliff
+  const occDroppedByDynSmem = effDynamicSmem > 0 &&
+    effOccPct != null && effOccPct <= 25 &&
+    (baselineNoDynOccupancy?.occupancyPct == null || baselineNoDynOccupancy.occupancyPct >= 50);
+  const exceedsDefault48KB = effDynamicSmem > 49152;
+  if (occDroppedByDynSmem || exceedsDefault48KB) {
+    const kb = +(effDynamicSmem / 1024).toFixed(1);
+    const reasonParts = [];
+    if (occDroppedByDynSmem) {
+      reasonParts.push(`active occupancy collapsed to ${effOccPct}% (static without dynamic smem: ${baselineNoDynOccupancy?.occupancyPct ?? '?'}%)`);
+    }
+    if (exceedsDefault48KB) {
+      reasonParts.push(`exceeds default 48 KB (49152 B) per-block limit (requires cudaFuncSetAttribute opt-in and caps concurrent blocks/SM)`);
+    }
+    const msg = `Dynamic shared memory (${kb} KB = ${effDynamicSmem} B) on \`${kernelName || 'kernel'}\`: ${reasonParts.join('; ')}.`;
+    const fix = 'Shrink per-block tile/shared-memory footprint (smaller tile or FP16/BF16 staging) to restore >= 2 active blocks/SM, and verify cudaFuncSetAttribute(cudaFuncAttributeMaxDynamicSharedMemorySize) if > 48 KB is unavoidable.';
+    findings.push({ verdict: 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF', message: msg, action: fix });
+    if (!verdict) { verdict = 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF'; action = fix; }
+  }
+
+  // 2. Tiny grid underutilizing GPU SMs
+  const effNumSms = Number.isFinite(Number(numSms)) && Number(numSms) > 0 ? Math.floor(Number(numSms)) : null;
+  const effTotalBlocks = Number.isFinite(Number(totalBlocks)) && Number(totalBlocks) > 0 ? Math.floor(Number(totalBlocks)) : null;
+  let activeSmPct = null;
+  if (effNumSms && effTotalBlocks) {
+    activeSmPct = +Math.min(100, (effTotalBlocks / effNumSms) * 100).toFixed(1);
+    if (effTotalBlocks < Math.floor(0.5 * effNumSms)) {
+      const msg = `Tiny grid launch (${effTotalBlocks} blocks across ${effNumSms} SMs -> only ${activeSmPct}% of GPU SMs active) on \`${kernelName || 'kernel'}\`.`;
+      const fix = 'Split reduction/KV-sequence dimension across blocks (Split-K / FlashDecoding / Stream-K) to populate all SMs.';
+      findings.push({ verdict: 'GPU_TINY_GRID_UNDERUTILIZED', message: msg, action: fix });
+      if (!verdict) { verdict = 'GPU_TINY_GRID_UNDERUTILIZED'; action = fix; }
+    }
+  }
+
+  // 3. Wave quantization tail cliff
+  let waveCapacity = null;
+  let numWaves = null;
+  let tailBlocks = null;
+  let tailFillRatio = null;
+  let tailWastePct = null;
+  if (effNumSms && effTotalBlocks && effTotalBlocks > effNumSms && effActiveBlocksPerSm >= 1) {
+    waveCapacity = effNumSms * effActiveBlocksPerSm;
+    numWaves = Math.ceil(effTotalBlocks / waveCapacity);
+    tailBlocks = effTotalBlocks % waveCapacity;
+    tailFillRatio = tailBlocks > 0 ? +(tailBlocks / waveCapacity).toFixed(4) : 1;
+    if (numWaves <= 4 && tailBlocks > 0 && tailFillRatio <= 0.25) {
+      tailWastePct = +(((1 - tailFillRatio) / numWaves) * 100).toFixed(1);
+      const msg = `Wave quantization tail cliff on \`${kernelName || 'kernel'}\`: ${effTotalBlocks} blocks with waveCapacity=${waveCapacity} (${effNumSms} SMs x ${effActiveBlocksPerSm} blk/SM) runs ${numWaves} waves where final wave has only ${tailBlocks}/${waveCapacity} blocks (${(tailFillRatio * 100).toFixed(1)}% full -> ~${tailWastePct}% duration wasted).`;
+      const fix = 'Adjust tile size or persistent/Stream-K grid sizing to avoid a nearly-empty final wave.';
+      findings.push({ verdict: 'GPU_WAVE_QUANTIZATION_TAIL', message: msg, action: fix });
+      if (!verdict) { verdict = 'GPU_WAVE_QUANTIZATION_TAIL'; action = fix; }
+    }
+  }
+
+  return {
+    arch: spec.arch,
+    totalBlocks: effTotalBlocks,
+    threadsPerBlock: effBlockDim,
+    numSms: effNumSms,
+    activeSmPct,
+    dynamicSmemBytes: effDynamicSmem,
+    activeBlocksPerSm: effActiveBlocksPerSm,
+    waveCapacity,
+    numWaves,
+    tailBlocks,
+    tailFillRatio,
+    tailWastePct,
+    runtimeOccupancy,
+    verdict,
+    action,
+    findings
+  };
+}
+
 function classifyKernelProfile(ptx) {
   const c = ptx.compute || {};
   const m = ptx.memory || {};

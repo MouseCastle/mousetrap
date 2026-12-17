@@ -392,7 +392,9 @@ export function runAnalysis({
       const ncuReport = ncuCsvPath
         ? analyzeNcuCsvFile({
             csvPath: path.resolve(ncuCsvPath),
-            sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+            sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null,
+            gpuPreset: resolvedPreset,
+            arch: arch || resolvedPreset?.arch || null
           })
         : null;
       const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
@@ -662,7 +664,11 @@ export function runAnalysis({
     const rawText = fs.readFileSync(absSource, 'utf8');
     const parsedJson = JSON.parse(rawText.replace(/^\uFEFF/, ''));
     if (profiler === 'kineto' || (profiler === 'auto' && isKinetoTraceObject(parsedJson))) {
-      const kineto = analyzeKinetoTraceFile({ tracePath: absSource });
+      const kineto = analyzeKinetoTraceFile({
+        tracePath: absSource,
+        gpuPreset: resolvedPreset,
+        arch: arch || resolvedPreset?.arch || null
+      });
       const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, kineto });
       return emitOutputs({
         schema: 'mousetrap-ir/0.3',
@@ -718,7 +724,13 @@ export function runAnalysis({
     const lutResult = matchPythonLut(scanResult, loadedLut);
 
     if (kinetoPath || dynamoLogPath || scalenePath || pyspyPath || cprofilePath || profileCpu) {
-      const kineto = kinetoPath ? analyzeKinetoTraceFile({ tracePath: path.resolve(kinetoPath) }) : null;
+      const kineto = kinetoPath
+        ? analyzeKinetoTraceFile({
+            tracePath: path.resolve(kinetoPath),
+            gpuPreset: resolvedPreset,
+            arch: arch || resolvedPreset?.arch || null
+          })
+        : null;
       const dynamo = dynamoLogPath ? analyzeDynamoLogFile({ logPath: path.resolve(dynamoLogPath) }) : null;
       let cpuProf = null;
       if (scalenePath) {
@@ -867,7 +879,9 @@ export function runAnalysis({
     if (kind === 'ncu') {
       const ncu = analyzeNcuCsvFile({
         csvPath: absSource,
-        sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+        sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null,
+        gpuPreset: resolvedPreset,
+        arch: arch || resolvedPreset?.arch || null
       });
       const report = {
         schema: 'mousetrap-ir/0.3',
@@ -923,7 +937,9 @@ export function runAnalysis({
       ? analyzeNcuCsvFile({
           csvPath: path.resolve(ncuCsvPath),
           ptxKernels: cuRes.kernels,
-          sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+          sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null,
+          gpuPreset: resolvedPreset,
+          arch: targetArch
         })
       : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;

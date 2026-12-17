@@ -342,7 +342,27 @@ export function diagnosePython({
       });
     }
 
-    if (kineto.hotLocations.length === 0) {
+    if (Array.isArray(kineto.launchGeometryFindings) && kineto.launchGeometryFindings.length > 0) {
+      for (const lg of kineto.launchGeometryFindings) {
+        priorities.push({
+          verdict: lg.verdict,
+          confidence: 'profiler-confirmed',
+          source: 'kineto',
+          target: lg.line > 0 ? `${lg.basename}:${lg.line} (${lg.kernelName})` : lg.kernelName,
+          file: lg.file,
+          line: lg.line || 0,
+          func: lg.func,
+          kernelName: lg.kernelName,
+          wallSharePct: lg.gpuSharePct,
+          gpuKernelUs: lg.totalUs,
+          launchGeometry: lg.launchGeometry,
+          evidence: lg.evidence,
+          action: lg.action
+        });
+      }
+    }
+
+    if (kineto.hotLocations.length === 0 && (!kineto.launchGeometryFindings || kineto.launchGeometryFindings.length === 0)) {
       uncertainty.push('Kineto trace contained no `python_function` stack frames; re-capture with `torch.profiler.profile(..., with_stack=True)` to pinpoint exact Python `file:line` sites.');
     }
   }
@@ -612,7 +632,8 @@ export function diagnosePython({
 
   // Prefer concrete callee data-layout verdicts (`PY_RUNTIME_NON_CONTIGUOUS_VIEW`,
   // `PY_TENSORCORE_MISALIGNED_SHAPE`) over an enclosing `<module>`/driver loop's generic
-  // `PY_INTERPRETER_LOOP_BOUND` without disturbing normal wall-share ranking for other verdicts.
+  // `PY_INTERPRETER_LOOP_BOUND`, and prefer actionable GPU launch-geometry cliffs over generic
+  // `PY_NATIVE_KERNEL_HANDOFF`.
   if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {
     const layoutIdx = priorities.findIndex(p =>
       p.verdict === 'PY_RUNTIME_NON_CONTIGUOUS_VIEW' || p.verdict === 'PY_TENSORCORE_MISALIGNED_SHAPE'
@@ -620,6 +641,17 @@ export function diagnosePython({
     if (layoutIdx > 0) {
       const [layoutItem] = priorities.splice(layoutIdx, 1);
       priorities.unshift(layoutItem);
+    }
+  }
+  if (priorities.length > 1 && priorities[0]?.verdict === 'PY_NATIVE_KERNEL_HANDOFF') {
+    const lgIdx = priorities.findIndex(p =>
+      p.verdict === 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF' ||
+      p.verdict === 'GPU_TINY_GRID_UNDERUTILIZED' ||
+      p.verdict === 'GPU_WAVE_QUANTIZATION_TAIL'
+    );
+    if (lgIdx > 0) {
+      const [lgItem] = priorities.splice(lgIdx, 1);
+      priorities.unshift(lgItem);
     }
   }
 

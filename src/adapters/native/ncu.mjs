@@ -6,7 +6,17 @@
  * mechanical GPU bottleneck verdicts, with optional PTX static-fact fusion.
  */
 import fs from 'node:fs';
-import { demangleCudaSymbolShort } from './cuda.mjs';
+import { demangleCudaSymbolShort, evaluateLaunchGeometry } from './cuda.mjs';
+
+function parseDim3Total(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.floor(raw);
+  const s = String(raw).trim();
+  if (!s) return null;
+  const nums = (s.match(/\d+/g) || []).map(Number).filter(n => Number.isFinite(n) && n > 0);
+  if (nums.length === 0) return null;
+  return nums.reduce((a, b) => a * b, 1);
+}
 
 export function parseCsvRows(text) {
   const rows = [];
@@ -89,8 +99,12 @@ const METRIC_MAP = [
   { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i },
   { key: 'occupancyLimitWarps',   re: /^launch__occupancy_limit_warps$/i },
   { key: 'registersPerThread',    re: /^(?:launch__registers_per_thread|registers per thread)$/i },
-  { key: 'sharedMemBytes',        re: /^(?:dynamic shared memory per block|static shared memory per block|launch__shared_mem_per_block_(?:static|dynamic))$/i, isBytes: true, additive: true },
+  { key: 'dynamicSmemBytes',      re: /^(?:dynamic shared memory per block|launch__shared_mem_per_block_dynamic)$/i, isBytes: true, additiveSmem: true },
+  { key: 'staticSmemBytes',       re: /^(?:static shared memory per block|launch__shared_mem_per_block_static)$/i, isBytes: true, additiveSmem: true },
   { key: 'sharedMemBytes',        re: /^launch__shared_mem_per_block(?:_allocated)?$/i, isBytes: true },
+  { key: 'blockSizeMetric',       re: /^launch__block_size$/i },
+  { key: 'gridSizeMetric',        re: /^launch__grid_size$/i },
+  { key: 'numSms',                re: /^(?:device__attribute_multiprocessor_count|multiprocessor count)$/i },
   { key: 'stallLongScoreboard',   re: /^smsp__average_warps_issue_stalled_long_scoreboard_per_issue_active\.ratio$/i },
   { key: 'stallShortScoreboard',  re: /^smsp__average_warps_issue_stalled_short_scoreboard_per_issue_active\.ratio$/i },
   { key: 'stallBarrier',          re: /^smsp__average_warps_issue_stalled_barrier_per_issue_active\.ratio$/i },
@@ -142,7 +156,12 @@ function emptyRec(kernelName, id) {
     theoreticalOccupancyPct: null,
     occupancyLimitWarps: null,
     registersPerThread: null,
+    staticSmemBytes: 0,
+    dynamicSmemBytes: 0,
     sharedMemBytes: 0,
+    blockSizeMetric: null,
+    gridSizeMetric: null,
+    numSms: null,
     stallLongScoreboard: null,
     stallShortScoreboard: null,
     stallBarrier: null,
@@ -220,6 +239,33 @@ export function classifyNcuKernel(rec, opts = {}) {
     findings.push(`Warp stall dominated by barrier (${topStall.value}); check thread-block load imbalance or double-buffer with cp.async/mbarrier.`);
   }
 
+  const totalBlocks = parseDim3Total(rec.gridSizeMetric ?? rec.gridSize);
+  const threadsPerBlock = parseDim3Total(rec.blockSizeMetric ?? rec.blockSize);
+  const resolvedNumSms = rec.numSms ?? opts.numSms ?? opts.gpuPreset?.numSms ?? null;
+  const archHint = opts.arch || opts.gpuPreset?.arch || rec.staticPtx?.arch || 'sm_86';
+  const isHotKernel = (opts.totalDurationUs > 0 && rec.durationUs != null)
+    ? ((rec.durationUs / opts.totalDurationUs) >= 0.10)
+    : true;
+  let launchGeometry = null;
+  if (isHotKernel && (totalBlocks != null || rec.dynamicSmemBytes > 0)) {
+    launchGeometry = evaluateLaunchGeometry({
+      kernelName: rec.shortName || rec.kernelName,
+      totalBlocks,
+      threadsPerBlock,
+      registers: rec.registersPerThread ?? rec.staticPtx?.registers ?? null,
+      staticSmemBytes: rec.staticSmemBytes || 0,
+      dynamicSmemBytes: rec.dynamicSmemBytes || 0,
+      arch: archHint,
+      numSms: resolvedNumSms,
+      occupancyLimitWarps: rec.occupancyLimitWarps,
+      theoreticalOccupancyPct: rec.theoreticalOccupancyPct,
+      achievedOccupancyPct: rec.achievedOccupancyPct
+    });
+    if (launchGeometry.findings.length > 0) {
+      for (const f of launchGeometry.findings) findings.push(f.message);
+    }
+  }
+
   let verdict = 'NCU_BALANCED_OK';
   let action = 'Inspect next hotter kernel on the critical path.';
   if (isUncoalesced) {
@@ -234,6 +280,13 @@ export function classifyNcuKernel(rec, opts = {}) {
   } else if ((tc != null && tc >= 55) || (sm != null && sm >= 65 && topStall?.reason === 'math_pipe_throttle')) {
     verdict = 'NCU_TENSOR_COMPUTE_BOUND';
     action = 'Compute/Tensor pipe saturated: move to lower precision (FP8/FP4 MMA), reduce redundant FLOPs, or keep MMA pipeline fed with async copy.';
+  } else if (sm == null && dram == null) {
+    verdict = 'NCU_SCHEMA_INCOMPLETE';
+    action = 'Core SM/DRAM throughput columns were missing or unrecognized; re-capture with `ncu --csv --page raw` (or `--set full`) so roofline bottlenecks can be classified.';
+    findings.push('Core SM/DRAM throughput metrics were missing from NCU CSV; refusing false-positive NCU_BALANCED_OK.');
+  } else if (launchGeometry?.verdict) {
+    verdict = launchGeometry.verdict;
+    action = launchGeometry.action;
   } else if (topStall?.reason === 'barrier') {
     verdict = 'NCU_BARRIER_STALL';
     action = 'Reduce __syncthreads() frequency, balance work across warps, or overlap producer/consumer warps with asynchronous barriers.';
@@ -243,16 +296,15 @@ export function classifyNcuKernel(rec, opts = {}) {
   } else if (occ != null && occ < 30 && (sm == null || sm < 40) && (dram == null || dram < 40)) {
     verdict = 'NCU_LOW_UTIL_OCCUPANCY';
     action = 'Low SM & DRAM utilization with low achieved occupancy; check grid size (wave quantization), register cap (__launch_bounds__), or dynamic smem footprint.';
-  } else if (sm == null && dram == null) {
-    verdict = 'NCU_SCHEMA_INCOMPLETE';
-    action = 'Core SM/DRAM throughput columns were missing or unrecognized; re-capture with `ncu --csv --page raw` (or `--set full`) so roofline bottlenecks can be classified.';
-    findings.push('Core SM/DRAM throughput metrics were missing from NCU CSV; refusing false-positive NCU_BALANCED_OK.');
   }
 
   return {
     ...rec,
+    totalBlocks,
+    threadsPerBlock,
     excessiveSectorsPct,
     isNarrowDtype,
+    ...(launchGeometry ? { launchGeometry } : {}),
     stalls,
     topStall,
     verdict,
@@ -261,7 +313,7 @@ export function classifyNcuKernel(rec, opts = {}) {
   };
 }
 
-export function parseNcuCsvDetailed(csvText) {
+export function parseNcuCsvDetailed(csvText, opts = {}) {
   const rows = parseCsvRows(csvText);
   // Skip ncu preamble lines (`==PROF== ...`) until header row
   const hdrIdx = rows.findIndex(r =>
@@ -296,11 +348,16 @@ export function parseNcuCsvDetailed(csvText) {
       rec.durationUs = durationToUs(val, unit);
     } else if (spec.isBytes) {
       const bytes = bytesFromUnit(val, unit);
-      if (spec.key === 'sharedMemBytes') {
+      if (spec.key === 'sharedMemBytes' || spec.additiveSmem) {
         let tr = smemTrack.get(rec);
         if (!tr) { tr = { alloc: null, parts: 0 }; smemTrack.set(rec, tr); }
-        if (spec.additive) tr.parts += bytes;
-        else tr.alloc = bytes;
+        if (spec.additiveSmem) {
+          rec[spec.key] = (rec[spec.key] || 0) + bytes;
+          tr.parts += bytes;
+          matchedFieldsSet.add('sharedMemBytes');
+        } else {
+          tr.alloc = bytes;
+        }
         rec.sharedMemBytes = tr.alloc != null ? tr.alloc : tr.parts;
       } else {
         rec[spec.key] = bytes;
@@ -378,8 +435,10 @@ export function parseNcuCsvDetailed(csvText) {
     }
   }
 
-  const kernels = [...byKey.values()]
-    .map(classifyNcuKernel)
+  const rawRecs = [...byKey.values()];
+  const totalDurationUs = rawRecs.reduce((acc, r) => acc + (r.durationUs || 0), 0);
+  const kernels = rawRecs
+    .map(r => classifyNcuKernel(r, { ...opts, totalDurationUs }))
     .sort((a, b) => (b.durationUs || 0) - (a.durationUs || 0));
 
   const missingCoreFields = [];
@@ -421,8 +480,8 @@ export function parseNcuCsvDetailed(csvText) {
   return { kernels, schemaHealth };
 }
 
-export function parseNcuCsv(csvText) {
-  return parseNcuCsvDetailed(csvText).kernels;
+export function parseNcuCsv(csvText, opts = {}) {
+  return parseNcuCsvDetailed(csvText, opts).kernels;
 }
 
 export function isNcuSourceCsv(csvText) {
@@ -521,13 +580,14 @@ export function parseNcuSourceCsv(csvText) {
   return { ok: true, profiler: 'ncu-source', uncoalescedLines, schemaHealth };
 }
 
-export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
+export function fusePtxAndNcu(ptxKernels = [], ncuKernels = [], opts = {}) {
   const byShort = new Map();
   for (const pk of ptxKernels) {
     const base = (pk.shortName || pk.kernelName || '').replace(/<.*>$/, '');
     if (!byShort.has(base)) byShort.set(base, pk);
     byShort.set(pk.kernelName, pk);
   }
+  const totalDurationUs = ncuKernels.reduce((acc, k) => acc + (k.durationUs || 0), 0);
   return ncuKernels.map(nk => {
     const base = (nk.shortName || nk.kernelName || '').replace(/<.*>$/, '');
     const matched = byShort.get(nk.kernelName) || byShort.get(base) || null;
@@ -536,21 +596,23 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
       ...nk,
       staticPtx: {
         kernelProfile: matched.kernelProfile,
+        arch: matched.arch || null,
         registers: matched.registers,
         spillStores: matched.spillStores,
         spillLoads: matched.spillLoads,
         limitingFactor: matched.limitingFactor,
         runtimeStride: matched.runtimeStride || null,
+        ptxRisk: matched.ptxRisk || null,
         compute: matched.compute,
         memory: matched.memory,
         syncControl: matched.syncControl
       }
     };
-    return classifyNcuKernel(fused);
+    return classifyNcuKernel(fused, { ...opts, totalDurationUs });
   });
 }
 
-export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = null }) {
+export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = null, gpuPreset = null, arch = null, numSms = null }) {
   const csvText = fs.readFileSync(csvPath, 'utf8');
   const hasKernelHeader = /kernel name/i.test(csvText) && (/metric name/i.test(csvText) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|l1tex__|block size/i.test(csvText));
   const hasInlineSourcePage = isNcuSourceCsv(csvText);
@@ -583,8 +645,8 @@ export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = nu
     };
   }
 
-  const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText);
-  let kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed) : parsed;
+  const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText, { gpuPreset, arch, numSms });
+  let kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed, { gpuPreset, arch, numSms }) : parsed;
   const uncoalescedLines = sourcePage?.uncoalescedLines || [];
   if (uncoalescedLines.length > 0 && kernels.length > 0) {
     kernels = kernels.map((k, idx) => {

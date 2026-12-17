@@ -11,7 +11,23 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { demangleCudaSymbolShort } from '../native/cuda.mjs';
+import { demangleCudaSymbolShort, evaluateLaunchGeometry } from '../native/cuda.mjs';
+
+function parseKinetoDim3(raw) {
+  if (Array.isArray(raw)) {
+    const nums = raw.map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length === 0) return null;
+    return { dims: nums, total: nums.reduce((a, b) => a * b, 1) };
+  }
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return { dims: [raw], total: Math.floor(raw) };
+  }
+  if (typeof raw === 'string') {
+    const nums = (raw.match(/\d+/g) || []).map(Number).filter(n => Number.isFinite(n) && n > 0);
+    if (nums.length > 0) return { dims: nums, total: nums.reduce((a, b) => a * b, 1) };
+  }
+  return null;
+}
 
 export function normalizePyFilePath(rawPath) {
   return String(rawPath || '').replace(/\\/g, '/').trim();
@@ -88,7 +104,7 @@ export function isKinetoTraceObject(obj) {
   return sample.some(e => e && typeof e === 'object' && typeof e.ph === 'string' && typeof e.cat === 'string');
 }
 
-export function parseKinetoTrace(rawJsonOrObj) {
+export function parseKinetoTrace(rawJsonOrObj, opts = {}) {
   const data = typeof rawJsonOrObj === 'string'
     ? JSON.parse(rawJsonOrObj.replace(/^\uFEFF/, ''))
     : rawJsonOrObj;
@@ -134,7 +150,26 @@ export function parseKinetoTrace(rawJsonOrObj) {
       pyFramesByTid.get(tid).push(frame);
     } else if (cat === 'kernel') {
       const shortName = demangleCudaSymbolShort(name.split('(')[0].replace(/^void\s+/, '').trim());
-      const rec = { name, shortName, ts, dur, endTs, corr };
+      const gridParsed = parseKinetoDim3(args.grid);
+      const blockParsed = parseKinetoDim3(args.block);
+      const rawSmem = args['shared memory'] ?? args.shared_memory ?? args.sharedMemory ?? null;
+      const sharedMemoryBytes = rawSmem != null && Number.isFinite(Number(rawSmem)) ? Math.max(0, Number(rawSmem)) : null;
+      const rawRegs = args['registers per thread'] ?? args.registers_per_thread ?? args.registersPerThread ?? null;
+      const registersPerThread = rawRegs != null && Number.isFinite(Number(rawRegs)) ? Math.max(0, Number(rawRegs)) : null;
+      const rec = {
+        name,
+        shortName,
+        ts,
+        dur,
+        endTs,
+        corr,
+        grid: gridParsed?.dims || null,
+        totalBlocks: gridParsed?.total || null,
+        block: blockParsed?.dims || null,
+        threadsPerBlock: blockParsed?.total || null,
+        sharedMemoryBytes,
+        registersPerThread
+      };
       gpuKernels.push(rec);
       if (corr != null) {
         let g = gpuByCorr.get(corr);
@@ -442,18 +477,109 @@ export function parseKinetoTrace(rawJsonOrObj) {
   const totalPageableMemcpyUs = +gpuMemcpys.filter(m => m.isPageable).reduce((a, m) => a + m.dur, 0).toFixed(2);
   const avgKernelUs = gpuKernels.length > 0 ? +(totalGpuKernelUs / gpuKernels.length).toFixed(2) : null;
 
-  // Top GPU kernels globally
+  // Top GPU kernels globally + runtime launch geometry evaluation on hot kernels (>= 10% GPU time)
+  const corrToFrame = new Map();
+  for (const rt of cudaRuntime) {
+    if (rt.corr == null) continue;
+    const frames = pyFramesByTid.get(rt.tid);
+    const frame = findEnclosingPyFrame(frames, rt.ts);
+    if (frame && !corrToFrame.has(rt.corr)) corrToFrame.set(rt.corr, frame);
+  }
+
+  const archHint = opts.arch || opts.gpuPreset?.arch || 'sm_86';
+  const numSmsHint = opts.numSms ?? opts.gpuPreset?.numSms ?? null;
   const kernelAgg = new Map();
   for (const k of gpuKernels) {
     let rec = kernelAgg.get(k.shortName);
-    if (!rec) { rec = { name: k.name, shortName: k.shortName, count: 0, totalUs: 0 }; kernelAgg.set(k.shortName, rec); }
+    if (!rec) {
+      rec = {
+        name: k.name,
+        shortName: k.shortName,
+        count: 0,
+        totalUs: 0,
+        grid: k.grid,
+        totalBlocks: k.totalBlocks,
+        block: k.block,
+        threadsPerBlock: k.threadsPerBlock,
+        sharedMemoryBytes: k.sharedMemoryBytes,
+        registersPerThread: k.registersPerThread,
+        frame: k.corr != null ? (corrToFrame.get(k.corr) || null) : null
+      };
+      kernelAgg.set(k.shortName, rec);
+    }
     rec.count += 1;
     rec.totalUs += k.dur;
+    if (k.totalBlocks != null && (rec.totalBlocks == null || k.totalBlocks < rec.totalBlocks)) {
+      rec.grid = k.grid;
+      rec.totalBlocks = k.totalBlocks;
+    }
+    if (k.threadsPerBlock != null && rec.threadsPerBlock == null) {
+      rec.block = k.block;
+      rec.threadsPerBlock = k.threadsPerBlock;
+    }
+    if (k.sharedMemoryBytes != null && (rec.sharedMemoryBytes == null || k.sharedMemoryBytes > rec.sharedMemoryBytes)) {
+      rec.sharedMemoryBytes = k.sharedMemoryBytes;
+    }
+    if (k.registersPerThread != null && (rec.registersPerThread == null || k.registersPerThread > rec.registersPerThread)) {
+      rec.registersPerThread = k.registersPerThread;
+    }
+    if (!rec.frame && k.corr != null && corrToFrame.has(k.corr)) {
+      rec.frame = corrToFrame.get(k.corr);
+    }
   }
+  const launchGeometryFindings = [];
   const topKernels = [...kernelAgg.values()]
-    .map(k => ({ ...k, totalUs: +k.totalUs.toFixed(2), avgUs: +(k.totalUs / k.count).toFixed(2) }))
     .sort((a, b) => b.totalUs - a.totalUs)
-    .slice(0, 12);
+    .slice(0, 12)
+    .map(k => {
+      const totalUs = +k.totalUs.toFixed(2);
+      const avgUs = +(k.totalUs / k.count).toFixed(2);
+      const gpuSharePct = totalGpuKernelUs > 0 ? +((k.totalUs / totalGpuKernelUs) * 100).toFixed(1) : 100;
+      const hasGeom = k.totalBlocks != null || k.threadsPerBlock != null || k.sharedMemoryBytes != null || k.registersPerThread != null;
+      let launchGeometry = null;
+      if (hasGeom && gpuSharePct >= 10) {
+        launchGeometry = evaluateLaunchGeometry({
+          kernelName: k.shortName,
+          totalBlocks: k.totalBlocks,
+          threadsPerBlock: k.threadsPerBlock,
+          registers: k.registersPerThread,
+          dynamicSmemBytes: k.sharedMemoryBytes || 0,
+          arch: archHint,
+          numSms: numSmsHint
+        });
+        if (launchGeometry.verdict) {
+          for (const f of launchGeometry.findings) {
+            launchGeometryFindings.push({
+              verdict: f.verdict,
+              kernelName: k.shortName,
+              gpuSharePct,
+              totalUs,
+              file: k.frame?.file || null,
+              basename: k.frame?.basename || k.shortName,
+              line: k.frame?.line || 0,
+              func: k.frame?.func || k.shortName,
+              evidence: f.message,
+              action: f.action,
+              launchGeometry
+            });
+          }
+        }
+      }
+      return {
+        name: k.name,
+        shortName: k.shortName,
+        count: k.count,
+        totalUs,
+        avgUs,
+        gpuSharePct,
+        ...(k.grid ? { grid: k.grid, totalBlocks: k.totalBlocks } : {}),
+        ...(k.block ? { block: k.block, threadsPerBlock: k.threadsPerBlock } : {}),
+        ...(k.sharedMemoryBytes != null ? { sharedMemoryBytes: k.sharedMemoryBytes } : {}),
+        ...(k.registersPerThread != null ? { registersPerThread: k.registersPerThread } : {}),
+        ...(launchGeometry?.runtimeOccupancy ? { runtimeOccupancy: launchGeometry.runtimeOccupancy } : {}),
+        ...(launchGeometry ? { launchGeometry } : {})
+      };
+    });
 
   // Format hot Python locations ranked by wall/critical impact
   const denomUs = traceWallUs > 0 ? traceWallUs : Math.max(1, totalGpuKernelUs + totalSyncUs + totalLaunchUs);
@@ -546,11 +672,12 @@ export function parseKinetoTrace(rawJsonOrObj) {
       nativeKernelSharePct: traceWallUs > 0 ? +((gpuBusyUs / traceWallUs) * 100).toFixed(1) : 0
     },
     topKernels,
-    hotLocations
+    hotLocations,
+    ...(launchGeometryFindings.length > 0 ? { launchGeometryFindings } : {})
   };
 }
 
-export function analyzeKinetoTraceFile({ tracePath }) {
+export function analyzeKinetoTraceFile({ tracePath, gpuPreset = null, arch = null, numSms = null }) {
   const raw = fs.readFileSync(path.resolve(tracePath), 'utf8');
-  return parseKinetoTrace(raw);
+  return parseKinetoTrace(raw, { gpuPreset, arch, numSms });
 }

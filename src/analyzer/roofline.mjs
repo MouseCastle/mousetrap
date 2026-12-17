@@ -22,11 +22,12 @@ export const DEFAULT_CEILINGS = {
 };
 
 export const GPU_PRESETS = {
-  l4:      { id: 'l4',      name: 'NVIDIA L4',        arch: 'sm_89',  vramGBs: 300,  nvlinkGBs: null, pcieGBs: 24, simtFp32Tflops: 30.3, tensorFp16Tflops: 121 },
-  rtx4090: { id: 'rtx4090', name: 'NVIDIA RTX 4090',  arch: 'sm_89',  vramGBs: 1008, nvlinkGBs: null, pcieGBs: 26, simtFp32Tflops: 82.6, tensorFp16Tflops: 165 },
-  a100:    { id: 'a100',    name: 'NVIDIA A100 SXM',  arch: 'sm_80',  vramGBs: 2039, nvlinkGBs: 300,  pcieGBs: 26, simtFp32Tflops: 19.5, tensorFp16Tflops: 312 },
-  h100:    { id: 'h100',    name: 'NVIDIA H100 SXM',  arch: 'sm_90',  vramGBs: 3350, nvlinkGBs: 450,  pcieGBs: 52, simtFp32Tflops: 67.0, tensorFp16Tflops: 989 },
-  b200:    { id: 'b200',    name: 'NVIDIA B200 SXM',  arch: 'sm_100', vramGBs: 8000, nvlinkGBs: 900,  pcieGBs: 52, simtFp32Tflops: 80.0, tensorFp16Tflops: 2250 }
+  l4:       { id: 'l4',       name: 'NVIDIA L4',         arch: 'sm_89',  numSms: 58,  l2CacheMB: 48, vramGBs: 300,  nvlinkGBs: null, pcieGBs: 24, simtFp32Tflops: 30.3, tensorFp16Tflops: 121 },
+  rtx4090:  { id: 'rtx4090',  name: 'NVIDIA RTX 4090',   arch: 'sm_89',  numSms: 128, l2CacheMB: 72, vramGBs: 1008, nvlinkGBs: null, pcieGBs: 26, simtFp32Tflops: 82.6, tensorFp16Tflops: 165 },
+  a100:     { id: 'a100',     name: 'NVIDIA A100 SXM',   arch: 'sm_80',  numSms: 108, l2CacheMB: 40, vramGBs: 2039, nvlinkGBs: 300,  pcieGBs: 26, simtFp32Tflops: 19.5, tensorFp16Tflops: 312 },
+  h100:     { id: 'h100',     name: 'NVIDIA H100 SXM',   arch: 'sm_90',  numSms: 132, l2CacheMB: 50, vramGBs: 3350, nvlinkGBs: 450,  pcieGBs: 52, simtFp32Tflops: 67.0, tensorFp16Tflops: 989 },
+  h100pcie: { id: 'h100pcie', name: 'NVIDIA H100 PCIe',  arch: 'sm_90',  numSms: 114, l2CacheMB: 50, vramGBs: 2000, nvlinkGBs: null, pcieGBs: 52, simtFp32Tflops: 51.0, tensorFp16Tflops: 756 },
+  b200:     { id: 'b200',     name: 'NVIDIA B200 SXM',   arch: 'sm_100', numSms: 148, l2CacheMB: 96, vramGBs: 8000, nvlinkGBs: 900,  pcieGBs: 52, simtFp32Tflops: 80.0, tensorFp16Tflops: 2250 }
 };
 
 export function resolveGpuPreset(presetName) {

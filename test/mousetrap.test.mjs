@@ -2942,6 +2942,86 @@ try {
     assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'RUNTIME_STRIDE_DEPENDENT');
   });
 
+  // 40. v0.6.0 Runtime Launch Geometry & Wave Quantization Cliff Detector (Kineto & NCU)
+  test('40. Kineto & NCU runtime launch geometry cliffs (dynamic smem, tiny grid, wave tail)', () => {
+    const h100 = resolveGpuPreset('h100');
+    assert.equal(h100.numSms, 132);
+    assert.equal(h100.l2CacheMB, 50);
+    const h100pcie = resolveGpuPreset('h100pcie');
+    assert.equal(h100pcie.numSms, 114);
+    assert.equal(h100pcie.vramGBs, 2000);
+    assert.equal(h100pcie.tensorFp16Tflops, 756);
+
+    // A. Kineto: 96 KB dynamic shared memory -> GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF
+    const smemTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/attn.py(42): flash_fwd', ts: 0, dur: 900, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 10, dur: 12, tid: 1, args: { correlation: 101 } },
+        {
+          ph: 'X', cat: 'kernel', name: 'void flash_attn_fwd_fp16(half*)', ts: 25, dur: 850, tid: 7,
+          args: { correlation: 101, grid: [264, 1, 1], block: [256, 1, 1], 'shared memory': 98304, 'registers per thread': 32 }
+        }
+      ]
+    };
+    const kSmem = parseKinetoTrace(smemTrace, { gpuPreset: h100 });
+    assert.equal(kSmem.topKernels[0].totalBlocks, 264);
+    assert.equal(kSmem.topKernels[0].threadsPerBlock, 256);
+    assert.ok(kSmem.topKernels[0].runtimeOccupancy.occupancyPct <= 25,
+      `96 KB dynamic smem on H100 with 256 threads must cap occupancy <= 25%, got ${kSmem.topKernels[0].runtimeOccupancy.occupancyPct}%`);
+    assert.equal(kSmem.topKernels[0].launchGeometry.verdict, 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF');
+    const smemDiag = diagnosePython({ kineto: kSmem });
+    assert.equal(smemDiag.verdict, 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF');
+
+    // B. Kineto: tiny grid [16, 1, 1] on 132-SM H100 -> GPU_TINY_GRID_UNDERUTILIZED
+    const tinyTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/decode.py(88): decode_step', ts: 0, dur: 600, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 5, dur: 8, tid: 1, args: { correlation: 202 } },
+        {
+          ph: 'X', cat: 'kernel', name: 'void paged_decode_kv_kernel(half*)', ts: 15, dur: 560, tid: 7,
+          args: { correlation: 202, grid: [16, 1, 1], block: [256, 1, 1], 'shared memory': 4096, 'registers per thread': 32 }
+        }
+      ]
+    };
+    const kTiny = parseKinetoTrace(tinyTrace, { gpuPreset: h100 });
+    assert.equal(kTiny.topKernels[0].launchGeometry.verdict, 'GPU_TINY_GRID_UNDERUTILIZED');
+    assert.ok(kTiny.topKernels[0].launchGeometry.activeSmPct < 15);
+    assert.match(kTiny.topKernels[0].launchGeometry.action, /Split-K|FlashDecoding|Stream-K/);
+
+    // C. Kineto & NCU: grid=[133, 1, 1] with 1 block/SM on 132-SM H100 -> GPU_WAVE_QUANTIZATION_TAIL
+    const tailTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/gemm.py(19): run_gemm', ts: 0, dur: 800, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 5, dur: 8, tid: 1, args: { correlation: 303 } },
+        {
+          ph: 'X', cat: 'kernel', name: 'void custom_gemm_kernel(half*)', ts: 15, dur: 760, tid: 7,
+          args: { correlation: 303, grid: [133, 1, 1], block: [256, 1, 1], 'shared memory': 8192, 'registers per thread': 255 }
+        }
+      ]
+    };
+    const kTail = parseKinetoTrace(tailTrace, { gpuPreset: h100 });
+    assert.equal(kTail.topKernels[0].launchGeometry.activeBlocksPerSm, 1);
+    assert.equal(kTail.topKernels[0].launchGeometry.waveCapacity, 132);
+    assert.equal(kTail.topKernels[0].launchGeometry.numWaves, 2);
+    assert.equal(kTail.topKernels[0].launchGeometry.tailBlocks, 1);
+    assert.equal(kTail.topKernels[0].launchGeometry.verdict, 'GPU_WAVE_QUANTIZATION_TAIL');
+
+    const ncuTailCsv = [
+      '"ID","Kernel Name","Block Size","Grid Size","Metric Name","Metric Unit","Metric Value"',
+      '"0","void custom_gemm_kernel(half*)","(256, 1, 1)","(133, 1, 1)","gpu__time_duration.sum","us","420.0"',
+      '"0","void custom_gemm_kernel(half*)","(256, 1, 1)","(133, 1, 1)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","42.0"',
+      '"0","void custom_gemm_kernel(half*)","(256, 1, 1)","(133, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","38.0"',
+      '"0","void custom_gemm_kernel(half*)","(256, 1, 1)","(133, 1, 1)","launch__registers_per_thread","","255"',
+      '"0","void custom_gemm_kernel(half*)","(256, 1, 1)","(133, 1, 1)","device__attribute_multiprocessor_count","","132"'
+    ].join('\n');
+    const ncuTail = parseNcuCsvDetailed(ncuTailCsv, { arch: 'sm_90' });
+    assert.equal(ncuTail.schemaHealth.status, 'ok');
+    assert.equal(ncuTail.kernels[0].totalBlocks, 133);
+    assert.equal(ncuTail.kernels[0].launchGeometry.waveCapacity, 132);
+    assert.equal(ncuTail.kernels[0].launchGeometry.verdict, 'GPU_WAVE_QUANTIZATION_TAIL');
+    assert.equal(ncuTail.kernels[0].verdict, 'GPU_WAVE_QUANTIZATION_TAIL');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });
