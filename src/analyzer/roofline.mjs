@@ -344,18 +344,21 @@ export function classifyStage({
   }
 
   // 6b. SIMD_VERSIONED_SCALAR_FALLBACK_RISK (compiler emitted dual vector+scalar loop versioning,
-  //     and runtime stage either ran below minTripCount or severely underperformed peak BW/FLOP/s)
+  //     and runtime stage either ran below minTripCount or severely underperformed peak BW/FLOP/s).
+  //     Do NOT false-trigger on explicit AoS cache-line waste (memUtilPct < 50 -> MEMORY_BW_BOUND)
+  //     or on GCC 13 `-O3` `__restrict` scalar `n % VF` tail-remainder epilogues when not below minTripCount.
   const vecVer = facts?.vecVersioning || asm?.vecVersioning || null;
-  if (vectorized && vecVer?.versioned) {
+  if (vectorized && vecVer?.versioned && mem.memUtilPct >= 50) {
     const minTrip = vecVer.minTripCount || (lanes * 2);
     const workItems = stage.workItemsPerCall ?? stage.workItems ?? runWorkItems ?? null;
     const belowMinTrip = workItems != null && workItems > 0 && workItems < minTrip;
+    const isRestrictTailOnly = Boolean(facts?.hasRestrict) && !belowMinTrip;
     const lowBw = effectiveGBs != null && effectiveGBs < 0.25 * domainPeak;
     const achievedGflops = (flopsPerIter != null && flopsPerIter > 0 && bwTimeUs > 0)
       ? (flopsPerIter / (bwTimeUs * 1000))
       : null;
     const lowFlops = achievedGflops == null || achievedGflops < 2.0;
-    if (belowMinTrip || (lowBw && lowFlops)) {
+    if (belowMinTrip || (!isRestrictTailOnly && lowBw && lowFlops)) {
       return {
         verdict: 'SIMD_VERSIONED_SCALAR_FALLBACK_RISK',
         severity: 'high',

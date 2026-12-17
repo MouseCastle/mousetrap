@@ -491,10 +491,15 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         const cls = classifyLineage(combinedNodes);
         const endsInProtectedRetention = retentionProtected &&
           stepTaggedNodes.some(n => n.retentionProtected);
-        if (cls && !(endsInProtectedRetention && (cls.pattern === 'CHAIN_REDUNDANT_COPY' || cls.pattern === 'CHAIN_CROSS_BOUNDARY_COPY'))) {
+        const isRetentionExemptPattern = cls && (
+          cls.pattern === 'CHAIN_REDUNDANT_COPY' ||
+          cls.pattern === 'CHAIN_CROSS_BOUNDARY_COPY' ||
+          cls.pattern === 'CHAIN_DOMAIN_PINGPONG'
+        );
+        if (cls && !(endsInProtectedRetention && isRetentionExemptPattern)) {
           const startLine = combinedNodes[0].line;
           const endLine = combinedNodes[combinedNodes.length - 1].line;
-          const key = `${fn.qualname}::${cls.pattern}::${startLine}`;
+          const key = `${fn.qualname}::${cls.pattern}::${startLine}-${endLine}`;
           if (!seenChainKey.has(key)) {
             seenChainKey.add(key);
             const safety = evaluateStaticChainSafety(df, combinedNodes, [...rootVars], boundaryEscapes);

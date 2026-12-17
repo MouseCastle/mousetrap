@@ -352,7 +352,7 @@ export function diagnosePython({
   const fnSpans = scanResult?.functions || [];
   const profilersUsed = [];
 
-  const findLutForLocation = (line, func, events = []) => {
+  const findLutForLocation = (line, func, events = [], siblingExactLines = null) => {
     const exact = candidates.filter(c => c.line === line);
     if (exact.length > 0) return exact;
     const fn = fnSpans.find(f =>
@@ -360,7 +360,11 @@ export function diagnosePython({
       line >= f.startLine && line <= f.endLine
     );
     if (!fn) return [];
-    const inFn = candidates.filter(c => c.line >= fn.startLine && c.line <= fn.endLine);
+    let inFn = candidates.filter(c => c.line >= fn.startLine && c.line <= fn.endLine);
+    // Avoid duplicating a specific child line's LUT hit onto unrelated sibling lines in the same function
+    if (siblingExactLines && siblingExactLines.size > 0) {
+      inFn = inFn.filter(c => !siblingExactLines.has(c.line));
+    }
     if (events.length > 0) {
       const evSet = new Set(events);
       const evMatched = inFn.filter(c => (c.confirmedBy || []).some(k => [...evSet].some(ev => ev.includes(k))));
@@ -377,9 +381,12 @@ export function diagnosePython({
       ? kineto.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
       : kineto.hotLocations;
     const locsToJudge = relevantLocs.length > 0 ? relevantLocs : kineto.hotLocations;
+    const kinetoExactLines = new Set(
+      locsToJudge.filter(l => candidates.some(c => c.line === l.line)).map(l => l.line)
+    );
 
     for (const loc of locsToJudge) {
-      const matchedLut = findLutForLocation(loc.line, loc.func, loc.events || []);
+      const matchedLut = findLutForLocation(loc.line, loc.func, loc.events || [], kinetoExactLines);
       for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
 
       const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT ||
@@ -564,9 +571,12 @@ export function diagnosePython({
       ? cpuProf.hotLocations.filter(loc => sameSourceFile(loc.file, loc.basename, sourcePath))
       : cpuProf.hotLocations;
     const locsToJudge = relevantLocs.length > 0 ? relevantLocs : cpuProf.hotLocations;
+    const cpuExactLines = new Set(
+      locsToJudge.filter(l => candidates.some(c => c.line === l.line)).map(l => l.line)
+    );
 
     for (const loc of locsToJudge) {
-      const matchedLut = findLutForLocation(loc.line, loc.func, ['python_self_time']);
+      const matchedLut = findLutForLocation(loc.line, loc.func, ['python_self_time'], cpuExactLines);
       for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
       const lutFirst = matchedLut[0] || null;
       const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT || loc.copyMbS >= 200 || loc.gpuPct >= HOT_SHARE_THRESHOLD_PCT;

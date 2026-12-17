@@ -268,6 +268,28 @@ function selectPrimaryTarget(report) {
       };
     }
   }
+  // 5b. Compute-spine static opChains when `pyObj.priorities` has no actionable target
+  if (pyObj && Array.isArray(pyObj.opChains) && pyObj.opChains.length > 0) {
+    const ch = pyObj.opChains.find(c =>
+      (c.dataflowRole || 'compute-spine') === 'compute-spine' &&
+      c.staticSafety !== 'RETENTION_SNAPSHOT_PROTECTED'
+    );
+    if (ch) {
+      return {
+        kind: 'python-hotspot',
+        target: ch.target || `${report.sourceFile}:L${ch.startLine || 0} (${ch.func || '<unknown>'})`,
+        file: report.sourceFile || null,
+        line: ch.startLine || null,
+        verdict: ch.pattern,
+        dataflowRole: ch.dataflowRole || 'compute-spine',
+        expectedMaxWallGainPct: null,
+        action: ch.action,
+        requiredContractChecks: [
+          'Gate op-chain rewrite with mousetrap_probe.verify_equivalence() (output contract, numeric rtol/atol, input immutability).'
+        ]
+      };
+    }
+  }
 
   // 6. Static / project-static / binary-unprobed C++ blocked vectorization functions or affine stride risks
   if (report?.mode === 'static' || report?.mode === 'project-static' || report?.mode === 'cuda' || report?.mode === 'binary-unprobed') {
@@ -430,19 +452,21 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0 }) {
   if (Array.isArray(diff?.regressions) && diff.regressions.length > 0) {
     for (const reg of diff.regressions) reasons.push(`REGRESSION: ${reg}`);
   }
+  // Ignore observability-guarded findings in gate checks even when --include-sinks is passed
+  const activeHostFindings = (report?.hostFindings || []).filter(f => f.pathRole !== 'observability-guarded');
   if (reasons.length > 0) {
     return {
       pass: false,
       exitCode: 2,
       reasons,
-      highArchDefectCount: (report?.hostFindings || []).filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
+      highArchDefectCount: activeHostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
       criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,
       agentPlan
     };
   }
 
   // Check 2: High-severity host-device architecture defects or critical kernel register spill -> exit 3
-  const highArchDefects = (report?.hostFindings || []).filter(
+  const highArchDefects = activeHostFindings.filter(
     f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)
   );
   const criticalKernels = (report?.kernels || []).filter(

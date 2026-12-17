@@ -700,11 +700,14 @@ export function extractFunctionFacts({
       }
     : { versioned: false, minTripCount: null, hasRuntimeGuard: false };
 
+  const hasRestrict = /\b(?:__restrict__|__restrict|restrict|MT_RESTRICT)\b/.test(fnInfo.params || '');
+
   return {
     fnName,
     found: true,
     isa,
     simdLabel,
+    hasRestrict,
     lines: [fnInfo.startLine, fnInfo.endLine],
     vectorized: isVectorized,
     lanes,

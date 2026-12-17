@@ -49,7 +49,6 @@ export const TOOLS = [
         cprofilePath: { type: 'string', description: 'Optional mousetrap-cprofile/1 JSON profile path to fuse with a .py file' },
         profileCpu: { type: 'boolean', description: 'If true on a .py input, execute under zero-dependency stdlib cProfile and fuse with Python AST + LUT' },
         lutPaths: { type: 'array', items: { type: 'string' }, description: 'Optional project LUT JSON file paths (mousetrap-lut/1); auto-discovers .mousetrap.lut.json if omitted' },
-        includeSinks: { type: 'boolean', description: 'Optional: include observability-guarded debug/logging/periodic sinks (default false)' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for AST scanning / execution' },
         peakBwGBs: { type: 'number', description: 'Optional host STREAM peak bandwidth reference in GB/s (default 48)' },
         exportHtmlPath: { type: 'string', description: 'Optional path to export a static HTML report' },

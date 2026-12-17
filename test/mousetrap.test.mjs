@@ -3474,6 +3474,117 @@ try {
     assert.match(retHost[0].action, /Preserve the retention snapshot copy|cudaMemcpyAsync/);
   });
 
+  // 46. v0.7.1 micro-hardening: retention ping-pong exemption, nested `if (err) return` in hot outer if,
+  //     snake_case `cfg.debug_dump`, static opChain -> agentPlan, guarded sinks in check gate, GCC 13 __restrict tail
+  test('46. v0.7.1 micro-hardening (retention ping-pong, nested err-exit, snake_case flag, opChain plan, GCC13 __restrict tail)', () => {
+    // A. Retention `.cpu().clone()` after H2D must NOT emit CHAIN_DOMAIN_PINGPONG, while compute-spine opChain feeds agentPlan
+    const pyDir = path.join(TMP_BUILD, 'v071_py');
+    fs.mkdirSync(pyDir, { recursive: true });
+    const pyFile = path.join(pyDir, 'ret_pingpong.py');
+    fs.writeFileSync(pyFile, [
+      'import torch',
+      'def step_with_retention(x, w, slot):',
+      '    local_ring = [None] * 8',
+      '    g = x.to("cuda", non_blocking=True)',
+      '    out = g @ w',
+      '    local_ring[slot] = out.cpu().clone()',
+      '    return out',
+      ''
+    ].join('\n'), 'utf8');
+    const pyRet = runAnalysis({ sourcePath: pyFile, staticOnly: true, lutPaths: [TPL_TORCH] });
+    const pingPongs = (pyRet.report.opChains || []).filter(c => c.pattern === 'CHAIN_DOMAIN_PINGPONG');
+    assert.equal(pingPongs.length, 0,
+      `Retention snapshot local_ring[slot] = out.cpu().clone() must NOT emit CHAIN_DOMAIN_PINGPONG; got ${JSON.stringify(pingPongs)}`);
+
+    // Static opChain with empty priorities still populates agentPlan.primaryTarget
+    const chainPlan = buildAgentPlan({
+      mode: 'python',
+      sourceFile: 'chain_only.py',
+      priorities: [],
+      opChains: [{
+        pattern: 'CHAIN_REDUNDANT_COPY',
+        func: 'step',
+        target: 'chain_only.py:10-11 (step)',
+        startLine: 10,
+        endLine: 11,
+        dataflowRole: 'compute-spine',
+        staticSafety: 'PASS_LOCAL_ONLY',
+        action: 'Collapse redundant copies.'
+      }]
+    });
+    assert.equal(chainPlan.status, 'ACTION_REQUIRED');
+    assert.equal(chainPlan.primaryTarget.verdict, 'CHAIN_REDUNDANT_COPY');
+
+    // B. Hot outer `if (batch_size > 1)` ending with nested `if (err) return;` must NOT suppress `cudaMalloc`,
+    //    while snake_case `if (cfg.debug_dump)` MUST be guarded (and ignored by `evaluateCheckGate` even with `includeSinks: true`)
+    const nestedSrc = [
+      'void step_nested(float** d_buf, float* h_dbg, int batch_size, bool err, const Cfg& cfg) {',
+      '  if (batch_size > 1) {',
+      '    cudaMalloc(d_buf, batch_size * 4);',
+      '    if (err) return;',
+      '  }',
+      '  if (cfg.debug_dump) {',
+      '    cudaMemcpy(h_dbg, *d_buf, 64, cudaMemcpyDeviceToHost);',
+      '  }',
+      '}',
+      ''
+    ].join('\n');
+    const defNested = scanHostCudaSource({ sourceText: nestedSrc, filePath: 'nested.cu' });
+    assert.equal(defNested.length, 1,
+      `Outer hot if ending with nested if(err) return must STILL report cudaMalloc, while cfg.debug_dump is suppressed; got ${JSON.stringify(defNested)}`);
+    assert.equal(defNested[0].verdict, 'HOT_DEVICE_ALLOC_SYNC');
+    assert.equal(defNested.suppressedSinksCount, 1);
+
+    // Check gate must ignore observability-guarded findings even when includeSinks: true
+    const cleanGuardedDir = path.join(TMP_BUILD, 'v071_check_sinks');
+    fs.mkdirSync(cleanGuardedDir, { recursive: true });
+    fs.writeFileSync(path.join(cleanGuardedDir, 'guarded_only.cu'), [
+      'void forward(float* d, float* h, const Cfg& cfg) {',
+      '  if (cfg.debug_dump) {',
+      '    cudaMemcpy(h, d, 64, cudaMemcpyDeviceToHost);',
+      '  }',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+    const chk = runCheck({ sourcePath: cleanGuardedDir, staticOnly: true, includeSinks: true });
+    assert.equal(chk.exitCode, 0,
+      `evaluateCheckGate must ignore observability-guarded sinks even with includeSinks: true; got exit ${chk.exitCode}: ${JSON.stringify(chk.reasons)}`);
+
+    // C. GCC 13 `-O3` `__restrict` AoS loop with scalar tail epilogue must classify as MEMORY_BW_BOUND (not SIMD_VERSIONED_SCALAR_FALLBACK_RISK)
+    const gccAosRun = analyzeRun({
+      run: {
+        id: 'Gcc13AosRestrict',
+        wallUs: 100.0,
+        workItems: 131072,
+        stages: [{
+          id: 'delta_aos_walk',
+          role: 'Stage2 · AoSWalk',
+          thread: 'T1',
+          us: 95.0,
+          bytesPerIter: 400000 // ~4.2 GB/s (<25% of 50 GB/s peak on VM)
+        }]
+      },
+      fnFactsMap: new Map([['delta_aos_walk', {
+        fnName: 'delta_aos_walk',
+        found: true,
+        isa: 'x86_64',
+        simdLabel: 'AVX2',
+        hasRestrict: true,
+        lines: [42, 47],
+        vectorized: true,
+        lanes: 8,
+        maxLanes: 8,
+        vecRemark: { tag: 'opt-vec(w8)', vectorized: true },
+        vecVersioning: { versioned: true, minTripCount: 16, hasRuntimeGuard: true },
+        mem: { memUtilPct: 13, strideBytes: 32, strideElems: 8, aosStruct: 'HeavyVoxel' },
+        asm: { found: true, ymms: 4, xmms: 4, mtxLocks: 0, xchgLocks: 0, gathers: 0, divs: 0, spills: 0 }
+      }]]),
+      structsMap: new Map(),
+      peakBwGBs: 50
+    });
+    assert.equal(gccAosRun.stages[0].diagnosis.verdict, 'MEMORY_BW_BOUND');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });
