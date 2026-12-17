@@ -44,6 +44,7 @@ import {
 } from '../analyzer/compiler-facts.mjs';
 import { analyzeRun, diffRuns } from '../analyzer/critical-path.mjs';
 import { scanHostCudaSource, scanHostCudaFiles } from '../analyzer/host-cuda-scan.mjs';
+import { analyzeSourceAffineStrides } from '../analyzer/affine-stride.mjs';
 import { buildAgentPlan, evaluateCheckGate } from '../analyzer/agent-plan.mjs';
 import {
   loadCompileDatabase,
@@ -284,6 +285,9 @@ export function runAnalysis({
     const dbAllIncludes = db ? mergeUniqueList(allIncludes, db.entries.flatMap(e => e.includeDirs)) : allIncludes;
     const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
     const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+    const affineStrideFindings = collected.allCppCudaFiles.flatMap(fp => {
+      try { return analyzeSourceAffineStrides(fs.readFileSync(fp, 'utf8'), fp); } catch { return []; }
+    });
 
     // Map stage IDs -> matching TU files so we compile ONLY the TUs containing probed stages
     const stageIds = new Set();
@@ -371,6 +375,9 @@ export function runAnalysis({
 
     const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
     const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+    const affineStrideFindings = collected.allCppCudaFiles.flatMap(fp => {
+      try { return analyzeSourceAffineStrides(fs.readFileSync(fp, 'utf8'), fp); } catch { return []; }
+    });
 
     const functions = [];
     const kernels = [];
@@ -495,6 +502,7 @@ export function runAnalysis({
       structs: [...structsMap.values()],
       kernels,
       hostFindings,
+      affineStrideFindings,
       pythonSummaries,
       ...(tuErrors.length > 0 ? { tuErrors } : {})
     };
@@ -757,8 +765,12 @@ export function runAnalysis({
     const ncuReport = ncuCsvPath ? analyzeNcuCsvFile({ csvPath: path.resolve(ncuCsvPath), ptxKernels: cuRes.kernels }) : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
+    const cudaSrcText = isCudaSource(absSource) ? fs.readFileSync(absSource, 'utf8') : '';
     const hostFindings = isCudaSource(absSource)
-      ? scanHostCudaSource({ sourceText: fs.readFileSync(absSource, 'utf8'), filePath: absSource })
+      ? scanHostCudaSource({ sourceText: cudaSrcText, filePath: absSource })
+      : [];
+    const affineStrideFindings = isCudaSource(absSource)
+      ? analyzeSourceAffineStrides(cudaSrcText, absSource)
       : [];
     const report = {
       schema: 'mousetrap-ir/0.3',
@@ -770,6 +782,7 @@ export function runAnalysis({
       toolchain: cuRes.toolchain,
       kernels: cuRes.kernels,
       hostFindings,
+      affineStrideFindings,
       ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
       ...(ncuReport ? { ncu: ncuReport } : {}),
       ...(nsysReport ? { nsys: nsysReport } : {})
@@ -802,6 +815,7 @@ export function runAnalysis({
 
   const structsMap = scanIncludedStructs(srcText, absSource, effectiveIncludes);
   const hostFindings = scanHostCudaSource({ sourceText: srcText, filePath: absSource });
+  const affineStrideFindings = analyzeSourceAffineStrides(srcText, absSource);
   const fnMap = parseFunctions(srcText);
   const vecByLine = adapter.parseRemarks
     ? adapter.parseRemarks(comp.log, absSource)
@@ -838,7 +852,8 @@ export function runAnalysis({
       toolchain: comp.toolchain,
       functions: [...fnFactsMap.values()].filter(f => f.found && f.fnName !== 'main'),
       structs: [...structsMap.values()],
-      hostFindings
+      hostFindings,
+      affineStrideFindings
     };
   } else {
     const exec = spawnSync(comp.exePath, [], {

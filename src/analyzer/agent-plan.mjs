@@ -252,8 +252,25 @@ function selectPrimaryTarget(report) {
     }
   }
 
-  // 6. Static / project-static C++ blocked vectorization functions
-  if (report?.mode === 'static' || report?.mode === 'project-static') {
+  // 6. Static / project-static C++ blocked vectorization functions or affine stride risks
+  if (report?.mode === 'static' || report?.mode === 'project-static' || report?.mode === 'cuda') {
+    const affineHit = (report.affineStrideFindings || []).find(f =>
+      f.verdict === 'DEFINITE_NON_COALESCED' || f.verdict === 'RUNTIME_STRIDE_DEPENDENT' || f.verdict === 'RUNTIME_INDIRECT_GATHER'
+    );
+    if (affineHit) {
+      return {
+        kind: 'kernel',
+        target: `${affineHit.file ? affineHit.file.split('/').pop() : report.sourceFile}:L${affineHit.line} (${affineHit.func})`,
+        file: affineHit.file || report.sourceFile || null,
+        line: affineHit.line || null,
+        verdict: affineHit.verdict,
+        expectedMaxWallGainPct: null,
+        action: affineHit.action,
+        requiredContractChecks: [
+          'Verify coalescing/vectorization after stride refactor with `ncu --csv` or `verify_equivalence()`.'
+        ]
+      };
+    }
     const blockedFn = (report.functions || []).find(f => !f.vectorized && f.vecRemark?.code === 'C5002');
     if (blockedFn) {
       return {

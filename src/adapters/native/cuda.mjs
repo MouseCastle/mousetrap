@@ -211,6 +211,153 @@ function findMatchingPtxBrace(text, openIdx) {
   return text.length - 1;
 }
 
+function parsePtxOperands(rest) {
+  return String(rest || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Forward register-provenance pass inside a PTX `.entry` body:
+ * detects `%tid.x` (including global tid `blockIdx.x * blockDim.x + threadIdx.x`)
+ * multiplied by a `.param`-loaded runtime register feeding `ld.global` / `st.global`.
+ */
+export function analyzePtxRuntimeStride(body) {
+  const tidRegs = new Set(['%tid.x']);
+  const tyRegs = new Set(['%tid.y', '%tid.z']);
+  const paramRegs = new Map();   // reg -> paramSymbol
+  const stridedRegs = new Map(); // reg -> { kind, paramReg, paramName, mulInst }
+  const hits = [];
+
+  const clean = String(body || '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, '');
+
+  for (const rawStmt of clean.split(/[;\n]/)) {
+    const stmt = rawStmt.replace(/^@!?%p\d+\s+/, '').trim();
+    if (!stmt || stmt.startsWith('.') || stmt.endsWith(':')) continue;
+
+    // 1. Parameter load: `ld.param.u32 %r2, [stride_param]`
+    const ldParamM = stmt.match(/^ld\.param(?:\.[a-z0-9]+)+\s+(%[A-Za-z0-9_]+)\s*,\s*\[([^\]]+)\]/);
+    if (ldParamM) {
+      paramRegs.set(ldParamM[1], ldParamM[2].trim());
+      continue;
+    }
+
+    // 2. Global memory load/store: check whether address register carries runtime stride
+    const globMemM = stmt.match(/^(?:ld|st)\.global(?:\.[a-z0-9]+)+[^\[]*\[\s*(%[A-Za-z0-9_]+)/);
+    if (globMemM) {
+      const addrReg = globMemM[1];
+      if (stridedRegs.has(addrReg)) {
+        const info = stridedRegs.get(addrReg);
+        hits.push({ ...info, memInst: stmt });
+      }
+      continue;
+    }
+
+    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs
+    const movCvtM = stmt.match(/^(?:mov|cvt)(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (movCvtM) {
+      const ops = parsePtxOperands(movCvtM[1]);
+      if (ops.length >= 2) {
+        const [dst, src] = ops;
+        if (tidRegs.has(src)) tidRegs.add(dst);
+        if (tyRegs.has(src)) tyRegs.add(dst);
+        if (paramRegs.has(src)) paramRegs.set(dst, paramRegs.get(src));
+        if (stridedRegs.has(src)) stridedRegs.set(dst, stridedRegs.get(src));
+      }
+      continue;
+    }
+
+    // 4. `mul` / `mad`: detect `tidReg * paramReg` (or propagate `stridedReg * const` element scale)
+    const mulMadM = stmt.match(/^(mul|mad)(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (mulMadM) {
+      const op = mulMadM[1];
+      const ops = parsePtxOperands(mulMadM[2]);
+      if (ops.length >= 3) {
+        const [dst, a, b, c] = ops;
+        const aTid = tidRegs.has(a);
+        const bTid = tidRegs.has(b);
+        const aParam = paramRegs.has(a);
+        const bParam = paramRegs.has(b);
+
+        if ((aTid && bParam) || (bTid && aParam)) {
+          const pReg = aParam ? a : b;
+          const pName = paramRegs.get(pReg);
+          const hasUnitTy = op === 'mad' && c && tyRegs.has(c);
+          stridedRegs.set(dst, {
+            kind: hasUnitTy ? 'definite-uncoalesced' : 'parametric-stride',
+            paramReg: pReg,
+            paramName: pName,
+            mulInst: stmt
+          });
+        } else if (op === 'mad' && c && tidRegs.has(c) && !aTid && !bTid) {
+          // Standard global thread ID: `mad.lo.s32 %r_gid, %ctaid.x, %ntid.x, %r_tx`
+          tidRegs.add(dst);
+        } else if (op === 'mad' && c && tyRegs.has(c) && !tidRegs.has(a) && !tidRegs.has(b)) {
+          tyRegs.add(dst);
+        } else if (stridedRegs.has(a) || stridedRegs.has(b)) {
+          const base = stridedRegs.get(a) || stridedRegs.get(b);
+          const upgraded = (op === 'mad' && c && tyRegs.has(c))
+            ? { ...base, kind: 'definite-uncoalesced' }
+            : base;
+          stridedRegs.set(dst, upgraded);
+        }
+      }
+      continue;
+    }
+
+    // 5. `shl`: propagate stridedRegs (e.g. byte-offset `shl.b64 %rd_off, %rd_idx, 2`)
+    const shlM = stmt.match(/^shl(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (shlM) {
+      const ops = parsePtxOperands(shlM[1]);
+      if (ops.length >= 3) {
+        const [dst, src] = ops;
+        if (stridedRegs.has(src)) stridedRegs.set(dst, stridedRegs.get(src));
+        else if (paramRegs.has(src)) paramRegs.set(dst, paramRegs.get(src));
+      }
+      continue;
+    }
+
+    // 6. `add` / `sub`: propagate tidRegs / stridedRegs (upgrade to definite-uncoalesced if added to %tid.y!)
+    const addSubM = stmt.match(/^(?:add|sub)(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (addSubM) {
+      const ops = parsePtxOperands(addSubM[1]);
+      if (ops.length >= 3) {
+        const [dst, a, b] = ops;
+        if (stridedRegs.has(a) || stridedRegs.has(b)) {
+          const base = stridedRegs.get(a) || stridedRegs.get(b);
+          const other = stridedRegs.has(a) ? b : a;
+          const upgraded = tyRegs.has(other)
+            ? { ...base, kind: 'definite-uncoalesced' }
+            : base;
+          stridedRegs.set(dst, upgraded);
+        } else if (tidRegs.has(a) || tidRegs.has(b)) {
+          tidRegs.add(dst);
+        } else if (tyRegs.has(a) || tyRegs.has(b)) {
+          tyRegs.add(dst);
+        }
+      }
+    }
+  }
+
+  if (hits.length === 0) return null;
+  const anyDefinite = hits.some(h => h.kind === 'definite-uncoalesced');
+  const instructions = [];
+  for (const h of hits) {
+    if (h.mulInst && !instructions.includes(h.mulInst)) instructions.push(h.mulInst);
+    if (h.memInst && !instructions.includes(h.memInst)) instructions.push(h.memInst);
+    if (instructions.length >= 6) break;
+  }
+  return {
+    kind: anyDefinite ? 'definite-uncoalesced' : 'parametric-stride',
+    paramReg: hits[0].paramReg,
+    paramName: hits[0].paramName,
+    instructions
+  };
+}
+
 export function parsePtxEntries(ptxText) {
   const txt = String(ptxText || '');
   const header = parsePtxHeader(txt);
@@ -260,6 +407,8 @@ export function parsePtxEntries(ptxText) {
     const ldGlobalTotal = ldGlob.scalar + ldGlob.vec;
     const globalVecRatioPct = ldGlobalTotal > 0 ? Math.round((ldGlob.vec / ldGlobalTotal) * 100) : null;
 
+    const runtimeStride = analyzePtxRuntimeStride(body);
+
     const ptxLines = body
       .split(/\r?\n/)
       .map(l => l.trim())
@@ -269,6 +418,7 @@ export function parsePtxEntries(ptxText) {
       launchBounds: { reqntid, maxntid, minnctapersm },
       hasDynamicSmem,
       ptxStaticSmemBytes,
+      runtimeStride,
       compute: {
         tensorCoreMma,
         tensorCoreWgmma,
@@ -488,6 +638,12 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
   if (comp.cvtOps >= 8 && (comp.dp4aInt8 > 0 || comp.fmaF16Bf16 > 0 || isTensorCore)) {
     findings.push(`High conversion density (${comp.cvtOps} cvt ops alongside low-precision/Tensor ops); watch SIMT dequantization ALU bottleneck.`);
   }
+  if (ptx.runtimeStride) {
+    const rs = ptx.runtimeStride;
+    findings.push(
+      `PTX %tid.x register-provenance (${rs.kind}): lane index multiplied by runtime .param ${rs.paramReg} (${rs.paramName}) feeding global memory (${rs.instructions[0]}); specialize a unit-stride (stride == 1) fast path or verify coalescing via ncu.`
+    );
+  }
 
   uncertainty.push('Global coalescing sector efficiency, shared-memory bank conflicts, and L2 hit rate require runtime hardware counters (Nsight Compute / ncu).');
 
@@ -499,6 +655,8 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     else if (occ.limitingFactor === 'smem') verdict = 'GPU_LOW_OCCUPANCY_SMEM';
     else if (occ.limitingFactor === 'registers') verdict = 'GPU_LOW_OCCUPANCY_REGS';
     else verdict = 'GPU_LOW_OCCUPANCY_BLOCK';
+  } else if (ptx.runtimeStride) {
+    verdict = 'GPU_RUNTIME_STRIDE_RISK';
   } else if (scalarGlobalIssue) {
     verdict = 'GPU_SCALAR_GLOBAL_LOADS';
   } else if ((sync.barSync + sync.mbarrier) >= 4 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
@@ -518,6 +676,7 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     smemBytes: staticSmemBytes,
     dynamicSmemBytes: dynamicSmemBytes || 0,
     hasDynamicSmem: Boolean(ptx.hasDynamicSmem),
+    runtimeStride: ptx.runtimeStride || null,
     barriers,
     occupancyPct: occ.occupancyPct,
     limitingFactor: occ.limitingFactor,

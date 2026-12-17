@@ -26,6 +26,7 @@ import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.
 import { parseFunctions, parseVecReport, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
 import { analyzeRun } from '../src/analyzer/critical-path.mjs';
 import { scanHostCudaSource } from '../src/analyzer/host-cuda-scan.mjs';
+import { classifySubscriptStride, analyzeSourceAffineStrides } from '../src/analyzer/affine-stride.mjs';
 import { formatHostFindingsMarkdown } from '../src/report/markdown.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -2549,6 +2550,129 @@ try {
     assert.equal(gemmRes.report.agentPlan.primaryTarget.verdict, 'PY_TENSORCORE_MISALIGNED_SHAPE');
     assert.equal(gemmRes.report.agentPlan.primaryTarget.line, 118);
     assert.match(gemmRes.markdown, /PY_TENSORCORE_MISALIGNED_SHAPE/);
+  });
+
+  // 37. Compile-Time Affine Lane/Loop Stride Classifier & PTX `%tid.x * %param` Register Provenance
+  test('37. Compile-time affine stride classifier & PTX %tid.x * %param provenance (GPU_RUNTIME_STRIDE_RISK)', () => {
+    // A. Direct subscript classification cases
+    const defStrided = classifySubscriptStride({ expr: 'tx * N + ty', activeVar: 'tx', outerVars: ['ty'] });
+    assert.equal(defStrided.classification, 'DEFINITE_STRIDED_VAR');
+    assert.equal(defStrided.verdict, 'DEFINITE_NON_COALESCED');
+    assert.equal(defStrided.strideVar, 'N');
+
+    const paramStrided = classifySubscriptStride({ expr: 'tx * stride', activeVar: 'tx' });
+    assert.equal(paramStrided.classification, 'PARAMETRIC_RUNTIME_STRIDE');
+    assert.equal(paramStrided.verdict, 'RUNTIME_STRIDE_DEPENDENT');
+    assert.equal(paramStrided.strideVar, 'stride');
+
+    const loopStepStrided = classifySubscriptStride({ expr: 'i', activeVar: 'i', loopStepVar: 'step' });
+    assert.equal(loopStepStrided.classification, 'PARAMETRIC_RUNTIME_STRIDE');
+    assert.equal(loopStepStrided.strideVar, 'step');
+
+    const indirectGather = classifySubscriptStride({ expr: 'idx[i]', activeVar: 'i' });
+    assert.equal(indirectGather.classification, 'INDIRECT_RUNTIME_GATHER');
+    assert.equal(indirectGather.verdict, 'RUNTIME_INDIRECT_GATHER');
+
+    const pagedKvGather = classifySubscriptStride({ expr: 'block_table[seq] * B + d', activeVar: 'd' });
+    assert.equal(pagedKvGather.classification, 'INDIRECT_RUNTIME_GATHER');
+
+    const unitClean = classifySubscriptStride({ expr: 'ty * N + tx', activeVar: 'tx', outerVars: ['ty'] });
+    assert.equal(unitClean.classification, 'UNIT_STRIDE');
+    assert.equal(unitClean.verdict, null);
+    assert.equal(unitClean.alignmentRisk, null);
+
+    const vecAlignRisk = classifySubscriptStride({
+      expr: 'row * lda + tx',
+      activeVar: 'tx',
+      outerVars: ['row'],
+      lineContext: 'float4 v = reinterpret_cast<const float4*>(in)[row * lda + tx];'
+    });
+    assert.equal(vecAlignRisk.classification, 'UNIT_STRIDE');
+    assert.ok(vecAlignRisk.alignmentRisk, 'Vector cast with symbolic pitch lda must report alignmentRisk');
+    assert.equal(vecAlignRisk.alignmentRisk.pitchVar, 'lda');
+    assert.equal(vecAlignRisk.alignmentRisk.reqBytes, 16);
+
+    // B. Source-level scanner across CUDA kernel + C++ loop
+    const sampleSrc = [
+      '__global__ void bad_stride_kernel(const float* in, const int* idx, float* out, int N, int stride, int lda) {',
+      '  int tx = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  int ty = threadIdx.y;',
+      '  float a = in[tx * N + ty];',
+      '  float b = in[tx * stride];',
+      '  float c = in[idx[tx]];',
+      '  float4 v = ((const float4*)in)[ty * lda + tx];',
+      '  out[ty * N + tx] = a + b + c + v.x;',
+      '}',
+      'float cpu_step_loop(const float* a, int n, int step) {',
+      '  float s = 0.0f;',
+      '  for (int i = 0; i < n; i += step) {',
+      '    s += a[i];',
+      '  }',
+      '  return s;',
+      '}',
+      ''
+    ].join('\n');
+    const srcFindings = analyzeSourceAffineStrides(sampleSrc, '/repo/strided.cu');
+    const classes = new Set(srcFindings.map(f => f.classification));
+    assert.ok(classes.has('DEFINITE_STRIDED_VAR'));
+    assert.ok(classes.has('PARAMETRIC_RUNTIME_STRIDE'));
+    assert.ok(classes.has('INDIRECT_RUNTIME_GATHER'));
+    assert.ok(srcFindings.some(f => f.classification === 'UNIT_STRIDE' && f.alignmentRisk?.pitchVar === 'lda'));
+    assert.ok(!srcFindings.some(f => f.expr === 'ty * N + tx'), 'Clean unit-stride out[ty * N + tx] must emit zero findings');
+
+    // C. PTX `%tid.x * %param` provenance -> GPU_RUNTIME_STRIDE_RISK (both parametric & definite-uncoalesced) vs clean coalesced
+    const ptxText = [
+      '.version 8.0',
+      '.target sm_86',
+      '.visible .entry strided_param_k(.param .u64 p_in, .param .u32 p_stride) {',
+      '  .reg .u32 %r<8>; .reg .u64 %rd<8>; .reg .f32 %f<4>;',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  ld.param.u32 %r2, [p_stride];',
+      '  mov.u32 %r1, %tid.x;',
+      '  mul.wide.s32 %rd2, %r1, %r2;',
+      '  shl.b64 %rd3, %rd2, 2;',
+      '  add.s64 %rd4, %rd1, %rd3;',
+      '  ld.global.f32 %f1, [%rd4];',
+      '  ret;',
+      '}',
+      '.visible .entry definite_transposed_k(.param .u64 p_in, .param .u32 p_N) {',
+      '  .reg .u32 %r<8>; .reg .u64 %rd<8>; .reg .f32 %f<4>;',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  ld.param.u32 %r2, [p_N];',
+      '  mov.u32 %r1, %tid.x;',
+      '  mov.u32 %r3, %tid.y;',
+      '  mad.lo.s32 %r4, %r1, %r2, %r3;',
+      '  mul.wide.s32 %rd2, %r4, 4;',
+      '  add.s64 %rd3, %rd1, %rd2;',
+      '  ld.global.f32 %f1, [%rd3];',
+      '  ret;',
+      '}',
+      '.visible .entry clean_coalesced_k(.param .u64 p_in) {',
+      '  .reg .u32 %r<8>; .reg .u64 %rd<8>; .reg .f32 %f<4>;',
+      '  ld.param.u64 %rd1, [p_in];',
+      '  mov.u32 %r1, %tid.x;',
+      '  mul.wide.u32 %rd2, %r1, 16;',
+      '  add.s64 %rd3, %rd1, %rd2;',
+      '  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd3];',
+      '  ret;',
+      '}',
+      ''
+    ].join('\n');
+
+    const ptxRes = analyzePtxText({ ptxText, arch: 'sm_86' });
+    const kParam = ptxRes.kernels.find(k => k.kernelName === 'strided_param_k');
+    const kDef = ptxRes.kernels.find(k => k.kernelName === 'definite_transposed_k');
+    const kClean = ptxRes.kernels.find(k => k.kernelName === 'clean_coalesced_k');
+
+    assert.equal(kParam.verdict, 'GPU_RUNTIME_STRIDE_RISK');
+    assert.equal(kParam.runtimeStride.kind, 'parametric-stride');
+    assert.equal(kParam.runtimeStride.paramReg, '%r2');
+
+    assert.equal(kDef.verdict, 'GPU_RUNTIME_STRIDE_RISK');
+    assert.equal(kDef.runtimeStride.kind, 'definite-uncoalesced');
+
+    assert.equal(kClean.verdict, 'GPU_STATIC_OK');
+    assert.equal(kClean.runtimeStride, null);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

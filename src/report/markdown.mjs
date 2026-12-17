@@ -44,6 +44,21 @@ export function formatHostFindingsMarkdown(hostFindings = []) {
   return out;
 }
 
+export function formatAffineStrideMarkdown(affineFindings = []) {
+  if (!Array.isArray(affineFindings) || affineFindings.length === 0) return [];
+  const out = [];
+  out.push('### Affine Stride & Alignment Analysis');
+  out.push('| Location | Classification | Verdict | Subscript | Detail |');
+  out.push('|---|---|---|---|---|');
+  for (const f of affineFindings.slice(0, 16)) {
+    const loc = `${f.file ? f.file.split('/').pop() : '-'}:L${f.line} (${f.func})`;
+    const v = f.verdict || (f.alignmentRisk ? `ALIGN_${f.alignmentRisk.reqBytes}B_RISK` : f.classification);
+    out.push(`| \`${loc}\` | \`${f.classification}\` | **${v}** | \`[${f.expr}]\` | ${f.evidence || f.action || '-'} |`);
+  }
+  out.push('');
+  return out;
+}
+
 export function formatRunMarkdown(run, opts = {}) {
   const isPython = Boolean(opts.isPython);
   const out = [];
@@ -180,6 +195,7 @@ export function formatStaticMarkdown(report) {
     }
   }
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
   return out.join('\n');
 }
 
@@ -190,6 +206,7 @@ export function formatCudaMarkdown(report) {
   out.push(`- **Toolchain**: ${report.toolchain.compiler} ${report.toolchain.version} (${report.toolchain.arch})`);
   const verdictRank = {
     GPU_REG_SPILL: 0,
+    GPU_RUNTIME_STRIDE_RISK: 1,
     GPU_LOW_OCCUPANCY_REGS: 1,
     GPU_LOW_OCCUPANCY_SMEM: 1,
     GPU_LOW_OCCUPANCY_BLOCK: 1,
@@ -273,6 +290,7 @@ export function formatCudaMarkdown(report) {
     out.push('');
   }
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
   if (report.ncu) {
     out.push(formatNcuMarkdown({ ...report.ncu, sourceFile: `${report.sourceFile} + ncu` }));
   }
@@ -470,6 +488,7 @@ export function formatProjectStaticMarkdown(report) {
   out.push('');
 
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
 
   if ((report.functions || []).length > 0) {
     out.push('### Compiled C++ Functions (Vectorization & Locks)');
