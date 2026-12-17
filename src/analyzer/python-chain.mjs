@@ -281,7 +281,32 @@ function classifyLineage(nodes, { crossBoundary = false, channelName = '' } = {}
   return null;
 }
 
-export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = null }) {
+const SNAPSHOT_COPY_ATTRS = new Set(['clone', 'copy', 'deepcopy', 'cpu', 'numpy', 'detach']);
+const SNAPSHOT_COPY_CALLEES = new Set(['copy.copy', 'copy.deepcopy', 'numpy.array', 'np.array']);
+
+function isSnapshotCopyCall(callObj, tag) {
+  if (tag && (tag.effect === 'alloc_copy' || tag.domainTransition === 'device->host')) return true;
+  if (SNAPSHOT_COPY_ATTRS.has(callObj?.attr || '')) return true;
+  if (SNAPSHOT_COPY_CALLEES.has(callObj?.resolvedCallee || callObj?.rawCallee || '')) return true;
+  return false;
+}
+
+function isRetentionSnapshotProtected(df, step) {
+  if (!step || (step.dataflowRole !== 'state-retention' && !step.writesRetentionState)) return false;
+  const spineSet = new Set(df?.spineVars || []);
+  const varUses = df?.varUses || {};
+  for (const iv of (step.inputVars || [])) {
+    if (spineSet.has(iv)) return true;
+    const info = varUses[iv];
+    if (!info) continue;
+    if (info.isParam) return true;
+    if ((step.loopDepth || 0) >= 1 && (info.definedLines || []).length >= 1) return true;
+    if ((info.lastReadLine || 0) > (step.line || 0)) return true;
+  }
+  return false;
+}
+
+export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = null, includeSinks = false }) {
   const functions = Array.isArray(scanResult?.functions) ? scanResult.functions : [];
   const rules = Array.isArray(loadedRules) ? loadedRules : [];
   const wildcards = new Set(scanResult?.wildcardLibs || []);
@@ -336,6 +361,9 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
     const recvOriginByVar = new Map();
 
     for (const step of df.steps) {
+      if (!includeSinks && step.dataflowRole === 'observability-guarded') {
+        continue;
+      }
       if (step.isAliasAssign && step.targetVar && step.inputVars.length === 1) {
         const srcLineage = lineageByVar.get(step.inputVars[0]);
         if (srcLineage) {
@@ -349,12 +377,18 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         continue;
       }
 
+      const retentionProtected = isRetentionSnapshotProtected(df, step);
       const stepTaggedNodes = [];
       for (const c of (step.calls || [])) {
         const tag = tagCallWithRules(c, chainRules, wildcards);
         if (!tag) continue;
 
         if (tag.channelRole === 'send') {
+          // If this send step is a protected retention snapshot (`save_q.put(frame.copy())`
+          // where `frame` stays live on compute-spine / overwritten in loop), exempt from copy warnings
+          if (retentionProtected && stepTaggedNodes.some(n => isSnapshotCopyCall(c, n.tag) || n.tag.effect === 'alloc_copy')) {
+            continue;
+          }
           const chName = normalizeChannelName(c.owner || c.resolvedCallee);
           let preNodes = [];
           for (const av of (c.argVars || [])) {
@@ -370,6 +404,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
               isAsync: Boolean(fn.isAsync),
               sendLine: step.line,
               channel: chName,
+              retentionProtected,
               nodes: combinedPre
             });
           }
@@ -399,6 +434,9 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
           attr: c.attr,
           targetVar: step.targetVar,
           writesExternal: Boolean(step.writesExternal),
+          writesRetentionState: Boolean(step.writesRetentionState),
+          dataflowRole: step.dataflowRole || 'compute-spine',
+          retentionProtected: retentionProtected && isSnapshotCopyCall(c, tag),
           loopDepth: step.loopDepth || 0,
           code: step.code,
           tag
@@ -451,7 +489,9 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
 
       if (combinedNodes.length >= 2) {
         const cls = classifyLineage(combinedNodes);
-        if (cls) {
+        const endsInProtectedRetention = retentionProtected &&
+          stepTaggedNodes.some(n => n.retentionProtected);
+        if (cls && !(endsInProtectedRetention && (cls.pattern === 'CHAIN_REDUNDANT_COPY' || cls.pattern === 'CHAIN_CROSS_BOUNDARY_COPY'))) {
           const startLine = combinedNodes[0].line;
           const endLine = combinedNodes[combinedNodes.length - 1].line;
           const key = `${fn.qualname}::${cls.pattern}::${startLine}`;
@@ -464,6 +504,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
               target: `${baseName}:${startLine}-${endLine} (${fn.qualname})`,
               startLine,
               endLine,
+              dataflowRole: step.dataflowRole || 'compute-spine',
               loopDepth: Math.max(...combinedNodes.map(n => n.loopDepth || 0)),
               steps: combinedNodes.map(n => ({
                 line: n.line,
@@ -471,12 +512,13 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
                 ruleId: n.tag.ruleId,
                 domain: n.tag.domain,
                 effect: n.tag.effect,
-                domainTransition: n.tag.domainTransition
+                domainTransition: n.tag.domainTransition,
+                ...(n.retentionProtected ? { retentionSafety: 'RETENTION_SNAPSHOT_PROTECTED' } : {})
               })),
               domains: cls.domains,
               transitions: cls.transitions,
-              staticSafety: safety.staticSafety,
-              safeForInplace: safety.safeForInplace,
+              staticSafety: endsInProtectedRetention ? 'RETENTION_SNAPSHOT_PROTECTED' : safety.staticSafety,
+              safeForInplace: endsInProtectedRetention ? false : safety.safeForInplace,
               requiresEquivalenceGate: safety.requiresEquivalenceGate,
               safetyReasons: safety.reasons,
               explanation: cls.explanation,
@@ -497,6 +539,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         const combined = [...prod.nodes, ...cons.nodes];
         const cls = classifyLineage(combined, { crossBoundary: true, channelName: chName });
         if (!cls) continue;
+        if (prod.retentionProtected && cls.pattern === 'CHAIN_CROSS_BOUNDARY_COPY') continue;
         const key = `cross::${chName}::${prod.func}:${prod.sendLine}->${cons.func}:${cons.recvLine}::${cls.pattern}`;
         if (seenChainKey.has(key)) continue;
         seenChainKey.add(key);

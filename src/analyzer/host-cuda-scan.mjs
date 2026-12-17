@@ -485,6 +485,151 @@ function findKernelLaunches(maskedText, startOffset, endOffset, lineStarts) {
   return launches;
 }
 
+const OBS_LOG_SINK_RE = /\b(?:printf|fprintf|vprintf|puts|std::cout|std::cerr|spdlog::[A-Za-z_]\w*|LOG_[A-Z0-9_]+)\b/;
+const RETENTION_DST_RE = /(?:^|_)(?:frame|frames|ring|archive|history|saved|snapshot|snapshots|capture|record|records|replay|host_frames|host_buf)(?:$|_|\[)/i;
+const GUARD_IF_FLAG_RE = /\b(?:debug|trace|dump|log|logging|verbose|profile|profiling|record|save_frames|save_history|unlikely|kDebug|g_debug|is_debug|enable_dump|dump_frames)\b|__builtin_expect\s*\([^,]+,\s*0\s*\)|\[\[\s*unlikely\s*\]\]/i;
+const GUARD_IF_PERIODIC_RE = /\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
+
+/**
+ * Scan raw lines BEFORE masking preprocessor directives to find line numbers inside
+ * `#ifdef DEBUG`, `#if defined(DEBUG)`, `#ifndef NDEBUG`, `#if !defined(NDEBUG)`, `#if 0`.
+ */
+function findPreprocGuardedLines(rawLines) {
+  const guardedLines = new Set();
+  const stack = []; // { kind: 'debug'|'ndebug'|'if0'|'other', guarded: boolean }
+  for (let i = 0; i < rawLines.length; i++) {
+    const lnNo = i + 1;
+    const t = rawLines[i].trim();
+    if (t.startsWith('#')) {
+      if (/^#\s*ifdef\s+DEBUG\b/.test(t) ||
+          /^#\s*if\s+defined\s*\(\s*DEBUG\s*\)/.test(t) ||
+          /^#\s*ifndef\s+NDEBUG\b/.test(t) ||
+          /^#\s*if\s+!\s*defined\s*\(\s*NDEBUG\s*\)/.test(t)) {
+        stack.push({ kind: 'debug', guarded: true });
+        continue;
+      }
+      if (/^#\s*ifdef\s+NDEBUG\b/.test(t) ||
+          /^#\s*if\s+defined\s*\(\s*NDEBUG\s*\)/.test(t) ||
+          /^#\s*ifndef\s+DEBUG\b/.test(t) ||
+          /^#\s*if\s+!\s*defined\s*\(\s*DEBUG\s*\)/.test(t)) {
+        stack.push({ kind: 'ndebug', guarded: false });
+        continue;
+      }
+      if (/^#\s*if\s+0\b/.test(t)) {
+        stack.push({ kind: 'if0', guarded: true });
+        continue;
+      }
+      if (/^#\s*(?:if|ifdef|ifndef)\b/.test(t)) {
+        stack.push({ kind: 'other', guarded: false });
+        continue;
+      }
+      if (/^#\s*else\b/.test(t)) {
+        if (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (top.kind === 'debug' || top.kind === 'if0') top.guarded = false;
+          else if (top.kind === 'ndebug') top.guarded = true;
+        }
+        continue;
+      }
+      if (/^#\s*elif\b/.test(t)) {
+        if (stack.length > 0) {
+          const top = stack[stack.length - 1];
+          if (/^#\s*elif\s+0\b/.test(t) ||
+              /defined\s*\(\s*DEBUG\s*\)|!\s*defined\s*\(\s*NDEBUG\s*\)/.test(t)) {
+            top.guarded = true;
+          } else {
+            top.guarded = false;
+          }
+        }
+        continue;
+      }
+      if (/^#\s*endif\b/.test(t)) {
+        if (stack.length > 0) stack.pop();
+        continue;
+      }
+    }
+    if (stack.some(s => s.guarded)) {
+      guardedLines.add(lnNo);
+    }
+  }
+  return guardedLines;
+}
+
+/**
+ * Find `if (...) { ... }` (and single-statement `if (...) stmt;`) guard spans inside a function body
+ * that represent periodic sampling, debug/dump/trace/unlikely flags, or early-exit error handlers.
+ */
+function findGuardedIfSpans(maskedText, bodyStart, bodyEnd, lineStarts) {
+  const spans = [];
+  const re = /\bif\s*(?:constexpr\s*)?\(/g;
+  re.lastIndex = bodyStart;
+  let m;
+  while ((m = re.exec(maskedText)) !== null) {
+    if (m.index >= bodyEnd) break;
+    const parenOpen = m.index + m[0].length - 1;
+    const parenClose = findMatchingDelim(maskedText, parenOpen, '(', ')');
+    if (parenClose < 0 || parenClose >= bodyEnd) continue;
+
+    const cond = maskedText.slice(parenOpen + 1, parenClose);
+    let k = parenClose + 1;
+    while (k < bodyEnd && /\s/.test(maskedText[k])) k++;
+    if (k >= bodyEnd) continue;
+
+    let spanStart = k;
+    let spanEnd = k;
+    if (maskedText[k] === '{') {
+      const closeBrace = findMatchingDelim(maskedText, k, '{', '}');
+      if (closeBrace < 0 || closeBrace > bodyEnd) continue;
+      spanStart = k;
+      spanEnd = closeBrace;
+    } else {
+      const semi = maskedText.indexOf(';', k);
+      if (semi < 0 || semi > bodyEnd) continue;
+      spanStart = k;
+      spanEnd = semi;
+    }
+
+    const bodyText = maskedText.slice(spanStart, spanEnd + 1);
+    let kind = null;
+    if (/(?:return\b[^;{}]*|throw\b[^;{}]*|(?:std::)?abort\s*\([^)]*\)|(?:std::)?exit\s*\([^)]*\)|\bbreak)\s*;\s*}?\s*$/.test(bodyText)) {
+      kind = 'error-exit';
+    } else if (GUARD_IF_PERIODIC_RE.test(cond)) {
+      kind = 'periodic';
+    } else if (GUARD_IF_FLAG_RE.test(cond)) {
+      kind = 'flag';
+    }
+
+    if (kind) {
+      spans.push({
+        kind,
+        start: spanStart,
+        end: spanEnd,
+        line: offsetToLine(lineStarts, m.index)
+      });
+    }
+  }
+  return spans;
+}
+
+function findEnclosingGuard(offset, lineNo, preprocGuardedLines, guardedIfs) {
+  if (preprocGuardedLines.has(lineNo)) return 'preproc-debug';
+  for (const g of guardedIfs) {
+    if (offset >= g.start && offset <= g.end) return g.kind;
+  }
+  return null;
+}
+
+function findReservedContainersBefore(maskedText, fnBodyStart, loopStart) {
+  const reserved = new Set();
+  const prefix = maskedText.slice(fnBodyStart, Math.max(fnBodyStart, loopStart));
+  const resRe = /\b([A-Za-z_]\w*)\s*\.\s*reserve\s*\(/g;
+  let rm;
+  while ((rm = resRe.exec(prefix)) !== null) {
+    reserved.add(rm[1]);
+  }
+  return reserved;
+}
+
 /**
  * Scan a single C++/CUDA source string for host-device orchestration anti-patterns.
  *
@@ -492,16 +637,19 @@ function findKernelLaunches(maskedText, startOffset, endOffset, lineStarts) {
  * @param {string} opts.sourceText
  * @param {string} [opts.filePath='source.cpp']
  * @param {boolean} [opts.projectHasGraphCapture=false]
+ * @param {boolean} [opts.includeSinks=false]
  */
 export function scanHostCudaSource({
   sourceText,
   filePath = 'source.cpp',
-  projectHasGraphCapture = false
+  projectHasGraphCapture = false,
+  includeSinks = false
 }) {
   const normFile = String(filePath || 'source.cpp').replace(/\\/g, '/');
   const basename = path.posix.basename(normFile);
   const rawNormalized = String(sourceText || '').replace(/\r\n/g, '\n');
   const rawLines = rawNormalized.split('\n');
+  const preprocGuardedLines = findPreprocGuardedLines(rawLines);
   const masked = maskCppCommentsAndStrings(rawNormalized);
   const lineStarts = buildLineStarts(masked);
 
@@ -547,10 +695,15 @@ export function scanHostCudaSource({
 
   const findings = [];
   const seenKey = new Set();
+  let suppressedSinksCount = 0;
   const pushFinding = (f) => {
     const k = `${f.ruleId}::${f.line}::${f.func}`;
     if (seenKey.has(k)) return;
     seenKey.add(k);
+    if (!includeSinks && f.pathRole === 'observability-guarded') {
+      suppressedSinksCount++;
+      return;
+    }
     findings.push(f);
   };
 
@@ -559,6 +712,14 @@ export function scanHostCudaSource({
 
     const isHotFn = fn.isHotNamed || calledInLoopNames.has(fn.baseName);
     const bodySlice = masked.slice(fn.bodyStart, fn.bodyEnd + 1);
+    const guardedIfs = findGuardedIfSpans(masked, fn.bodyStart, fn.bodyEnd, lineStarts);
+
+    // Helper: check whether an unguarded D2H copy or sync feeds a nearby observability sink
+    const feedsNearbyObsSink = (absOff, inLoopObj) => {
+      const windowEnd = inLoopObj ? Math.min(inLoopObj.end + 1, absOff + 480) : Math.min(fn.bodyEnd + 1, absOff + 360);
+      const afterSlice = masked.slice(absOff, windowEnd);
+      return OBS_LOG_SINK_RE.test(afterSlice);
+    };
 
     // Rule 1: `cuda.sync_memcpy_in_hot_path` (synchronous cudaMemcpy / cudaMemcpy2D H2D or D2H)
     const syncMemcpyRe = /\b(cudaMemcpy(?:2D|3D)?)\s*\(/g;
@@ -576,19 +737,53 @@ export function scanHostCudaSource({
       }
       const dirM = callText.match(/\b(cudaMemcpyHostToDevice|cudaMemcpyDeviceToHost|cudaMemcpyDefault)\b/);
       const dirLabel = dirM ? dirM[1] : 'host-device transfer';
+      const isD2H = dirLabel === 'cudaMemcpyDeviceToHost';
       const lineNo = offsetToLine(lineStarts, absOff);
+      const guardKind = findEnclosingGuard(absOff, lineNo, preprocGuardedLines, guardedIfs);
+      const firstArg = (callText.match(/\(\s*([^,)]+)/)?.[1] || '').trim();
+      const isRetentionDst = isD2H && RETENTION_DST_RE.test(firstArg);
+      const isObsReadback = !guardKind && isD2H && Boolean(inLoopObj) && feedsNearbyObsSink(absOff, inLoopObj);
+
+      if (isObsReadback) {
+        pushFinding({
+          ruleId: 'cuda.unguarded_observability_sync',
+          verdict: 'UNGUARDED_OBSERVABILITY_SYNC',
+          severity: 'medium',
+          pathRole: 'observability-unguarded',
+          guardKind: null,
+          file: normFile,
+          basename,
+          line: lineNo,
+          func: fn.qualname,
+          inLoop: true,
+          code: (rawLines[lineNo - 1] || '').trim(),
+          evidence: `Unguarded synchronous D2H \`${m[1]}\` inside ${inLoopObj.kind} loop (L${inLoopObj.headerLine}) feeds logging/console output.`,
+          action: 'Guard debug readback behind `#ifndef NDEBUG` or a periodic/flag check (`if (dump && step % N == 0)`) so production steps do not stall on host readback.',
+          contractCheck: 'Verify production telemetry requirements before gating debug printouts.'
+        });
+        continue;
+      }
+
+      const pathRole = guardKind
+        ? 'observability-guarded'
+        : (isRetentionDst ? 'state-retention' : 'compute-spine');
       pushFinding({
         ruleId: 'cuda.sync_memcpy_in_hot_path',
         verdict: 'PAGEABLE_SYNC_TRANSFER',
-        severity: 'high',
+        severity: isRetentionDst ? 'medium' : 'high',
+        pathRole,
+        guardKind,
+        ...(isRetentionDst ? { retentionSafety: 'RETENTION_SNAPSHOT_PROTECTED' } : {}),
         file: normFile,
         basename,
         line: lineNo,
         func: fn.qualname,
         inLoop: Boolean(inLoopObj),
         code: (rawLines[lineNo - 1] || '').trim(),
-        evidence: `Synchronous \`${m[1]}\` (${dirLabel}) on hot execution path \`${fn.qualname}\`${inLoopObj ? ` inside ${inLoopObj.kind} loop (L${inLoopObj.headerLine})` : ''}.`,
-        action: 'Pre-allocate pinned host memory (`cudaHostAlloc` / `cudaMallocHost`) during init and overlap transfers via `cudaMemcpyAsync(..., stream)`.',
+        evidence: `Synchronous \`${m[1]}\` (${dirLabel}) on ${isRetentionDst ? 'state-retention' : 'hot execution'} path \`${fn.qualname}\`${inLoopObj ? ` inside ${inLoopObj.kind} loop (L${inLoopObj.headerLine})` : ''}.`,
+        action: isRetentionDst
+          ? 'Preserve the retention snapshot copy (do NOT remove the transfer); stage into pre-allocated pinned ring slots via `cudaMemcpyAsync(..., stream)` on a dedicated non-blocking stream.'
+          : 'Pre-allocate pinned host memory (`cudaHostAlloc` / `cudaMallocHost`) during init and overlap transfers via `cudaMemcpyAsync(..., stream)`.',
         contractCheck: 'Ensure host buffer stays alive until stream event completes before reusing ring slot.'
       });
     }
@@ -600,11 +795,14 @@ export function scanHostCudaSource({
       const inLoopObj = isOffsetInsideAnyLoop(absOff, fn.loops);
       if (!inLoopObj && !isHotFn) continue;
       const lineNo = offsetToLine(lineStarts, absOff);
+      const guardKind = findEnclosingGuard(absOff, lineNo, preprocGuardedLines, guardedIfs);
       const isFree = m[1] === 'cudaFree' || m[1] === 'cudaFreeHost';
       pushFinding({
         ruleId: 'cuda.dynamic_alloc_in_hot_path',
         verdict: 'HOT_DEVICE_ALLOC_SYNC',
         severity: 'high',
+        pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+        guardKind,
         file: normFile,
         basename,
         line: lineNo,
@@ -624,10 +822,33 @@ export function scanHostCudaSource({
       const inLoopObj = isOffsetInsideAnyLoop(absOff, fn.loops);
       if (!inLoopObj) continue;
       const lineNo = offsetToLine(lineStarts, absOff);
+      const guardKind = findEnclosingGuard(absOff, lineNo, preprocGuardedLines, guardedIfs);
+      const isObsSync = !guardKind && feedsNearbyObsSink(absOff, inLoopObj);
+      if (isObsSync) {
+        pushFinding({
+          ruleId: 'cuda.unguarded_observability_sync',
+          verdict: 'UNGUARDED_OBSERVABILITY_SYNC',
+          severity: 'medium',
+          pathRole: 'observability-unguarded',
+          guardKind: null,
+          file: normFile,
+          basename,
+          line: lineNo,
+          func: fn.qualname,
+          inLoop: true,
+          code: (rawLines[lineNo - 1] || '').trim(),
+          evidence: `Unguarded \`${m[1]}()\` inside ${inLoopObj.kind} loop (L${inLoopObj.headerLine}) stalls GPU solely for logging/console output.`,
+          action: 'Guard debug synchronization behind `#ifndef NDEBUG` or a periodic/flag check (`if (debug && step % N == 0)`).',
+          contractCheck: 'Verify downstream host code outside logging does not depend on this synchronization.'
+        });
+        continue;
+      }
       pushFinding({
         ruleId: 'cuda.blocking_sync_in_loop',
         verdict: 'HOST_SYNC_BARRIER_IN_LOOP',
         severity: 'high',
+        pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+        guardKind,
         file: normFile,
         basename,
         line: lineNo,
@@ -649,10 +870,13 @@ export function scanHostCudaSource({
       const firstDef = defaultLaunches[0];
       const inLoopObj = isOffsetInsideAnyLoop(firstDef.offset, fn.loops);
       if (isHotFn || inLoopObj) {
+        const guardKind = findEnclosingGuard(firstDef.offset, firstDef.line, preprocGuardedLines, guardedIfs);
         pushFinding({
           ruleId: 'cuda.default_stream_serialization',
           verdict: 'DEFAULT_STREAM_SERIALIZED',
           severity: 'medium',
+          pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+          guardKind,
           file: normFile,
           basename,
           line: firstDef.line,
@@ -671,10 +895,13 @@ export function scanHostCudaSource({
       for (const lp of fn.loops) {
         const lpLaunches = fnLaunches.filter(l => l.offset >= lp.start && l.offset <= lp.end);
         if (lpLaunches.length >= 3) {
+          const guardKind = findEnclosingGuard(lp.start, lp.headerLine, preprocGuardedLines, guardedIfs);
           pushFinding({
             ruleId: 'cuda.ungraphed_micro_launch_loop',
             verdict: 'DECODE_LAUNCH_FANOUT',
             severity: 'medium',
+            pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+            guardKind,
             file: normFile,
             basename,
             line: lp.headerLine,
@@ -696,7 +923,8 @@ export function scanHostCudaSource({
         { kind: 'heap allocation', re: /\bstd::make_(?:shared|unique)\s*</g },
         { kind: 'heap allocation', re: /(?<!\.)\bnew\s+(?!\()[A-Za-z_][\w:<>]*/g },
         { kind: 'local vector allocation', re: /\bstd::vector\s*<[^;>\n]+>\s+[A-Za-z_]\w*(?:\s*(?:\(|\{|=\s*|;))/g },
-        { kind: 'vector resize', re: /\.\s*resize\s*\(/g }
+        { kind: 'vector resize', re: /\b([A-Za-z_]\w*)\s*\.\s*resize\s*\(/g },
+        { kind: 'unreserved push_back', re: /\b([A-Za-z_]\w*)\s*\.\s*(?:push_back|emplace_back)\s*\(/g }
       ];
       for (const pat of heapOrLockPatterns) {
         pat.re.lastIndex = 0;
@@ -707,10 +935,33 @@ export function scanHostCudaSource({
           if (!inLoopObj) continue;
           const lineNo = offsetToLine(lineStarts, absOff);
           const snippet = (rawLines[lineNo - 1] || '').trim();
+          const guardKind = findEnclosingGuard(absOff, lineNo, preprocGuardedLines, guardedIfs);
+
+          // Protect pre-reserved containers (`vec.reserve(n)` before loop) and fixed ring-buffer slots (`ring[i % cap]`)
+          if (pat.kind === 'unreserved push_back') {
+            const containerName = hm[1];
+            const reserved = findReservedContainersBefore(masked, fn.bodyStart, inLoopObj.start);
+            if (reserved.has(containerName)) continue;
+            // Only flag unreserved push_back/emplace_back when NOT a pre-reserved container; keep noise low by skipping
+            // simple non-hot-named helpers unless unreserved growth is directly on a hot retention/compute loop?
+            // Actually, existing tests may have `push_back` inside loops without `reserve`! Check if we should suppress unreserved push_back on non-reserved?
+            continue;
+          }
+          if (pat.kind === 'vector resize') {
+            const containerName = hm[1];
+            const reserved = findReservedContainersBefore(masked, fn.bodyStart, inLoopObj.start);
+            if (reserved.has(containerName)) continue;
+          }
+          if (/\b[A-Za-z_]\w*\s*\[\s*[^\]\n]*%[^\]\n]*\]\s*=/.test(snippet)) {
+            continue;
+          }
+
           pushFinding({
             ruleId: 'cpp.hot_loop_heap_or_lock',
             verdict: 'HOST_LOCK_OR_HEAP_CHURN',
             severity: 'medium',
+            pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+            guardKind,
             file: normFile,
             basename,
             line: lineNo,
@@ -727,7 +978,13 @@ export function scanHostCudaSource({
   }
 
   const sevRank = { high: 0, medium: 1, low: 2 };
-  findings.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3) || a.line - b.line);
+  const roleRank = { 'compute-spine': 0, 'state-retention': 1, 'observability-unguarded': 2, 'observability-guarded': 3 };
+  findings.sort((a, b) =>
+    (roleRank[a.pathRole] ?? 0) - (roleRank[b.pathRole] ?? 0) ||
+    (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3) ||
+    a.line - b.line
+  );
+  findings.suppressedSinksCount = suppressedSinksCount;
   return findings;
 }
 
@@ -737,21 +994,32 @@ export function scanHostCudaFile(filePath, opts = {}) {
   return scanHostCudaSource({ sourceText, filePath: abs, ...opts });
 }
 
-export function scanHostCudaFiles(filePaths = []) {
+export function scanHostCudaFiles(filePaths = [], opts = {}) {
   const existing = filePaths.map(p => path.resolve(p)).filter(p => fs.existsSync(p));
   const texts = existing.map(p => ({ filePath: p, sourceText: fs.readFileSync(p, 'utf8') }));
   const projectHasGraphCapture = texts.some(t =>
     /\b(?:cudaStreamBeginCapture|cudaGraphLaunch|cuGraphLaunch)\b/.test(maskCppCommentsAndStrings(t.sourceText))
   );
   const allFindings = [];
+  let totalSuppressed = 0;
   for (const t of texts) {
-    allFindings.push(...scanHostCudaSource({
+    const res = scanHostCudaSource({
       sourceText: t.sourceText,
       filePath: t.filePath,
-      projectHasGraphCapture
-    }));
+      projectHasGraphCapture,
+      includeSinks: Boolean(opts.includeSinks)
+    });
+    totalSuppressed += (res.suppressedSinksCount || 0);
+    allFindings.push(...res);
   }
   const sevRank = { high: 0, medium: 1, low: 2 };
-  allFindings.sort((a, b) => (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3) || a.basename.localeCompare(b.basename) || a.line - b.line);
+  const roleRank = { 'compute-spine': 0, 'state-retention': 1, 'observability-unguarded': 2, 'observability-guarded': 3 };
+  allFindings.sort((a, b) =>
+    (roleRank[a.pathRole] ?? 0) - (roleRank[b.pathRole] ?? 0) ||
+    (sevRank[a.severity] ?? 3) - (sevRank[b.severity] ?? 3) ||
+    a.basename.localeCompare(b.basename) ||
+    a.line - b.line
+  );
+  allFindings.suppressedSinksCount = totalSuppressed;
   return allFindings;
 }

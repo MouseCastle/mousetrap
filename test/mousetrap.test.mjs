@@ -3356,6 +3356,124 @@ try {
     assert.equal(pcie.calibratedPreset.vramGBs, 2000);
   });
 
+  // 45. v0.7.0 Compute-Spine Isolation, Frame-Retention Copy Protection & Observability-Sink Gating
+  test('45. v0.7.0 compute-spine isolation, retention-copy protection, unguarded obs sync & --include-sinks', () => {
+    // A. Python: self.frames.append(frame.clone()) protected vs real redundant .contiguous().clone() on return spine
+    const pyDir = path.join(TMP_BUILD, 'v07_py');
+    fs.mkdirSync(pyDir, { recursive: true });
+    const pyFile = path.join(pyDir, 'pipeline.py');
+    fs.writeFileSync(pyFile, [
+      'import logging',
+      'import torch',
+      'logger = logging.getLogger(__name__)',
+      '',
+      'class InferenceRunner:',
+      '    def __init__(self):',
+      '        self.frames = []',
+      '',
+      '    def step(self, batch, step_idx, debug=False):',
+      '        out = None',
+      '        for frame in batch:',
+      '            # Retention snapshot copy: frame stays live on compute-spine -> MUST NOT emit CHAIN_REDUNDANT_COPY',
+      '            self.frames.append(frame.clone())',
+      '            # Guarded debug sync: suppressed by default',
+      '            if debug and step_idx % 60 == 0:',
+      '                logger.debug(f"dbg={frame.mean().item()}")',
+      '            # Unguarded observability sync -> PY_UNGUARDED_OBSERVABILITY_SYNC',
+      '            logger.debug(f"max={frame.max().item()}")',
+      '            # Real redundant copy on compute-spine -> MUST still be caught',
+      '            y = frame.contiguous().clone()',
+      '            out = y',
+      '        return out',
+      ''
+    ].join('\n'), 'utf8');
+
+    const pyRes = runAnalysis({
+      sourcePath: pyFile,
+      staticOnly: true,
+      lutPaths: [TPL_TORCH]
+    });
+    assert.ok(pyRes.report.summary.suppressedSinksCount >= 1,
+      `Expected guarded debug / retention copies suppressed, got suppressedSinksCount=${pyRes.report.summary.suppressedSinksCount}`);
+    // Retention snapshot `self.frames.append(frame.clone())` (line 13) must NOT emit CHAIN_REDUNDANT_COPY or static copy deletion
+    const retChains = (pyRes.report.opChains || []).filter(c => c.startLine === 13 || c.endLine === 13);
+    assert.equal(retChains.length, 0,
+      `Retention snapshot self.frames.append(frame.clone()) must NOT trigger CHAIN_REDUNDANT_COPY; got ${JSON.stringify(retChains)}`);
+    // Real redundant `.contiguous().clone()` on compute-spine (line 20) MUST still be caught
+    const spineChain = (pyRes.report.opChains || []).find(c => c.pattern === 'CHAIN_REDUNDANT_COPY' && c.startLine === 20);
+    assert.ok(spineChain,
+      `Real redundant .contiguous().clone() on compute-spine must still be caught; opChains=${JSON.stringify(pyRes.report.opChains)}`);
+    // Unguarded `logger.debug(f"max={frame.max().item()}")` (line 18) -> PY_UNGUARDED_OBSERVABILITY_SYNC
+    const obsSync = pyRes.report.priorities.find(p => p.verdict === 'PY_UNGUARDED_OBSERVABILITY_SYNC' && p.line === 18);
+    assert.ok(obsSync,
+      `Unguarded logger.debug(frame.max().item()) must emit PY_UNGUARDED_OBSERVABILITY_SYNC; priorities=${JSON.stringify(pyRes.report.priorities)}`);
+    // Guarded `if debug and step_idx % 60 == 0:` (line 16) must be hidden by default
+    assert.equal(pyRes.report.priorities.some(p => p.line === 16), false);
+
+    // B. C++ / CUDA host scanner: frames.reserve(n) + push_back -> 0 heap-churn FP;
+    //    #ifndef NDEBUG and `if (dump && step % 60 == 0)` cudaMemcpy -> 0 default findings, visible with includeSinks: true;
+    //    unguarded D2H feeding printf -> UNGUARDED_OBSERVABILITY_SYNC
+    const cppSrc = [
+      '#include <vector>',
+      '#include <cstdio>',
+      'struct Frame { float v; };',
+      'void step_loop(float* d_out, float* h_dbg, int n, bool dump) {',
+      '  std::vector<Frame> frames;',
+      '  frames.reserve(n);',
+      '  for (int step = 0; step < n; ++step) {',
+      '    frames.push_back(Frame{1.0f});',
+      '#ifndef NDEBUG',
+      '    cudaMemcpy(h_dbg, d_out, 64, cudaMemcpyDeviceToHost);',
+      '#endif',
+      '    if (dump && step % 60 == 0) {',
+      '      cudaMemcpy(h_dbg, d_out, 64, cudaMemcpyDeviceToHost);',
+      '    }',
+      '  }',
+      '}',
+      ''
+    ].join('\n');
+
+    const defaultHost = scanHostCudaSource({ sourceText: cppSrc, filePath: 'guarded.cu' });
+    assert.equal(defaultHost.length, 0,
+      `frames.reserve+push_back + #ifndef NDEBUG + periodic dump cudaMemcpy must yield 0 default findings; got ${JSON.stringify(defaultHost)}`);
+    assert.equal(defaultHost.suppressedSinksCount, 2,
+      `Expected 2 suppressed observability-guarded sinks, got ${defaultHost.suppressedSinksCount}`);
+
+    const withSinks = scanHostCudaSource({ sourceText: cppSrc, filePath: 'guarded.cu', includeSinks: true });
+    assert.equal(withSinks.length, 2,
+      `includeSinks: true must expose both guarded cudaMemcpy sinks; got ${withSinks.length}`);
+    assert.ok(withSinks.every(f => f.pathRole === 'observability-guarded'));
+
+    // Unguarded D2H feeding printf -> UNGUARDED_OBSERVABILITY_SYNC
+    const unguardedObsCpp = [
+      'void step_log(float* d_out, float* h_val, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    cudaMemcpy(h_val, d_out, sizeof(float), cudaMemcpyDeviceToHost);',
+      '    printf("v=%f\\n", *h_val);',
+      '  }',
+      '}',
+      ''
+    ].join('\n');
+    const obsHost = scanHostCudaSource({ sourceText: unguardedObsCpp, filePath: 'obs.cu' });
+    assert.equal(obsHost.length, 1);
+    assert.equal(obsHost[0].verdict, 'UNGUARDED_OBSERVABILITY_SYNC');
+    assert.equal(obsHost[0].pathRole, 'observability-unguarded');
+
+    // Retention D2H buffer copy -> state-retention, never recommends deleting the copy
+    const retD2hCpp = [
+      'void step_archive(float* d_out, float* saved_frames, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    cudaMemcpy(saved_frames, d_out, 4096, cudaMemcpyDeviceToHost);',
+      '  }',
+      '}',
+      ''
+    ].join('\n');
+    const retHost = scanHostCudaSource({ sourceText: retD2hCpp, filePath: 'ret.cu' });
+    assert.equal(retHost.length, 1);
+    assert.equal(retHost[0].pathRole, 'state-retention');
+    assert.match(retHost[0].action, /Preserve the retention snapshot copy|cudaMemcpyAsync/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

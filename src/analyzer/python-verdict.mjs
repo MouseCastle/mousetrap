@@ -200,14 +200,86 @@ export function diagnosePython({
   kineto = null,
   dynamo = null,
   cpuProf = null,
-  probeRuns = null
+  probeRuns = null,
+  includeSinks = false
 }) {
-  const candidates = lutResult?.candidates || [];
+  const rawCandidates = lutResult?.candidates || [];
   const loadedRules = lutResult?.loadedRules || [];
   const lutFiles = lutResult?.loadedFiles || [];
   const lutRuleCount = lutResult?.ruleCount ?? 0;
-  const opChains = scanResult ? analyzeOpChains({ scanResult, loadedRules, sourcePath }) : [];
+  const opChains = scanResult ? analyzeOpChains({ scanResult, loadedRules, sourcePath, includeSinks }) : [];
   const uncertainty = [];
+
+  // Detect unguarded `.item()` / `.cpu()` / `.numpy()` / `nonzero()` inside observability calls
+  // (e.g. `logger.debug(f"max={logits.max().item()}")` with `guardKind === null`) even without a LUT!
+  const OBS_SYNC_ATTRS = new Set(['item', 'tolist', 'cpu', 'numpy', 'nonzero']);
+  const obsSyncFindings = [];
+  const obsSyncLines = new Set();
+  const guardedSiteLines = new Set();
+  const retentionSiteLines = new Set();
+
+  for (const s of (scanResult?.sites || [])) {
+    if (s.dataflowRole === 'observability-guarded') guardedSiteLines.add(s.line);
+    if (s.dataflowRole === 'state-retention') retentionSiteLines.add(s.line);
+    if (
+      s.nodeType === 'call' &&
+      s.inObservabilityArg &&
+      !s.guardKind &&
+      (OBS_SYNC_ATTRS.has(s.attr) || s.resolvedCallee === 'torch.nonzero')
+    ) {
+      if (!obsSyncLines.has(s.line)) {
+        obsSyncLines.add(s.line);
+        const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
+        obsSyncFindings.push({
+          ruleId: 'py.unguarded_observability_sync',
+          trait: 'IMPLICIT_GPU_SYNC',
+          verdict: 'PY_UNGUARDED_OBSERVABILITY_SYNC',
+          severity: 'medium',
+          confidence: 'static-heuristic',
+          dataflowRole: 'observability-unguarded',
+          target: `${baseName}:${s.line} (${s.func})`,
+          file: sourcePath,
+          line: s.line,
+          func: s.func,
+          loopDepth: s.loopDepth || 0,
+          inForward: s.funcName === 'forward',
+          callee: s.resolvedCallee || s.rawCallee,
+          code: s.code,
+          wallSharePct: null,
+          wastedEffort: false,
+          evidence: `Unguarded GPU-to-host sync \`${s.resolvedCallee || s.rawCallee}\` executes inside an observability/logging argument (\`${s.code}\`) even when log level is disabled.`,
+          action: 'Gate with `if logger.isEnabledFor(logging.DEBUG):` or periodic sampling (`if step % N == 0:`) so disabled logging does not stall GPU execution.'
+        });
+      }
+    }
+  }
+
+  let suppressedSinksCount = 0;
+  let retentionProtectedCount = 0;
+  const SNAPSHOT_COPY_CALLEE_RE = /(?:^|\.)(?:clone|copy|deepcopy|cpu|numpy|contiguous|detach|array)$/;
+  const candidates = [];
+  for (const c of rawCandidates) {
+    // Deduplicate against dedicated PY_UNGUARDED_OBSERVABILITY_SYNC on the same line
+    if (obsSyncLines.has(c.line) && (c.trait === 'IMPLICIT_GPU_SYNC' || c.inObservabilityArg)) {
+      continue;
+    }
+    if (!includeSinks && c.dataflowRole === 'observability-guarded') {
+      suppressedSinksCount++;
+      continue;
+    }
+    const isSnapshotCopyOrD2h = Boolean(
+      c.domainTransition === 'device->host' ||
+      SNAPSHOT_COPY_CALLEE_RE.test(c.callee || '')
+    );
+    if (c.dataflowRole === 'state-retention' && isSnapshotCopyOrD2h) {
+      retentionProtectedCount++;
+      if (!includeSinks) {
+        suppressedSinksCount++;
+        continue;
+      }
+    }
+    candidates.push(c);
+  }
 
   if (scanResult?.parser === 'js-fallback') {
     uncertainty.push('Python interpreter was not found on PATH; used lightweight JS fallback scanner (pass --python <path> for full Python AST precision).');
@@ -225,23 +297,33 @@ export function diagnosePython({
   // Case 1: Static-only scan (no profiler attached) -> static-heuristic only, NEVER claim confirmed hotness
   if (!hasProfiler) {
     uncertainty.push('Static Python AST + LUT scan only: actual wall-time share and GPU idle gaps are unmeasured. Attach `--kineto <trace.json>`, `--dynamo-log <log>`, or `--scalene/--pyspy <prof.json>` (or run with `mousetrap_probe.py`) to confirm hot paths and filter <5% cold lines.');
-    const staticFindings = candidates.map(c => ({
-      ...c,
-      verdict: traitToVerdict(c.trait),
-      confidence: 'static-heuristic',
-      wallSharePct: null,
-      wastedEffort: false,
-      evidence: `${c.explanation} (loopDepth=${c.loopDepth}, inForward=${c.inForward})`,
-      action: c.fixPattern
-    }));
+    const staticFindings = [
+      ...candidates.map(c => ({
+        ...c,
+        verdict: traitToVerdict(c.trait),
+        confidence: 'static-heuristic',
+        wallSharePct: null,
+        wastedEffort: false,
+        evidence: `${c.explanation} (loopDepth=${c.loopDepth}, inForward=${c.inForward})`,
+        action: c.fixPattern
+      })),
+      ...obsSyncFindings
+    ];
+
+    const hasObsSyncOnly = staticFindings.length > 0 && staticFindings.every(f => f.verdict === 'PY_UNGUARDED_OBSERVABILITY_SYNC') && opChains.length === 0;
+    const staticVerdict = hasObsSyncOnly
+      ? 'PY_UNGUARDED_OBSERVABILITY_SYNC'
+      : ((staticFindings.length > 0 || opChains.length > 0) ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN');
 
     return {
       ok: true,
       confidence: 'static-heuristic',
-      verdict: (staticFindings.length > 0 || opChains.length > 0) ? 'PY_STATIC_CANDIDATES' : 'PY_STATIC_CLEAN',
-      action: (staticFindings.length > 0 || opChains.length > 0)
-        ? 'Confirm which static candidates / fast-route op chains sit on the critical path (>=5% wall time) using a profiler before editing, and gate rewrites with `verify_equivalence`.'
-        : 'No static LUT anti-patterns detected; attach a runtime profiler (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `--dynamo-log`) to measure actual hot functions.',
+      verdict: staticVerdict,
+      action: hasObsSyncOnly
+        ? obsSyncFindings[0].action
+        : ((staticFindings.length > 0 || opChains.length > 0)
+          ? 'Confirm which static candidates / fast-route op chains sit on the critical path (>=5% wall time) using a profiler before editing, and gate rewrites with `verify_equivalence`.'
+          : 'No static LUT anti-patterns detected; attach a runtime profiler (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, or `--dynamo-log`) to measure actual hot functions.'),
       summary: {
         parser: scanResult?.parser || 'none',
         pythonVersion: scanResult?.pythonVersion || null,
@@ -251,6 +333,8 @@ export function diagnosePython({
         lutRuleCount,
         staticCandidateCount: staticFindings.length,
         opChainCount: opChains.length,
+        suppressedSinksCount,
+        retentionProtectedCount,
         confirmedHotCount: 0,
         coldGuardedCount: 0
       },
@@ -315,12 +399,61 @@ export function diagnosePython({
         continue;
       }
 
+      if (!includeSinks && guardedSiteLines.has(loc.line)) {
+        suppressedSinksCount++;
+        continue;
+      }
+
+      // State-retention transfers (`frames.append(gpu_frame.cpu())`): never recommend deleting
+      // the snapshot copy; only flag if synchronous pageable D2H exceeds >= 15% of wall time.
+      if (retentionSiteLines.has(loc.line)) {
+        const wallUs = s.traceWallUs || 1;
+        const d2hPct = +(((loc.pageableMemcpyUs || loc.d2hUs || 0) / wallUs) * 100).toFixed(1);
+        if (d2hPct < 15) {
+          suppressedSinksCount++;
+          continue;
+        }
+        priorities.push({
+          verdict: 'PY_PAGEABLE_OR_HIDDEN_COPY',
+          confidence: 'profiler-confirmed',
+          source: 'kineto',
+          dataflowRole: 'state-retention',
+          retentionSafety: 'RETENTION_SNAPSHOT_PROTECTED',
+          target: `${loc.basename}:${loc.line} (${loc.func})`,
+          file: loc.file,
+          line: loc.line,
+          frameLine: loc.line,
+          func: loc.func,
+          wallSharePct: loc.wallSharePct,
+          pyWallUs: loc.pyWallUs,
+          d2hUs: loc.d2hUs,
+          pageableMemcpyUs: loc.pageableMemcpyUs,
+          evidence: `State-retention D2H snapshot transfer spent ${d2hPct}% of wall time (${loc.pageableMemcpyUs || loc.d2hUs} us) on \`${loc.basename}:${loc.line}\`.`,
+          action: 'Preserve the snapshot copy (do NOT delete `.clone()`/`.cpu()`); stage into pre-allocated pinned host ring slots via `.to("cpu", non_blocking=True)` on a dedicated stream.'
+        });
+        continue;
+      }
+
+      // Unguarded observability sync site confirmed on hot Kineto timeline
+      if (obsSyncLines.has(loc.line)) {
+        const obs = obsSyncFindings.find(f => f.line === loc.line);
+        priorities.push({
+          ...obs,
+          confidence: 'profiler-confirmed',
+          source: 'kineto',
+          wallSharePct: loc.wallSharePct,
+          syncUs: loc.syncUs
+        });
+        continue;
+      }
+
       const diag = classifyHotLocation(loc, s, matchedLut);
       const lutFirst = matchedLut[0] || null;
       priorities.push({
         verdict: diag.verdict,
         confidence: 'profiler-confirmed',
         source: 'kineto',
+        dataflowRole: lutFirst?.dataflowRole || 'compute-spine',
         target: `${loc.basename}:${lutFirst ? lutFirst.line : loc.line} (${loc.func})`,
         file: loc.file,
         line: lutFirst ? lutFirst.line : loc.line,
@@ -707,6 +840,8 @@ export function diagnosePython({
       lutRuleCount,
       staticCandidateCount: candidates.length,
       opChainCount: opChains.length,
+      suppressedSinksCount,
+      retentionProtectedCount,
       confirmedHotCount: priorities.length,
       coldGuardedCount: wastedEffortWarnings.length,
       ...(kineto ? kineto.summary : {}),

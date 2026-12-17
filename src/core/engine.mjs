@@ -259,6 +259,7 @@ export function runAnalysis({
   liveHw = false,
   noLiveHw = false,
   nvidiaSmiCsv = null,
+  includeSinks = false,
   blockDim = null,
   dynamicSmemBytes = 0,
   ptxasLogPath = null,
@@ -375,7 +376,7 @@ export function runAnalysis({
 
     const dbAllIncludes = db ? mergeUniqueList(allIncludes, db.entries.flatMap(e => e.includeDirs)) : allIncludes;
     const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
-    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles, { includeSinks });
     const affineStrideFindings = collected.allCppCudaFiles.flatMap(fp => {
       try { return analyzeSourceAffineStrides(fs.readFileSync(fp, 'utf8'), fp); } catch { return []; }
     });
@@ -457,6 +458,7 @@ export function runAnalysis({
         functions,
         structs: [...structsMap.values()],
         hostFindings,
+        summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
         affineStrideFindings,
         ...(ncuReport ? { ncu: ncuReport } : {}),
         ...(nsysReport ? { nsys: nsysReport } : {}),
@@ -553,7 +555,7 @@ export function runAnalysis({
     const dbAllIncludes = db ? mergeUniqueList(allIncludes, db.entries.flatMap(e => e.includeDirs)) : allIncludes;
 
     const structsMap = collectStructsFromFiles(collected.allCppCudaFiles, dbAllIncludes);
-    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles);
+    const hostFindings = scanHostCudaFiles(collected.allCppCudaFiles, { includeSinks });
     const affineStrideFindings = collected.allCppCudaFiles.flatMap(fp => {
       try { return analyzeSourceAffineStrides(fs.readFileSync(fp, 'utf8'), fp); } catch { return []; }
     });
@@ -646,7 +648,7 @@ export function runAnalysis({
         const scanResult = scanPythonFile({ sourcePath: pyPath, pythonBin });
         const loadedLut = loadLutRules({ lutPaths, sourcePath: pyPath, autoDiscover: true });
         const lutResult = matchPythonLut(scanResult, loadedLut);
-        const diag = diagnosePython({ sourcePath: pyPath, scanResult, lutResult, kineto: null });
+        const diag = diagnosePython({ sourcePath: pyPath, scanResult, lutResult, kineto: null, includeSinks });
         pythonSummaries.push({
           file: path.basename(pyPath),
           path: pyPath,
@@ -681,6 +683,7 @@ export function runAnalysis({
       structs: [...structsMap.values()],
       kernels,
       hostFindings,
+      summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings,
       pythonSummaries,
       ...(tuErrors.length > 0 ? { tuErrors } : {})
@@ -806,7 +809,7 @@ export function runAnalysis({
           try { if (fs.existsSync(tmpProf)) fs.unlinkSync(tmpProf); } catch {}
         }
       }
-      const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto, dynamo, cpuProf });
+      const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto, dynamo, cpuProf, includeSinks });
       const report = {
         schema: 'mousetrap-ir/0.3',
         mode: 'python',
@@ -859,7 +862,7 @@ export function runAnalysis({
         const autoDiff = analyzedRuns.length >= 2
           ? diffRuns(analyzedRuns[0], analyzedRuns[analyzedRuns.length - 1])
           : null;
-        const pyDiag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, probeRuns: analyzedRuns });
+        const pyDiag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, probeRuns: analyzedRuns, includeSinks });
         const report = {
           schema: 'mousetrap-ir/0.3',
           mode: 'runtime',
@@ -880,7 +883,7 @@ export function runAnalysis({
       }
     }
 
-    const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto: null });
+    const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto: null, includeSinks });
     const report = {
       schema: 'mousetrap-ir/0.3',
       mode: 'python',
@@ -976,7 +979,7 @@ export function runAnalysis({
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
     const cudaSrcText = isCudaSource(absSource) ? fs.readFileSync(absSource, 'utf8') : '';
     const hostFindings = isCudaSource(absSource)
-      ? scanHostCudaSource({ sourceText: cudaSrcText, filePath: absSource })
+      ? scanHostCudaSource({ sourceText: cudaSrcText, filePath: absSource, includeSinks })
       : [];
     const affineStrideFindings = isCudaSource(absSource)
       ? analyzeSourceAffineStrides(cudaSrcText, absSource)
@@ -991,6 +994,7 @@ export function runAnalysis({
       toolchain: cuRes.toolchain,
       kernels: cuRes.kernels,
       hostFindings,
+      summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings,
       ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
       ...(ncuReport ? { ncu: ncuReport } : {}),
@@ -1023,7 +1027,7 @@ export function runAnalysis({
   }
 
   const structsMap = scanIncludedStructs(srcText, absSource, effectiveIncludes);
-  const hostFindings = scanHostCudaSource({ sourceText: srcText, filePath: absSource });
+  const hostFindings = scanHostCudaSource({ sourceText: srcText, filePath: absSource, includeSinks });
   const affineStrideFindings = analyzeSourceAffineStrides(srcText, absSource);
   const fnMap = parseFunctions(srcText);
   const vecByLine = adapter.parseRemarks
@@ -1062,6 +1066,7 @@ export function runAnalysis({
       functions: [...fnFactsMap.values()].filter(f => f.found && f.fnName !== 'main'),
       structs: [...structsMap.values()],
       hostFindings,
+      summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings
     };
   } else {

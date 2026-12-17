@@ -113,8 +113,13 @@ function isStageWithinRooflineCeiling(stage) {
 }
 
 function selectPrimaryTarget(report) {
-  const hostFindings = Array.isArray(report?.hostFindings) ? report.hostFindings : [];
-  const highArch = hostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict));
+  const rawHostFindings = Array.isArray(report?.hostFindings) ? report.hostFindings : [];
+  const hostFindings = rawHostFindings.filter(f => f.pathRole !== 'observability-guarded');
+  const highArch = hostFindings.filter(f =>
+    (f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)) &&
+    f.pathRole !== 'state-retention' &&
+    f.pathRole !== 'observability-unguarded'
+  );
 
   // 1. High-severity host-device / pipeline architectural defect (fix architecture before micro-optimizing kernels)
   if (highArch.length > 0) {
@@ -215,8 +220,13 @@ function selectPrimaryTarget(report) {
     };
   }
 
-  // 4. Medium-severity host-device / pipeline architecture defects
-  const medArch = hostFindings.filter(f => f.severity !== 'high');
+  // 4. Medium-severity host-device / pipeline architecture defects (prioritize compute-spine over sinks/retention)
+  const medArch = hostFindings
+    .filter(f => !highArch.includes(f))
+    .sort((a, b) => {
+      const rank = { 'compute-spine': 0, 'observability-unguarded': 1, 'state-retention': 2 };
+      return (rank[a.pathRole] ?? 0) - (rank[b.pathRole] ?? 0);
+    });
   if (medArch.length > 0) {
     const f = medArch[0];
     return {
@@ -225,6 +235,7 @@ function selectPrimaryTarget(report) {
       file: f.file || f.basename || null,
       line: f.line || null,
       verdict: f.verdict,
+      pathRole: f.pathRole || 'compute-spine',
       expectedMaxWallGainPct: null,
       action: f.action,
       requiredContractChecks: [
@@ -237,7 +248,10 @@ function selectPrimaryTarget(report) {
   // 5. Python hotspots (direct python mode or pythonAnalysis attached to runtime probe)
   const pyObj = report?.mode === 'python' ? report : report?.pythonAnalysis;
   if (pyObj && Array.isArray(pyObj.priorities) && pyObj.priorities.length > 0) {
-    const p = pyObj.priorities.find(x => x.verdict && !CLEAN_VERDICTS.has(x.verdict));
+    const actionablePy = pyObj.priorities.filter(x =>
+      x.verdict && !CLEAN_VERDICTS.has(x.verdict) && x.dataflowRole !== 'observability-guarded'
+    );
+    const p = actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine') || actionablePy[0];
     if (p) {
       return {
         kind: 'python-hotspot',
@@ -245,6 +259,7 @@ function selectPrimaryTarget(report) {
         file: p.file || report.sourceFile || null,
         line: p.line || null,
         verdict: p.verdict,
+        dataflowRole: p.dataflowRole || 'compute-spine',
         expectedMaxWallGainPct: p.wallSharePct != null ? +(p.wallSharePct * 0.5).toFixed(1) : null,
         action: p.action,
         requiredContractChecks: [

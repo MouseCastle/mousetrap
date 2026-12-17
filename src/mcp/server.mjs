@@ -35,6 +35,7 @@ export const TOOLS = [
         gpuPreset: { type: 'string', description: 'Optional GPU preset (l4, rtx4090, a100, h100, h100pcie, b200)' },
         liveHw: { type: 'boolean', description: 'Optional: query local nvidia-smi to auto-calibrate PCIe/SXM VRAM, clock-throttled compute, & PCIe link ceilings' },
         noLiveHw: { type: 'boolean', description: 'Optional: disable automatic live nvidia-smi hardware probing' },
+        includeSinks: { type: 'boolean', description: 'Optional: include observability-guarded debug/logging/periodic sinks in findings (default false)' },
         blockDim: { type: 'number', description: 'Optional CUDA blockDim override for occupancy model' },
         dynamicSmemBytes: { type: 'number', description: 'Optional CUDA dynamic shared memory bytes for occupancy model' },
         ptxasLogPath: { type: 'string', description: 'Optional ptxas -v log path paired with a .ptx file' },
@@ -48,6 +49,7 @@ export const TOOLS = [
         cprofilePath: { type: 'string', description: 'Optional mousetrap-cprofile/1 JSON profile path to fuse with a .py file' },
         profileCpu: { type: 'boolean', description: 'If true on a .py input, execute under zero-dependency stdlib cProfile and fuse with Python AST + LUT' },
         lutPaths: { type: 'array', items: { type: 'string' }, description: 'Optional project LUT JSON file paths (mousetrap-lut/1); auto-discovers .mousetrap.lut.json if omitted' },
+        includeSinks: { type: 'boolean', description: 'Optional: include observability-guarded debug/logging/periodic sinks (default false)' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for AST scanning / execution' },
         peakBwGBs: { type: 'number', description: 'Optional host STREAM peak bandwidth reference in GB/s (default 48)' },
         exportHtmlPath: { type: 'string', description: 'Optional path to export a static HTML report' },
@@ -69,6 +71,7 @@ export const TOOLS = [
         blockDim: { type: 'number', description: 'Optional CUDA blockDim override' },
         dynamicSmemBytes: { type: 'number', description: 'Optional CUDA dynamic shared memory bytes' },
         lutPaths: { type: 'array', items: { type: 'string' }, description: 'Optional project LUT JSON file paths (mousetrap-lut/1); auto-discovers .mousetrap.lut.json if omitted' },
+        includeSinks: { type: 'boolean', description: 'Optional: include observability-guarded debug/logging/periodic sinks (default false)' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for .py AST scan' }
       },
       required: ['sourcePath']
@@ -103,6 +106,7 @@ export const TOOLS = [
         gpuPreset: { type: 'string', description: 'Optional GPU preset (l4, rtx4090, a100, h100, h100pcie, b200)' },
         liveHw: { type: 'boolean', description: 'Optional: auto-calibrate hardware roofline ceilings via local nvidia-smi' },
         noLiveHw: { type: 'boolean', description: 'Optional: disable automatic live nvidia-smi probing' },
+        includeSinks: { type: 'boolean', description: 'Optional: include observability-guarded debug/logging/periodic sinks (default false)' },
         baselinePath: { type: 'string', description: 'Optional baseline IR JSON path to gate against regressions / SEMANTIC_DRIFT' },
         maxArchDefects: { type: 'number', description: 'Maximum allowed high-severity host-device architecture defects (default 0)' },
         includeDirs: { type: 'array', items: { type: 'string' } },
