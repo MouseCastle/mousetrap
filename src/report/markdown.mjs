@@ -438,6 +438,17 @@ export function formatPythonMarkdown(report) {
     out.push('');
   }
 
+  const layouts = report.tensorLayouts || [];
+  if (layouts.length > 0) {
+    out.push('### Captured Runtime Tensor/Array Layouts (Zero-Touch Sniffer)');
+    out.push('| Location | Arg | Shape | Strides (elems) | Contiguous | Device | Dynamic |');
+    out.push('|---|---|---|---|---|---|---|');
+    for (const tl of layouts.slice(0, 10)) {
+      out.push(`| \`${tl.basename || tl.file}:L${tl.line} (${tl.func})\` | \`${tl.argName}\` | \`[${(tl.shape || []).join(', ')}]\` | \`[${(tl.strides || []).join(', ')}]\` | ${tl.isContiguous ? 'yes' : `**NO** (inner=${tl.innerStride})`} | ${tl.device} | ${tl.dynamicShape ? 'yes' : 'no'} |`);
+    }
+    out.push('');
+  }
+
   const unc = report.uncertainty || [];
   if (unc.length > 0) {
     out.push('### Uncertainty / Profiler Cross-Check');

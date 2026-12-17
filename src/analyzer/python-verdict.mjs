@@ -102,6 +102,29 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
     };
   }
 
+  // 3A. Tensor Core misaligned GEMM shape/stride or align1/align2 fallback kernel
+  if (Array.isArray(loc.misalignedGemmOps) && loc.misalignedGemmOps.length > 0) {
+    const mg = loc.misalignedGemmOps[0];
+    return {
+      verdict: 'PY_TENSORCORE_MISALIGNED_SHAPE',
+      evidence: `Hot op \`${mg.op}\` (${loc.wallSharePct}% wall) triggered Tensor Core alignment degradation: ${mg.reason}.`,
+      action: 'Pad K/N dimensions or leading stride to a multiple of 8/16 elements (16B alignment) so cuBLAS/CUTLASS uses aligned Tensor Core MMA kernels instead of align1/align2 fallbacks.'
+    };
+  }
+
+  // 3B. Non-contiguous runtime view (`Input Strides` innerStride > 1) or paired hidden aten::contiguous copy
+  if (Array.isArray(loc.nonContiguousOps) && loc.nonContiguousOps.length > 0) {
+    const nc = loc.nonContiguousOps[0];
+    const hiddenNote = (loc.hiddenCopyOps && loc.hiddenCopyOps.length > 0)
+      ? ` + hidden materialization copy \`${loc.hiddenCopyOps[0].op}\` (${loc.atenCopyUs} us)`
+      : '';
+    return {
+      verdict: 'PY_RUNTIME_NON_CONTIGUOUS_VIEW',
+      evidence: `Hot op \`${nc.op}\` (${loc.wallSharePct}% wall) received non-contiguous input dims=[${nc.dims.join(', ')}] strides=[${nc.strides.join(', ')}] (innerStride=${nc.innerStride})${hiddenNote}.`,
+      action: 'Fuse transpose into GEMM (`transpose_b`) or `permute` at the producer boundary, or materialize `.contiguous()` once outside the hot loop.'
+    };
+  }
+
   // 3. Pageable H2D / hidden copy / layout copy
   if (
     pageableSharePct >= 8 ||
@@ -421,7 +444,25 @@ export function diagnosePython({
         (s.func === loc.func || s.func.endsWith(`.${loc.func}`))
       ));
 
-      if (loc.copyMbS >= 200 || (lutFirst?.trait === 'HIDDEN_COPY_LAYOUT' && loc.copyMbS >= 50)) {
+      const matchedLayouts = (cpuProf.tensorLayouts || []).filter(tl =>
+        tl.func === loc.func && sameSourceFile(tl.file, tl.basename, loc.file)
+      );
+      const nonContigLayout = matchedLayouts.find(tl => !tl.isContiguous && tl.innerStride > 1) || null;
+      const misalignedLayout = matchedLayouts.find(tl =>
+        /float16|half|bfloat16|bf16|<f2|f16/i.test(tl.dtype || '') &&
+        tl.shape.length >= 2 &&
+        ((tl.shape[tl.shape.length - 1] % 8 !== 0) || (tl.ptrMod128 != null && tl.ptrMod128 % 16 !== 0))
+      ) || null;
+
+      if (nonContigLayout) {
+        verdict = 'PY_RUNTIME_NON_CONTIGUOUS_VIEW';
+        evidence = `${cpuProf.profiler} hot function (${loc.wallSharePct}% CPU share) received non-contiguous \`${nonContigLayout.argName}\` (shape=[${nonContigLayout.shape.join(', ')}], strides=[${nonContigLayout.strides.join(', ')}], innerStride=${nonContigLayout.innerStride}, is_contiguous=false, device=${nonContigLayout.device}${nonContigLayout.dynamicShape ? ', dynamic_shape=true' : ''}).`;
+        action = 'Fuse transpose into GEMM `transpose_b` / `permute` at the producer boundary, or convert to a C-contiguous layout (`np.ascontiguousarray` / `.contiguous()`) once outside the hot loop.';
+      } else if (misalignedLayout) {
+        verdict = 'PY_TENSORCORE_MISALIGNED_SHAPE';
+        evidence = `${cpuProf.profiler} hot function (${loc.wallSharePct}% CPU share) received misaligned low-precision \`${misalignedLayout.argName}\` (dtype=${misalignedLayout.dtype}, shape=[${misalignedLayout.shape.join(', ')}], ptr_mod_128=${misalignedLayout.ptrMod128 ?? 'n/a'}).`;
+        action = 'Pad channel/innermost dimension to a multiple of 8/16 elements (16B alignment) for aligned SIMD / Tensor Core loads.';
+      } else if (loc.copyMbS >= 200 || (lutFirst?.trait === 'HIDDEN_COPY_LAYOUT' && loc.copyMbS >= 50)) {
         verdict = 'PY_PAGEABLE_OR_HIDDEN_COPY';
         evidence = `${cpuProf.profiler} measured ${loc.copyMbS} MB/s memory copy traffic (${loc.wallSharePct}% CPU share)` +
           (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
@@ -632,6 +673,7 @@ export function diagnosePython({
     wastedEffortWarnings,
     topKernels: kineto?.topKernels || [],
     topNativeFrames: cpuProf?.topNativeFrames || [],
+    tensorLayouts: cpuProf?.tensorLayouts || [],
     uncertainty
   };
 }

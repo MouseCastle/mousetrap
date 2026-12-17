@@ -415,6 +415,41 @@ export function parseCProfileJson(rawJsonOrObj) {
     warnings: entries.length > 0 && totalSelfUs > 0 ? [] : ['cProfile JSON contained zero timed entries.']
   };
 
+  const tensorLayouts = (Array.isArray(data.tensorLayouts) ? data.tensorLayouts : []).map(tl => {
+    const file = normalizePyFilePath(tl.file || '');
+    const shape = Array.isArray(tl.shape) ? tl.shape.map(Number) : [];
+    const strides = Array.isArray(tl.strides) ? tl.strides.map(Number) : [];
+    let innerStride = Number(tl.innerStride ?? tl.inner_stride);
+    if (!Number.isFinite(innerStride)) {
+      innerStride = 1;
+      for (let i = shape.length - 1; i >= 0; i--) {
+        if (shape[i] > 1 && strides[i] != null) { innerStride = strides[i]; break; }
+      }
+    }
+    const isContiguous = tl.is_contiguous !== undefined ? Boolean(tl.is_contiguous) : Boolean(tl.isContiguous ?? true);
+    const dynamicShape = Boolean(tl.dynamic_shape ?? tl.dynamicShape ?? false);
+    const ptrMod128 = tl.ptr_mod_128 !== undefined ? tl.ptr_mod_128 : (tl.ptrMod128 ?? null);
+    return {
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(tl.line || 0) || 0,
+      func: String(tl.func || '<unknown>'),
+      argName: String(tl.argName || tl.arg_name || 'arg'),
+      shape,
+      strides,
+      innerStride,
+      itemsize: Number(tl.itemsize || 0) || 0,
+      is_contiguous: isContiguous,
+      isContiguous,
+      ptr_mod_128: ptrMod128,
+      ptrMod128,
+      device: String(tl.device || 'cpu'),
+      dtype: String(tl.dtype || ''),
+      dynamic_shape: dynamicShape,
+      dynamicShape
+    };
+  });
+
   return {
     ok: true,
     profiler: 'cprofile',
@@ -426,10 +461,12 @@ export function parseCProfileJson(rawJsonOrObj) {
       nativePct: nativeShareOfCpuPct,
       pythonShareOfCpuPct,
       nativeShareOfCpuPct,
-      maxCopyMbS: 0
+      maxCopyMbS: 0,
+      tensorLayoutCount: tensorLayouts.length
     },
     hotLocations,
-    topNativeFrames: topNativeFrames.slice(0, 8)
+    topNativeFrames: topNativeFrames.slice(0, 8),
+    tensorLayouts
   };
 }
 

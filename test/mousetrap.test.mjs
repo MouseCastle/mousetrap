@@ -2406,6 +2406,151 @@ try {
     assert.match(checkBody.markdown, /MouseTrap Check Gate/);
   });
 
+  // 35. Zero-Touch Python `--profile-cpu` Runtime Tensor/Array Stride Sniffer (no `import mousetrap_probe` in user code)
+  test('35. Zero-touch Python --profile-cpu runtime tensor/array layout sniffer (PY_RUNTIME_NON_CONTIGUOUS_VIEW)', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) {
+      console.log('  (Python 3 not installed on host — skipped live zero-touch sniffer test)');
+      return;
+    }
+
+    const sniffDir = path.join(TMP_BUILD, 'py_zero_touch_sniff');
+    fs.mkdirSync(sniffDir, { recursive: true });
+    const pyScript = path.join(sniffDir, 'strided_infer.py');
+    // Note: ZERO `import mousetrap_probe` anywhere in user script!
+    fs.writeFileSync(pyScript, [
+      'class MockTensor:',
+      '    def __init__(self, shape, strides, elem_size=4, addr=4096 + 64, dev="cuda:0"):',
+      '        self.shape = tuple(shape)',
+      '        self._strides = tuple(strides)',
+      '        self._elem_size = elem_size',
+      '        self._addr = addr',
+      '        self.device = dev',
+      '        self.dtype = "torch.float32"',
+      '    def stride(self):',
+      '        return self._strides',
+      '    def element_size(self):',
+      '        return self._elem_size',
+      '    def is_contiguous(self):',
+      '        return self._strides[-1] == 1',
+      '    def data_ptr(self):',
+      '        return self._addr',
+      '',
+      'class MockArrayIface:',
+      '    def __init__(self, shape, byte_strides):',
+      '        self.__array_interface__ = {',
+      '            "shape": tuple(shape),',
+      '            "strides": tuple(byte_strides),',
+      '            "typestr": "<f4",',
+      '            "data": (8192, False),',
+      '            "version": 3,',
+      '        }',
+      '',
+      'def cold_init_view(buf):',
+      '    return buf.__array_interface__["shape"][0]',
+      '',
+      'def hot_row_kernel(mat):',
+      '    acc = 0',
+      '    for i in range(180000):',
+      '        acc += (i * 5) ^ (i >> 2)',
+      '    return acc + mat.shape[0]',
+      '',
+      'if __name__ == "__main__":',
+      '    t1 = MockTensor((512, 1024), (1, 512))',
+      '    t2 = MockTensor((256, 1024), (1, 256))',
+      '    arr = MockArrayIface((512, 1024), (4, 2048))',
+      '    _ = cold_init_view(arr)',
+      '    _ = hot_row_kernel(t1)',
+      '    _ = hot_row_kernel(t2)',
+      ''
+    ].join('\n'), 'utf8');
+
+    const { report, markdown } = runAnalysis({ sourcePath: pyScript, profileCpu: true });
+    assert.equal(report.mode, 'python');
+    assert.ok(Array.isArray(report.tensorLayouts) && report.tensorLayouts.length >= 2,
+      `Expected >=2 captured tensorLayouts, got: ${JSON.stringify(report.tensorLayouts)}`);
+
+    const hotLayout = report.tensorLayouts.find(tl => tl.func === 'hot_row_kernel' && tl.argName === 'mat');
+    assert.ok(hotLayout, `Missing hot_row_kernel mat layout: ${JSON.stringify(report.tensorLayouts)}`);
+    assert.equal(hotLayout.is_contiguous, false);
+    assert.equal(hotLayout.innerStride, 512);
+    assert.deepEqual(hotLayout.shape, [512, 1024]);
+    assert.deepEqual(hotLayout.strides, [1, 512]);
+    assert.equal(hotLayout.ptr_mod_128, 64);
+    assert.equal(hotLayout.dynamic_shape, true, 'Shape changed between call #1 and call #2 -> dynamic_shape must be true');
+
+    const arrLayout = report.tensorLayouts.find(tl => tl.func === 'cold_init_view' && tl.argName === 'buf');
+    assert.ok(arrLayout, 'Must also capture __array_interface__ byte-strided array normalized to element strides');
+    assert.deepEqual(arrLayout.strides, [1, 512]);
+    assert.equal(arrLayout.is_contiguous, false);
+
+    assert.equal(report.verdict, 'PY_RUNTIME_NON_CONTIGUOUS_VIEW');
+    assert.equal(report.agentPlan.status, 'ACTION_REQUIRED');
+    assert.equal(report.agentPlan.primaryTarget.verdict, 'PY_RUNTIME_NON_CONTIGUOUS_VIEW');
+    assert.ok(!report.priorities.some(p => p.func === 'cold_init_view'),
+      'Cold function (<5% wall) must NOT be promoted into priorities even if non-contiguous');
+    assert.match(markdown, /PY_RUNTIME_NON_CONTIGUOUS_VIEW/);
+    assert.match(markdown, /Captured Runtime Tensor\/Array Layouts/);
+  });
+
+  // 36. Offline Kineto `Input Strides` + hidden `aten::contiguous` + misaligned FP16 GEMM (`align1`)
+  test('36. Offline Kineto Input Strides, hidden aten::contiguous, and misaligned FP16 GEMM correlation', () => {
+    // A. Non-contiguous Input Strides + hidden aten::contiguous on exact caller line
+    const ncTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/model.py(74): apply_proj', ts: 0, dur: 9000, tid: 1 },
+        {
+          ph: 'X', cat: 'cpu_op', name: 'aten::mul', ts: 100, dur: 1200, tid: 1,
+          args: {
+            'Input Dims': [[512, 1024], [512, 1024]],
+            'Input Strides': [[1, 512], [1024, 1]],
+            'Input type': ['float', 'float']
+          }
+        },
+        { ph: 'X', cat: 'cpu_op', name: 'aten::contiguous', ts: 1400, dur: 2800, tid: 1, args: {} },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 1500, dur: 20, tid: 1, args: { correlation: 401 } },
+        { ph: 'X', cat: 'kernel', name: 'void vectorized_elementwise_kernel(float*)', ts: 1600, dur: 3500, tid: 7, args: { correlation: 401 } }
+      ]
+    };
+    const ncParsed = parseKinetoTrace(ncTrace);
+    assert.equal(ncParsed.summary.nonContiguousOpCount, 1);
+    assert.equal(ncParsed.hotLocations[0].nonContiguousOps.length, 1);
+    assert.equal(ncParsed.hotLocations[0].nonContiguousOps[0].innerStride, 512);
+    assert.equal(ncParsed.hotLocations[0].hiddenCopyOps.length, 1);
+
+    const ncDiag = diagnosePython({ kineto: ncParsed });
+    assert.equal(ncDiag.verdict, 'PY_RUNTIME_NON_CONTIGUOUS_VIEW');
+    assert.equal(ncDiag.priorities[0].line, 74);
+    assert.match(ncDiag.priorities[0].evidence, /aten::contiguous/);
+
+    // B. Misaligned FP16 GEMM (`K=513, N=257` + `align1` cuBLAS/CUTLASS fallback kernel)
+    const gemmTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/decoder.py(118): mlp_forward', ts: 0, dur: 10000, tid: 1 },
+        {
+          ph: 'X', cat: 'cpu_op', name: 'aten::mm', ts: 50, dur: 400, tid: 1,
+          args: {
+            'Input Dims': [[128, 513], [513, 257]],
+            'Input Strides': [[513, 1], [257, 1]],
+            'Input type': ['c10::Half', 'c10::Half'],
+            correlation: 501
+          }
+        },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 100, dur: 15, tid: 1, args: { correlation: 501 } },
+        { ph: 'X', cat: 'kernel', name: 'ampere_fp16_s1688gemm_fp16_64x64_align1', ts: 130, dur: 8200, tid: 7, args: { correlation: 501 } }
+      ]
+    };
+    const gemmPath = path.join(TMP_BUILD, 'kineto_misaligned_gemm.json');
+    fs.writeFileSync(gemmPath, JSON.stringify(gemmTrace), 'utf8');
+    const gemmRes = runAnalysis({ sourcePath: gemmPath });
+    assert.equal(gemmRes.report.verdict, 'PY_TENSORCORE_MISALIGNED_SHAPE');
+    assert.equal(gemmRes.report.priorities[0].line, 118);
+    assert.equal(gemmRes.report.agentPlan.status, 'ACTION_REQUIRED');
+    assert.equal(gemmRes.report.agentPlan.primaryTarget.verdict, 'PY_TENSORCORE_MISALIGNED_SHAPE');
+    assert.equal(gemmRes.report.agentPlan.primaryTarget.line, 118);
+    assert.match(gemmRes.markdown, /PY_TENSORCORE_MISALIGNED_SHAPE/);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

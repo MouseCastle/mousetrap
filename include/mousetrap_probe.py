@@ -30,6 +30,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import sys
 import threading
 import time
@@ -353,6 +354,282 @@ class _ThreadStackState:
         self.in_cb: bool = False
 
 
+class _TensorLayoutSniffer:
+    """
+    Zero-touch 1-shot runtime tensor/ndarray layout sniffer (zero third-party imports).
+    Inspects `frame.f_locals` ONLY on calls #1 and #2 per user code object (capped at 64
+    unique user functions), then fast-skips so hot-loop runtime overhead stays ~0%.
+    Never copies, syncs, or calls `.item()` / `.cpu()` on GPU tensors.
+    """
+
+    def __init__(self, target_files: Optional[Iterable[str]] = None, max_funcs: int = 64) -> None:
+        self._max_funcs = max_funcs
+        self._seen_counts: Dict[Any, int] = {}
+        self._allowed_cache: Dict[Any, bool] = {}
+        self._lock = threading.Lock()
+        self._records: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+        self._probe_file = os.path.normcase(os.path.abspath(__file__))
+        self._target_files = set()
+        self._target_dirs = set()
+        if target_files:
+            for tf in target_files:
+                if not tf:
+                    continue
+                norm = os.path.normcase(os.path.abspath(str(tf)))
+                self._target_files.add(norm)
+                self._target_dirs.add(os.path.dirname(norm))
+
+    def _is_user_code(self, code: Any) -> bool:
+        cached = self._allowed_cache.get(code)
+        if cached is not None:
+            return cached
+        fn = getattr(code, "co_filename", "") or ""
+        if not fn or fn.startswith("<"):
+            self._allowed_cache[code] = False
+            return False
+        norm = os.path.normcase(os.path.abspath(fn))
+        if norm == self._probe_file:
+            self._allowed_cache[code] = False
+            return False
+        low = norm.replace("\\", "/").lower()
+        if "/site-packages/" in low or "/dist-packages/" in low or "/lib/python" in low or "/anaconda" in low and "/lib/" in low:
+            # Allow explicit target files even if placed inside a weird dir
+            if norm not in self._target_files:
+                self._allowed_cache[code] = False
+                return False
+        if self._target_files:
+            allowed = (norm in self._target_files) or (os.path.dirname(norm) in self._target_dirs)
+        else:
+            allowed = True
+        self._allowed_cache[code] = allowed
+        return allowed
+
+    def should_inspect(self, code: Any) -> bool:
+        cnt = self._seen_counts.get(code, 0)
+        if cnt >= 2:
+            return False
+        if cnt == 0 and len(self._seen_counts) >= self._max_funcs:
+            return False
+        return self._is_user_code(code)
+
+    @staticmethod
+    def _c_contiguous_strides(shape: List[int]) -> List[int]:
+        if not shape:
+            return []
+        out = [1] * len(shape)
+        acc = 1
+        for i in range(len(shape) - 1, -1, -1):
+            out[i] = acc
+            dim = shape[i]
+            acc *= (dim if dim > 0 else 1)
+        return out
+
+    @staticmethod
+    def _check_c_contiguous(shape: List[int], elem_strides: List[int]) -> bool:
+        if len(shape) != len(elem_strides):
+            return True
+        if len(shape) == 0:
+            return True
+        if any(d == 0 for d in shape):
+            return True
+        expected = 1
+        for i in range(len(shape) - 1, -1, -1):
+            dim = shape[i]
+            if dim > 1:
+                if elem_strides[i] != expected:
+                    return False
+                expected *= dim
+        return True
+
+    @staticmethod
+    def _inner_stride(shape: List[int], elem_strides: List[int]) -> int:
+        if not elem_strides or len(shape) != len(elem_strides):
+            return 1
+        for i in range(len(shape) - 1, -1, -1):
+            if shape[i] > 1:
+                return int(elem_strides[i])
+        return int(elem_strides[-1])
+
+    @classmethod
+    def _extract_layout(cls, v: Any) -> Optional[Dict[str, Any]]:
+        if v is None or isinstance(v, (int, float, bool, str, bytes, list, dict, tuple, set)):
+            return None
+        has_stride_fn = callable(getattr(v, "stride", None)) and hasattr(v, "shape")
+        iface = getattr(v, "__array_interface__", None)
+        has_iface = isinstance(iface, dict) and "shape" in iface
+        has_strides_attr = (not has_stride_fn) and hasattr(v, "strides") and hasattr(v, "shape")
+        if not (has_stride_fn or has_iface or has_strides_attr):
+            return None
+
+        try:
+            raw_shape = iface["shape"] if has_iface else v.shape
+            shape = [int(d) for d in raw_shape]
+        except Exception:
+            return None
+        if len(shape) == 0:
+            return None
+
+        itemsize = 0
+        try:
+            if callable(getattr(v, "element_size", None)):
+                itemsize = int(v.element_size())
+            elif hasattr(v, "itemsize"):
+                itemsize = int(v.itemsize)
+            elif has_iface and isinstance(iface.get("typestr"), str):
+                ts = iface["typestr"]
+                digits = "".join(ch for ch in ts[2:] if ch.isdigit())
+                if digits:
+                    itemsize = int(digits)
+        except Exception:
+            itemsize = 0
+
+        elem_strides: Optional[List[int]] = None
+        try:
+            if has_stride_fn:
+                elem_strides = [int(s) for s in v.stride()]
+            elif has_iface:
+                raw_st = iface.get("strides")
+                if raw_st is None:
+                    elem_strides = cls._c_contiguous_strides(shape)
+                else:
+                    div = itemsize if itemsize > 0 else 1
+                    elem_strides = [int(s) // div for s in raw_st]
+            elif has_strides_attr:
+                raw_st = [int(s) for s in v.strides]
+                mod_name = getattr(type(v), "__module__", "") or ""
+                if mod_name.startswith(("numpy", "cupy")) or isinstance(v, memoryview):
+                    div = itemsize if itemsize > 0 else 1
+                    elem_strides = [s // div for s in raw_st]
+                else:
+                    # Pure-Python or custom tensor object: if itemsize > 1 and min nonzero stride >= itemsize
+                    # and all divisible AND no `is_contiguous` method, treat as byte strides; else element strides.
+                    nz = [abs(s) for s in raw_st if s != 0]
+                    if (
+                        itemsize > 1
+                        and nz
+                        and min(nz) >= itemsize
+                        and all(s % itemsize == 0 for s in raw_st)
+                        and not callable(getattr(v, "is_contiguous", None))
+                        and not hasattr(v, "is_contiguous")
+                    ):
+                        elem_strides = [s // itemsize for s in raw_st]
+                    else:
+                        elem_strides = raw_st
+        except Exception:
+            return None
+
+        if elem_strides is None or len(elem_strides) != len(shape):
+            return None
+
+        is_contig = True
+        try:
+            ic = getattr(v, "is_contiguous", None)
+            if callable(ic):
+                is_contig = bool(ic())
+            elif isinstance(ic, bool):
+                is_contig = ic
+            else:
+                is_contig = cls._check_c_contiguous(shape, elem_strides)
+        except Exception:
+            is_contig = cls._check_c_contiguous(shape, elem_strides)
+
+        ptr_mod_128: Optional[int] = None
+        try:
+            dp = getattr(v, "data_ptr", None)
+            if callable(dp):
+                ptr_mod_128 = int(dp()) % 128
+            elif has_iface and isinstance(iface.get("data"), tuple) and iface["data"]:
+                ptr_mod_128 = int(iface["data"][0]) % 128
+        except Exception:
+            ptr_mod_128 = None
+
+        device = "cpu"
+        try:
+            dev = getattr(v, "device", None)
+            if dev is not None:
+                device = str(dev)
+        except Exception:
+            device = "cpu"
+
+        dtype_str = ""
+        try:
+            dt = getattr(v, "dtype", None)
+            if dt is not None:
+                dtype_str = str(dt)
+            elif has_iface and iface.get("typestr"):
+                dtype_str = str(iface["typestr"])
+        except Exception:
+            dtype_str = ""
+
+        inner_stride = cls._inner_stride(shape, elem_strides)
+        return {
+            "shape": shape,
+            "strides": elem_strides,
+            "innerStride": inner_stride,
+            "itemsize": itemsize,
+            "is_contiguous": is_contig,
+            "ptr_mod_128": ptr_mod_128,
+            "device": device,
+            "dtype": dtype_str,
+        }
+
+    def sniff_frame(self, code: Any, frame: Any) -> None:
+        if not self.should_inspect(code):
+            return
+        cnt = self._seen_counts.get(code, 0) + 1
+        self._seen_counts[code] = cnt
+        try:
+            f_locals = frame.f_locals
+        except Exception:
+            return
+        if not f_locals:
+            return
+
+        fn_str = str(getattr(code, "co_filename", "") or "")
+        lineno = int(getattr(code, "co_firstlineno", 0) or 0)
+        funcname = str(getattr(code, "co_name", "<unknown>") or "<unknown>")
+
+        found_items = []
+        for arg_name, val in list(f_locals.items())[:16]:
+            if arg_name.startswith("__"):
+                continue
+            meta = self._extract_layout(val)
+            if meta is not None:
+                found_items.append((arg_name, meta))
+
+        if not found_items:
+            return
+
+        with self._lock:
+            for arg_name, meta in found_items:
+                rec_key = (fn_str, lineno, funcname, arg_name)
+                prev = self._records.get(rec_key)
+                if prev is None:
+                    self._records[rec_key] = {
+                        "file": fn_str,
+                        "line": lineno,
+                        "func": funcname,
+                        "argName": arg_name,
+                        **meta,
+                        "dynamic_shape": False,
+                        "samples": 1,
+                    }
+                else:
+                    if prev["shape"] != meta["shape"] or prev["strides"] != meta["strides"]:
+                        prev["dynamic_shape"] = True
+                    if not meta["is_contiguous"] and prev["is_contiguous"]:
+                        prev["is_contiguous"] = False
+                        prev["strides"] = meta["strides"]
+                        prev["innerStride"] = meta["innerStride"]
+                    prev["samples"] = int(prev.get("samples", 1)) + 1
+
+    def to_list(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._records.values())
+        items.sort(key=lambda r: (r["is_contiguous"], -r["innerStride"], r["file"], r["line"], r["argName"]))
+        return items
+
+
 class _PerThreadProfileRecorder:
     """
     Thread-safe per-thread call-stack profiler for Python 3.12+ PEP 669 (`sys.monitoring`).
@@ -362,11 +639,12 @@ class _PerThreadProfileRecorder:
     with zero lock contention during execution.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, sniffer: Optional[_TensorLayoutSniffer] = None) -> None:
         self._tls = threading.local()
         self._lock = threading.Lock()
         self._states: List[_ThreadStackState] = []
         self._clock = time.perf_counter_ns
+        self._sniffer = sniffer
 
     def _get_state(self) -> _ThreadStackState:
         st = getattr(self._tls, "st", None)
@@ -458,6 +736,18 @@ class _PerThreadProfileRecorder:
             st.in_cb = False
 
     def on_py_start(self, code: Any, instruction_offset: int) -> None:
+        if self._sniffer is not None and self._sniffer.should_inspect(code):
+            st = self._get_state()
+            if not st.in_cb:
+                st.in_cb = True
+                try:
+                    fr = sys._getframe(1)
+                    if fr.f_code is code:
+                        self._sniffer.sniff_frame(code, fr)
+                except Exception:
+                    pass
+                finally:
+                    st.in_cb = False
         self._py_enter(code, False)
 
     def on_py_resume(self, code: Any, instruction_offset: int) -> None:
@@ -553,11 +843,17 @@ class _PerThreadProfileRecorder:
             "threadsProfiled": max(1, len(states_snap)),
             "totalWallUs": round(total_self_us, 3),
             "entries": entries,
+            "tensorLayouts": self._sniffer.to_list() if self._sniffer is not None else [],
         }
 
 
 @contextlib.contextmanager
-def cprofile_capture(out_path: str, include_threads: bool = True):
+def cprofile_capture(
+    out_path: str,
+    include_threads: bool = True,
+    target_files: Optional[Iterable[str]] = None,
+    sniff_layouts: bool = True,
+):
     """
     Zero-dependency CPU profiler helper producing `mousetrap-cprofile/1` JSON.
     When `include_threads=True` (default), captures main + spawned worker threads safely:
@@ -567,9 +863,14 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
         race and `ValueError('Another profiling tool is already active')`).
       - Python <= 3.11: attaches a per-thread `cProfile.Profile()` safely wrapped in
         `try/except ValueError` so profiler errors can never terminate user worker threads.
+    When `sniff_layouts=True`, also runs a 1-shot zero-touch `_TensorLayoutSniffer` on calls
+    #1 and #2 of user functions (max 64 functions, ~0% hot-loop overhead) to capture runtime
+    tensor/ndarray shapes, strides, contiguity, alignment, and dynamic_shape without modifying
+    user code.
     Exports `mousetrap-cprofile/1` JSON ready for:
       `node src/cli.mjs analyze script.py --cprofile <out_path>`
     """
+    sniffer = _TensorLayoutSniffer(target_files=target_files) if sniff_layouts else None
     use_pep669 = include_threads and sys.version_info >= (3, 12) and hasattr(sys, "monitoring")
     if use_pep669:
         mon = sys.monitoring
@@ -584,7 +885,7 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
                 continue
 
         if tool_id is not None:
-            recorder = _PerThreadProfileRecorder()
+            recorder = _PerThreadProfileRecorder(sniffer=sniffer)
             event_bindings = (
                 (ev.PY_START, recorder.on_py_start),
                 (ev.PY_RESUME, recorder.on_py_resume),
@@ -627,13 +928,26 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
     orig_thread_run = threading.Thread.run
     use_pep669_fallback = sys.version_info >= (3, 12)
 
+    prev_trace = sys.gettrace() if sniffer is not None else None
+
+    def _call_only_trace(frame, event, arg):
+        if event == "call" and sniffer is not None:
+            sniffer.sniff_frame(frame.f_code, frame)
+        return None  # Disable per-line tracing -> 0% loop body overhead
+
     if include_threads:
         if use_pep669_fallback:
             def _counted_thread_run(self_thread, *args, **kwargs):
                 nonlocal worker_threads_seen
                 with worker_lock:
                     worker_threads_seen += 1
-                return orig_thread_run(self_thread, *args, **kwargs)
+                if sniffer is not None:
+                    sys.settrace(_call_only_trace)
+                try:
+                    return orig_thread_run(self_thread, *args, **kwargs)
+                finally:
+                    if sniffer is not None:
+                        sys.settrace(None)
 
             threading.Thread.run = _counted_thread_run  # type: ignore[assignment]
         else:
@@ -645,9 +959,13 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
                     enabled = True
                 except ValueError:
                     enabled = False
+                if sniffer is not None:
+                    sys.settrace(_call_only_trace)
                 try:
                     return orig_thread_run(self_thread, *args, **kwargs)
                 finally:
+                    if sniffer is not None:
+                        sys.settrace(None)
                     if enabled:
                         tp.disable()
                         with worker_lock:
@@ -655,17 +973,23 @@ def cprofile_capture(out_path: str, include_threads: bool = True):
 
             threading.Thread.run = _profiled_thread_run  # type: ignore[assignment]
 
+    if sniffer is not None:
+        sys.settrace(_call_only_trace)
     pr.enable()
     try:
         yield pr
     finally:
         pr.disable()
+        if sniffer is not None:
+            sys.settrace(prev_trace)
         if include_threads:
             threading.Thread.run = orig_thread_run  # type: ignore[assignment]
         with worker_lock:
             all_profs = [pr] + list(worker_profilers)
             extra_t = worker_threads_seen if use_pep669_fallback else 0
         payload = cprofile_merge_to_dict(all_profs, extra_threads=extra_t)
+        if sniffer is not None:
+            payload["tensorLayouts"] = sniffer.to_list()
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

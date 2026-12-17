@@ -162,7 +162,12 @@ export function parseKinetoTrace(rawJsonOrObj) {
     } else if (cat === 'cuda_runtime' || cat === 'cuda_driver') {
       cudaRuntime.push({ name, ts, dur, endTs, tid, corr });
     } else if (cat === 'cpu_op') {
-      cpuOps.push({ name, ts, dur, endTs, tid, corr });
+      const inputDims = Array.isArray(args['Input Dims']) ? args['Input Dims'] : (Array.isArray(args.input_dims) ? args.input_dims : null);
+      const inputStrides = Array.isArray(args['Input Strides']) ? args['Input Strides'] : (Array.isArray(args.input_strides) ? args.input_strides : null);
+      const inputTypes = Array.isArray(args['Input type'])
+        ? args['Input type']
+        : (Array.isArray(args['Input Type']) ? args['Input Type'] : (Array.isArray(args.input_types) ? args.input_types : null));
+      cpuOps.push({ name, ts, dur, endTs, tid, corr, inputDims, inputStrides, inputTypes });
     }
   }
 
@@ -207,7 +212,10 @@ export function parseKinetoTrace(rawJsonOrObj) {
         pageableMemcpyUs: 0,
         atenCopyUs: 0,
         events: new Set(),
-        kernels: new Map()
+        kernels: new Map(),
+        nonContiguousOps: [],
+        hiddenCopyOps: [],
+        misalignedGemmOps: []
       };
       locMap.set(key, loc);
     }
@@ -269,8 +277,32 @@ export function parseKinetoTrace(rawJsonOrObj) {
     }
   }
 
-  // Attribute cpu_op (aten::copy_, aten::nonzero, etc.) to enclosing Python frame
+  // Helper: check if Kineto (dims, strides) represents a non-contiguous >=2D layout
+  const inspectOpLayout = (dims, strides) => {
+    if (!Array.isArray(dims) || !Array.isArray(strides) || dims.length < 2 || dims.length !== strides.length) return null;
+    const dArr = dims.map(Number);
+    const sArr = strides.map(Number);
+    if (dArr.some(x => !Number.isFinite(x)) || sArr.some(x => !Number.isFinite(x))) return null;
+    const nonTrivialCount = dArr.filter(d => d > 1).length;
+    if (nonTrivialCount < 2) return null;
+    let innerStride = 1;
+    for (let i = dArr.length - 1; i >= 0; i--) {
+      if (dArr[i] > 1) { innerStride = sArr[i]; break; }
+    }
+    if (innerStride > 1) {
+      return { dims: dArr, strides: sArr, innerStride };
+    }
+    return null;
+  };
+
+  // Attribute cpu_op (aten::copy_, aten::contiguous, Input Strides, GEMM alignment) to enclosing Python frame
   let totalAtenCopyUs = 0;
+  let nonContiguousOpCount = 0;
+  let misalignedGemmCount = 0;
+  const GEMM_OP_RE = /aten::(?:mm|bmm|addmm|linear|matmul)\b/i;
+  const LOW_PREC_TYPE_RE = /float16|half|bfloat16|bf16|fp16|c10::half/i;
+  const UNALIGNED_KERNEL_RE = /(?:^|[_-])(?:align[12]|notaligned|unaligned)(?:$|[_-])/i;
+
   for (const op of cpuOps) {
     const frames = pyFramesByTid.get(op.tid);
     const frame = findEnclosingPyFrame(frames, op.ts);
@@ -281,8 +313,80 @@ export function parseKinetoTrace(rawJsonOrObj) {
       loc.atenCopyUs += op.dur;
       totalAtenCopyUs += op.dur;
       loc.events.add(op.name);
+      if (/aten::(?:contiguous|_to_copy|clone)/i.test(op.name) && loc.hiddenCopyOps.length < 8) {
+        loc.hiddenCopyOps.push({ op: op.name, durUs: +op.dur.toFixed(2) });
+      }
     } else if (/aten::(?:_local_scalar_dense|nonzero|_unique|cat|stack|empty|zeros)/i.test(op.name)) {
       loc.events.add(op.name);
+    }
+
+    // Check Input Dims / Input Strides for non-contiguous views
+    if (Array.isArray(op.inputDims) && Array.isArray(op.inputStrides)) {
+      const nInputs = Math.min(op.inputDims.length, op.inputStrides.length);
+      for (let k = 0; k < nInputs; k++) {
+        const nc = inspectOpLayout(op.inputDims[k], op.inputStrides[k]);
+        if (nc) {
+          nonContiguousOpCount++;
+          if (loc.nonContiguousOps.length < 8) {
+            const dtype = Array.isArray(op.inputTypes) && op.inputTypes[k] ? String(op.inputTypes[k]) : '';
+            loc.nonContiguousOps.push({ op: op.name, inputIndex: k, ...nc, dtype });
+          }
+          loc.events.add(`non_contiguous:${op.name}`);
+          break;
+        }
+      }
+    }
+
+    // Check GEMM ops (aten::mm/bmm/addmm/linear) for Tensor Core misalignment or align1/align2 fallback kernels
+    if (GEMM_OP_RE.test(op.name)) {
+      const corrKernels = (op.corr != null && gpuByCorr.has(op.corr))
+        ? gpuByCorr.get(op.corr).kernelNames
+        : [...loc.kernels.keys()];
+      const unalignedKernel = corrKernels.find(kn => UNALIGNED_KERNEL_RE.test(kn)) || null;
+      const types = Array.isArray(op.inputTypes) ? op.inputTypes.map(String) : [];
+      const isLowPrec = types.some(t => LOW_PREC_TYPE_RE.test(t)) ||
+        corrKernels.some(kn => /fp16|bf16|f16|half|h1688|s1688/i.test(kn));
+
+      let dimIssue = null;
+      if (isLowPrec && Array.isArray(op.inputDims)) {
+        for (const d of op.inputDims) {
+          if (!Array.isArray(d) || d.length < 2) continue;
+          const last = Number(d[d.length - 1]);
+          const prev = Number(d[d.length - 2]);
+          if ((Number.isFinite(last) && last > 0 && last % 8 !== 0) || (Number.isFinite(prev) && prev > 0 && prev % 8 !== 0)) {
+            dimIssue = `FP16/BF16 GEMM dims [${d.join(', ')}] not divisible by 8 (breaks 16B Tensor Core MMA alignment)`;
+            break;
+          }
+        }
+      }
+      if (!dimIssue && isLowPrec && Array.isArray(op.inputStrides)) {
+        for (const s of op.inputStrides) {
+          if (!Array.isArray(s) || s.length < 2) continue;
+          const ld = Number(s[s.length - 2]);
+          if (Number.isFinite(ld) && ld > 1 && ld % 8 !== 0) {
+            dimIssue = `FP16/BF16 GEMM leading stride ${ld} not divisible by 8 (breaks 16B Tensor Core alignment)`;
+            break;
+          }
+        }
+      }
+
+      if (unalignedKernel || dimIssue) {
+        misalignedGemmCount++;
+        if (loc.misalignedGemmOps.length < 6) {
+          loc.misalignedGemmOps.push({
+            op: op.name,
+            kernelName: unalignedKernel,
+            dims: op.inputDims || null,
+            strides: op.inputStrides || null,
+            dtype: types.find(t => LOW_PREC_TYPE_RE.test(t)) || (isLowPrec ? 'fp16/bf16' : ''),
+            reason: [
+              unalignedKernel ? `correlated unaligned kernel \`${unalignedKernel}\`` : null,
+              dimIssue
+            ].filter(Boolean).join('; ')
+          });
+        }
+        loc.events.add(`misaligned_gemm:${op.name}`);
+      }
     }
   }
 
@@ -335,7 +439,10 @@ export function parseKinetoTrace(rawJsonOrObj) {
         atenCopyUs: +loc.atenCopyUs.toFixed(2),
         wallSharePct,
         events: [...loc.events],
-        topKernels: topLocKernels
+        topKernels: topLocKernels,
+        nonContiguousOps: loc.nonContiguousOps,
+        hiddenCopyOps: loc.hiddenCopyOps,
+        misalignedGemmOps: loc.misalignedGemmOps
       };
     })
     .sort((a, b) => b.wallSharePct - a.wallSharePct || (b.syncUs + b.launchUs + b.gpuKernelUs) - (a.syncUs + a.launchUs + a.gpuKernelUs));
@@ -387,6 +494,8 @@ export function parseKinetoTrace(rawJsonOrObj) {
       totalMemcpyUs,
       totalPageableMemcpyUs,
       totalAtenCopyUs: +totalAtenCopyUs.toFixed(2),
+      nonContiguousOpCount,
+      misalignedGemmCount,
       nativeKernelSharePct: traceWallUs > 0 ? +((gpuBusyUs / traceWallUs) * 100).toFixed(1) : 0
     },
     topKernels,

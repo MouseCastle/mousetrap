@@ -590,7 +590,7 @@ export function runAnalysis({
           'sys.argv = [sc_p]',
           'sys.path.insert(0, os.path.dirname(os.path.abspath(sc_p)))',
           'import mousetrap_probe as _mt',
-          'with _mt.cprofile_capture(out_p, include_threads=True):',
+          'with _mt.cprofile_capture(out_p, include_threads=True, target_files=[sc_p]):',
           '    runpy.run_path(sc_p, run_name="__main__")'
         ].join('\n');
         try {
