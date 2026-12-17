@@ -1,6 +1,6 @@
 {
   "name": "mousetrap",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Zero-dependency cross-platform mechanical bottleneck, zero-touch runtime stride/coalescing, and agentic roofline-gated optimization engine (CLI + MCP + HTML report)",
   "type": "module",
   "license": "MIT",

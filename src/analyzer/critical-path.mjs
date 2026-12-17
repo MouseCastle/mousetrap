@@ -91,7 +91,8 @@ export function analyzeRun({
       totalPipelineBytes,
       peakBwGBs,
       domainCeilings,
-      gpuPreset
+      gpuPreset,
+      runWorkItems: run.workItems ?? null
     });
 
     // Amdahl wall-saving estimate if this stage's compute were cut by 50%:

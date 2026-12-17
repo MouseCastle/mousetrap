@@ -33,7 +33,19 @@ function matchPresetFromGpuName(gpuName) {
   const n = String(gpuName || '').trim();
   if (/B200/i.test(n)) return { id: 'b200', preset: { ...GPU_PRESETS.b200 } };
   if (/H100/i.test(n)) {
-    if (/PCIE|NVL/i.test(n)) {
+    if (/\bNVL\b/i.test(n)) {
+      return {
+        id: 'h100nvl',
+        preset: {
+          ...GPU_PRESETS.h100,
+          name: 'NVIDIA H100 NVL (94GB)',
+          vramGBs: 3900,
+          nvlinkGBs: 600,
+          pcieGBs: 52
+        }
+      };
+    }
+    if (/PCIE/i.test(n)) {
       return { id: 'h100pcie', preset: { ...GPU_PRESETS.h100pcie } };
     }
     return { id: 'h100', preset: { ...GPU_PRESETS.h100 } };

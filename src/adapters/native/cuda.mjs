@@ -749,12 +749,12 @@ export function evaluateLaunchGeometry({
   let tailBlocks = null;
   let tailFillRatio = null;
   let tailWastePct = null;
-  if (effNumSms && effTotalBlocks && effTotalBlocks > effNumSms && effActiveBlocksPerSm >= 1) {
+  if (effNumSms && effTotalBlocks && effActiveBlocksPerSm >= 1) {
     waveCapacity = effNumSms * effActiveBlocksPerSm;
     numWaves = Math.ceil(effTotalBlocks / waveCapacity);
     tailBlocks = effTotalBlocks % waveCapacity;
     tailFillRatio = tailBlocks > 0 ? +(tailBlocks / waveCapacity).toFixed(4) : 1;
-    if (numWaves <= 4 && tailBlocks > 0 && tailFillRatio <= 0.25) {
+    if (effTotalBlocks > waveCapacity && numWaves >= 2 && numWaves <= 4 && tailBlocks > 0 && tailFillRatio <= 0.25) {
       tailWastePct = +(((1 - tailFillRatio) / numWaves) * 100).toFixed(1);
       const msg = `Wave quantization tail cliff on \`${kernelName || 'kernel'}\`: ${effTotalBlocks} blocks with waveCapacity=${waveCapacity} (${effNumSms} SMs x ${effActiveBlocksPerSm} blk/SM) runs ${numWaves} waves where final wave has only ${tailBlocks}/${waveCapacity} blocks (${(tailFillRatio * 100).toFixed(1)}% full -> ~${tailWastePct}% duration wasted).`;
       const fix = 'Adjust tile size or persistent/Stream-K grid sizing to avoid a nearly-empty final wave.';

@@ -254,7 +254,7 @@ export function classifyNcuKernel(rec, opts = {}) {
     ? ((rec.durationUs / opts.totalDurationUs) >= 0.10)
     : true;
   let launchGeometry = null;
-  if (isHotKernel && (totalBlocks != null || rec.dynamicSmemBytes > 0)) {
+  if (isHotKernel && (totalBlocks != null || rec.dynamicSmemBytes > 0 || rec.sharedMemBytes > 0)) {
     launchGeometry = evaluateLaunchGeometry({
       kernelName: rec.shortName || rec.kernelName,
       totalBlocks,
@@ -262,6 +262,7 @@ export function classifyNcuKernel(rec, opts = {}) {
       registers: rec.registersPerThread ?? rec.staticPtx?.registers ?? null,
       staticSmemBytes: rec.staticSmemBytes || 0,
       dynamicSmemBytes: rec.dynamicSmemBytes || 0,
+      totalSmemBytes: rec.dynamicSmemBytes > 0 ? null : (rec.sharedMemBytes || null),
       arch: archHint,
       numSms: resolvedNumSms,
       occupancyLimitWarps: rec.occupancyLimitWarps,

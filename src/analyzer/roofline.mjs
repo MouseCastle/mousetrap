@@ -68,7 +68,8 @@ export function classifyStage({
   totalPipelineBytes = 0,
   peakBwGBs = DEFAULT_PEAK_BW_GBS,
   domainCeilings = DEFAULT_CEILINGS,
-  gpuPreset = null
+  gpuPreset = null,
+  runWorkItems = null
 }) {
   const us = Number(stage.us || 0);
   const waitUs = stage.waitUs != null ? Number(stage.waitUs) : null;
@@ -347,7 +348,7 @@ export function classifyStage({
   const vecVer = facts?.vecVersioning || asm?.vecVersioning || null;
   if (vectorized && vecVer?.versioned) {
     const minTrip = vecVer.minTripCount || (lanes * 2);
-    const workItems = stage.workItemsPerCall ?? stage.workItems ?? null;
+    const workItems = stage.workItemsPerCall ?? stage.workItems ?? runWorkItems ?? null;
     const belowMinTrip = workItems != null && workItems > 0 && workItems < minTrip;
     const lowBw = effectiveGBs != null && effectiveGBs < 0.25 * domainPeak;
     const achievedGflops = (flopsPerIter != null && flopsPerIter > 0 && bwTimeUs > 0)

@@ -3278,6 +3278,84 @@ try {
     assert.equal(largePlan.scaleWarning, undefined);
   });
 
+  // 44. v0.6.1 micro-fixes: 1-wave non-tail guard, run.workItems forwarding, NCU totalSmemBytes, H100 NVL distinction
+  test('44. v0.6.1 micro-fixes (numWaves>=2 guard, run.workItems forwarding, NCU totalSmemBytes, H100 NVL)', () => {
+    const h100 = resolveGpuPreset('h100');
+
+    // A. grid=[264,1,1] on 132-SM H100 with 8 blocks/SM (waveCapacity=1056) is a single wave (numWaves=1): MUST NOT emit GPU_WAVE_QUANTIZATION_TAIL
+    const oneWaveTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/step.py(12): run_step', ts: 0, dur: 500, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 5, dur: 8, tid: 1, args: { correlation: 404 } },
+        {
+          ph: 'X', cat: 'kernel', name: 'void healthy_one_wave_kernel(float*)', ts: 15, dur: 470, tid: 7,
+          args: { correlation: 404, grid: [264, 1, 1], block: [256, 1, 1], 'shared memory': 4096, 'registers per thread': 32 }
+        }
+      ]
+    };
+    const kOneWave = parseKinetoTrace(oneWaveTrace, { gpuPreset: h100 });
+    assert.equal(kOneWave.topKernels[0].launchGeometry.numWaves, 1);
+    assert.equal(kOneWave.topKernels[0].launchGeometry.verdict, null,
+      `Single-wave launch (264 blocks <= waveCapacity=1056) must NOT trigger GPU_WAVE_QUANTIZATION_TAIL; got ${kOneWave.topKernels[0].launchGeometry.verdict}`);
+
+    // B. run.workItems forwarding into classifyStage -> triggers SIMD_VERSIONED_SCALAR_FALLBACK_RISK when run.workItems < minTripCount
+    const verFacts = {
+      fnName: 'saxpy_small',
+      found: true,
+      isa: 'x86_64',
+      simdLabel: 'AVX2',
+      lines: [1, 5],
+      vectorized: true,
+      lanes: 8,
+      maxLanes: 8,
+      vecRemark: { tag: 'Rpass:vec(w8)', vectorized: true },
+      vecVersioning: { versioned: true, minTripCount: 32, hasRuntimeGuard: true },
+      mem: { memUtilPct: 100, strideBytes: 4, strideElems: 1 },
+      asm: { found: true, ymms: 4, xmms: 4, mtxLocks: 0, xchgLocks: 0, gathers: 0, divs: 0, spills: 0 }
+    };
+    const smallRun = analyzeRun({
+      run: {
+        id: 'RunWorkItemsFallback',
+        wallUs: 50.0,
+        workItems: 16, // < minTripCount (32), stage.workItemsPerCall omitted
+        stages: [{
+          id: 'saxpy_small',
+          role: 'Compute - Small',
+          thread: 'Main',
+          us: 48.0,
+          bytesPerIter: 2000000 // ~41.7 GB/s (high BW so ONLY run.workItems < 32 can trigger!)
+        }]
+      },
+      fnFactsMap: new Map([['saxpy_small', verFacts]]),
+      structsMap: new Map(),
+      peakBwGBs: 50
+    });
+    assert.equal(smallRun.stages[0].diagnosis.verdict, 'SIMD_VERSIONED_SCALAR_FALLBACK_RISK',
+      'analyzeRun must forward run.workItems to classifyStage for belowMinTrip detection');
+
+    // C. NCU combined `launch__shared_mem_per_block` (without separate dynamic metric) forwards totalSmemBytes to evaluateLaunchGeometry
+    const ncuAllocSmemCsv = [
+      '"ID","Kernel Name","Block Size","Grid Size","Metric Name","Metric Unit","Metric Value"',
+      '"0","void smem_alloc_kernel(half*)","(256, 1, 1)","(264, 1, 1)","gpu__time_duration.sum","us","310.0"',
+      '"0","void smem_alloc_kernel(half*)","(256, 1, 1)","(264, 1, 1)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","28.0"',
+      '"0","void smem_alloc_kernel(half*)","(256, 1, 1)","(264, 1, 1)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","34.0"',
+      '"0","void smem_alloc_kernel(half*)","(256, 1, 1)","(264, 1, 1)","launch__registers_per_thread","","32"',
+      '"0","void smem_alloc_kernel(half*)","(256, 1, 1)","(264, 1, 1)","launch__shared_mem_per_block","Kbyte","96"'
+    ].join('\n');
+    const ncuSmem = parseNcuCsvDetailed(ncuAllocSmemCsv, { gpuPreset: h100 });
+    assert.equal(ncuSmem.kernels[0].verdict, 'GPU_DYNAMIC_SMEM_OCCUPANCY_CLIFF');
+    assert.equal(ncuSmem.kernels[0].launchGeometry.dynamicSmemBytes, 98304);
+
+    // D. H100 NVL (~3900 GB/s) stays distinct from H100 PCIe (2000 GB/s)
+    const nvl = parseNvidiaSmiCsv('NVIDIA H100 NVL, 1785, 1785, 5, 5, 16, 16, None');
+    assert.equal(nvl.matchedPresetId, 'h100nvl');
+    assert.equal(nvl.calibratedPreset.vramGBs, 3900);
+    assert.equal(nvl.calibratedPreset.numSms, 132);
+    const pcie = parseNvidiaSmiCsv('NVIDIA H100 PCIe, 1755, 1755, 5, 5, 16, 16, None');
+    assert.equal(pcie.matchedPresetId, 'h100pcie');
+    assert.equal(pcie.calibratedPreset.vramGBs, 2000);
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });
