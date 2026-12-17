@@ -295,6 +295,29 @@ export function parseKinetoTrace(rawJsonOrObj) {
     return null;
   };
 
+  // Index correlated CUDA runtime launches by thread for tight `[op.ts, op.endTs]` window matching
+  const rtByTid = new Map();
+  for (const rt of cudaRuntime) {
+    if (rt.corr == null || !gpuByCorr.has(rt.corr)) continue;
+    if (!rtByTid.has(rt.tid)) rtByTid.set(rt.tid, []);
+    rtByTid.get(rt.tid).push(rt);
+  }
+  const getKernelsForOp = (op) => {
+    if (op.corr != null && gpuByCorr.has(op.corr)) {
+      return gpuByCorr.get(op.corr).kernelNames;
+    }
+    const list = rtByTid.get(op.tid) || [];
+    const matched = [];
+    for (const rt of list) {
+      if (rt.ts >= op.ts && rt.ts <= op.endTs) {
+        for (const kn of gpuByCorr.get(rt.corr).kernelNames) {
+          if (!matched.includes(kn)) matched.push(kn);
+        }
+      }
+    }
+    return matched;
+  };
+
   // Attribute cpu_op (aten::copy_, aten::contiguous, Input Strides, GEMM alignment) to enclosing Python frame
   let totalAtenCopyUs = 0;
   let nonContiguousOpCount = 0;
@@ -337,11 +360,10 @@ export function parseKinetoTrace(rawJsonOrObj) {
       }
     }
 
-    // Check GEMM ops (aten::mm/bmm/addmm/linear) for Tensor Core misalignment or align1/align2 fallback kernels
+    // Check GEMM ops (aten::mm/bmm/addmm/linear) for Tensor Core misalignment or align1/align2 fallback kernels.
+    // Never flag batch/token count M == 1 (e.g. single-token LLM decode `[1, 4096] x [4096, 4096]`).
     if (GEMM_OP_RE.test(op.name)) {
-      const corrKernels = (op.corr != null && gpuByCorr.has(op.corr))
-        ? gpuByCorr.get(op.corr).kernelNames
-        : [...loc.kernels.keys()];
+      const corrKernels = getKernelsForOp(op);
       const unalignedKernel = corrKernels.find(kn => UNALIGNED_KERNEL_RE.test(kn)) || null;
       const types = Array.isArray(op.inputTypes) ? op.inputTypes.map(String) : [];
       const isLowPrec = types.some(t => LOW_PREC_TYPE_RE.test(t)) ||
@@ -349,19 +371,44 @@ export function parseKinetoTrace(rawJsonOrObj) {
 
       let dimIssue = null;
       if (isLowPrec && Array.isArray(op.inputDims)) {
-        for (const d of op.inputDims) {
-          if (!Array.isArray(d) || d.length < 2) continue;
-          const last = Number(d[d.length - 1]);
-          const prev = Number(d[d.length - 2]);
-          if ((Number.isFinite(last) && last > 0 && last % 8 !== 0) || (Number.isFinite(prev) && prev > 0 && prev % 8 !== 0)) {
-            dimIssue = `FP16/BF16 GEMM dims [${d.join(', ')}] not divisible by 8 (breaks 16B Tensor Core MMA alignment)`;
-            break;
+        const isLinear = /aten::linear\b/i.test(op.name);
+        const isAddmm = /aten::addmm\b/i.test(op.name);
+        const matDims = op.inputDims.filter(d => Array.isArray(d) && d.length >= 2);
+        const dimA = isAddmm ? op.inputDims[1] : matDims[0];
+        const dimB = isAddmm ? op.inputDims[2] : matDims[1];
+
+        const checkKN = [];
+        if (Array.isArray(dimA) && dimA.length >= 2) {
+          const K = Number(dimA[dimA.length - 1]);
+          if (Number.isFinite(K) && K > 0) checkKN.push({ axis: 'K', val: K, dims: dimA });
+        }
+        if (Array.isArray(dimB) && dimB.length >= 2) {
+          if (isLinear) {
+            // weight is [out_features (N), in_features (K)]
+            const N = Number(dimB[dimB.length - 2]);
+            const K = Number(dimB[dimB.length - 1]);
+            if (Number.isFinite(N) && N > 0) checkKN.push({ axis: 'N', val: N, dims: dimB });
+            if (Number.isFinite(K) && K > 0) checkKN.push({ axis: 'K', val: K, dims: dimB });
+          } else {
+            // B is [..., K, N]
+            const K = Number(dimB[dimB.length - 2]);
+            const N = Number(dimB[dimB.length - 1]);
+            if (Number.isFinite(K) && K > 0) checkKN.push({ axis: 'K', val: K, dims: dimB });
+            if (Number.isFinite(N) && N > 0) checkKN.push({ axis: 'N', val: N, dims: dimB });
           }
+        }
+        const bad = checkKN.find(x => x.val % 8 !== 0);
+        if (bad) {
+          dimIssue = `FP16/BF16 GEMM ${bad.axis}=${bad.val} in [${bad.dims.join(', ')}] not divisible by 8 (breaks 16B Tensor Core MMA alignment)`;
         }
       }
       if (!dimIssue && isLowPrec && Array.isArray(op.inputStrides)) {
-        for (const s of op.inputStrides) {
+        for (let k = 0; k < op.inputStrides.length; k++) {
+          const s = op.inputStrides[k];
+          const d = Array.isArray(op.inputDims) ? op.inputDims[k] : null;
           if (!Array.isArray(s) || s.length < 2) continue;
+          const rows = Array.isArray(d) && d.length >= 2 ? Number(d[d.length - 2]) : 2;
+          if (rows <= 1) continue; // Single-row M=1 vector/decode row does not step across outer row stride
           const ld = Number(s[s.length - 2]);
           if (Number.isFinite(ld) && ld > 1 && ld % 8 !== 0) {
             dimIssue = `FP16/BF16 GEMM leading stride ${ld} not divisible by 8 (breaks 16B Tensor Core alignment)`;

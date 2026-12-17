@@ -398,25 +398,18 @@ export function runAnalysis({
       const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
 
       let perfHotspots = [];
-      let autoProfHealth = null;
+      const notes = [];
       if (autoProfile && !ncuReport && !nsysReport) {
         const perfRes = runLinuxPerfAutoProfile(absBin, parsedBinArgs);
         perfHotspots = perfRes.hotspots;
         if (!perfRes.ok && perfRes.warning) {
-          autoProfHealth = {
-            status: 'partial',
-            profiler: 'binary-unprobed',
-            matchedFields: ['hostFindings', 'affineStrideFindings', 'functions'],
-            missingCoreFields: ['runtimeSamples'],
-            warnings: [perfRes.warning]
-          };
+          notes.push(perfRes.warning);
         }
       }
 
       const mergedHealth = mergeSchemaHealth([
         ncuReport?.schemaHealth,
-        nsysReport?.schemaHealth,
-        autoProfHealth
+        nsysReport?.schemaHealth
       ]);
 
       const report = {
@@ -437,6 +430,7 @@ export function runAnalysis({
         ...(ncuReport ? { ncu: ncuReport } : {}),
         ...(nsysReport ? { nsys: nsysReport } : {}),
         ...(perfHotspots.length > 0 ? { perfHotspots } : {}),
+        ...(notes.length > 0 ? { notes } : {}),
         ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
         ...(tuErrors.length > 0 ? { tuErrors } : {})
       };

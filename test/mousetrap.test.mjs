@@ -2783,6 +2783,165 @@ try {
     assert.match(unprobedRes.markdown, /Zero-Probe Binary Analysis/);
   });
 
+  // 39. v0.5.1 micro-hardening: GPU K-loop FP guard, FP16 M=1 decode GEMM, hostile proxy sniffer + callee priority, combined NCU CSV & unprobed agentPlan
+  test('39. v0.5.1 micro-hardening (GPU K-loop FP, FP16 M=1 decode, proxy-safe sniffer, combined NCU CSV)', () => {
+    // 1. Coalesced K-loop inside `__global__` and `__device__` must NOT trigger CPU for-loop false positives
+    const gpuKLoopSrc = [
+      '__device__ float helper_accum(const float* mat, int N, int tx) {',
+      '  float s = 0.0f;',
+      '  for (int k = 0; k < N; ++k) {',
+      '    s += mat[k * N + tx];',
+      '  }',
+      '  return s;',
+      '}',
+      '__global__ void gemm_k_loop(const float* in, float* out, int N) {',
+      '  int tx = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  float acc = 0.0f;',
+      '  for (int k = 0; k < N; ++k) {',
+      '    acc += in[k * N + tx];',
+      '  }',
+      '  out[tx] = acc + helper_accum(in, N, tx);',
+      '}',
+      ''
+    ].join('\n');
+    const gpuKFindings = analyzeSourceAffineStrides(gpuKLoopSrc, '/repo/gemm.cu');
+    assert.equal(gpuKFindings.length, 0,
+      `Coalesced K-loop inside __global__/__device__ must produce 0 findings, got: ${JSON.stringify(gpuKFindings)}`);
+
+    // 2. Single-token LLM decode FP16 GEMM (`M=1`, `[1, 4096] x [4096, 4096]`) must NOT false-positive,
+    //    even when an unrelated `align1` kernel runs elsewhere in the same Python function outside `[op.ts, op.endTs]`
+    const decodeTrace = {
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: '/repo/llm.py(50): decode_step', ts: 0, dur: 10000, tid: 1 },
+        // Clean M=1 FP16 decode GEMM in [100, 500]
+        {
+          ph: 'X', cat: 'cpu_op', name: 'aten::mm', ts: 100, dur: 400, tid: 1,
+          args: {
+            'Input Dims': [[1, 4096], [4096, 4096]],
+            'Input Strides': [[4096, 1], [4096, 1]],
+            'Input type': ['c10::Half', 'c10::Half']
+          }
+        },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 150, dur: 20, tid: 1, args: { correlation: 601 } },
+        { ph: 'X', cat: 'kernel', name: 'ampere_fp16_s1688gemm_fp16_128x128_align8', ts: 200, dur: 7000, tid: 7, args: { correlation: 601 } },
+        // Unrelated op later in the same function at [2000, 2200] launching an `align1` kernel
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaLaunchKernel', ts: 2050, dur: 15, tid: 1, args: { correlation: 602 } },
+        { ph: 'X', cat: 'kernel', name: 'custom_tiny_epilogue_align1', ts: 2100, dur: 500, tid: 7, args: { correlation: 602 } }
+      ]
+    };
+    const decParsed = parseKinetoTrace(decodeTrace);
+    assert.equal(decParsed.summary.misalignedGemmCount, 0,
+      'Single-token M=1 FP16 decode GEMM must NOT false-positive or inherit unrelated sibling kernels');
+    const decDiag = diagnosePython({ kineto: decParsed });
+    assert.notEqual(decDiag.verdict, 'PY_TENSORCORE_MISALIGNED_SHAPE');
+
+    // 3. Hostile proxy object + callee layout verdict outranking enclosing driver loop
+    const py = resolvePythonInterpreter();
+    if (py) {
+      const proxyDir = path.join(TMP_BUILD, 'py_proxy_priority');
+      fs.mkdirSync(proxyDir, { recursive: true });
+      const proxyPy = path.join(proxyDir, 'driver_callee.py');
+      fs.writeFileSync(proxyPy, [
+        'class HostileProxy:',
+        '    @property',
+        '    def __array_interface__(self):',
+        '        raise RuntimeError("boom on __array_interface__")',
+        '    @property',
+        '    def shape(self):',
+        '        raise RuntimeError("boom on shape")',
+        '',
+        'class CudaLikeTensor:',
+        '    def __init__(self, shape, strides):',
+        '        self.shape = tuple(shape)',
+        '        self._strides = tuple(strides)',
+        '        self.device = "cuda:0"',
+        '    def stride(self):',
+        '        return self._strides',
+        '    def element_size(self):',
+        '        return 4',
+        '    def is_contiguous(self):',
+        '        return False',
+        '    @property',
+        '    def __array_interface__(self):',
+        '        raise TypeError("must NOT access __array_interface__ when .stride() already succeeded")',
+        '',
+        'def hot_callee(proxy, mat):',
+        '    acc = 0',
+        '    for i in range(120000):',
+        '        acc += (i * 3) ^ (i >> 1)',
+        '    return acc + mat.shape[0]',
+        '',
+        'def driver_loop():',
+        '    p = HostileProxy()',
+        '    t = CudaLikeTensor((256, 512), (1, 256))',
+        '    total = 0',
+        '    for _ in range(2):',
+        '        total += hot_callee(p, t)',
+        '    return total',
+        '',
+        'if __name__ == "__main__":',
+        '    _ = driver_loop()',
+        ''
+      ].join('\n'), 'utf8');
+
+      const proxyRes = runAnalysis({ sourcePath: proxyPy, profileCpu: true });
+      assert.equal(proxyRes.report.verdict, 'PY_RUNTIME_NON_CONTIGUOUS_VIEW',
+        'Callee PY_RUNTIME_NON_CONTIGUOUS_VIEW must outrank enclosing driver_loop generic PY_INTERPRETER_LOOP_BOUND');
+      assert.equal(proxyRes.report.agentPlan.primaryTarget.verdict, 'PY_RUNTIME_NON_CONTIGUOUS_VIEW');
+      assert.equal(proxyRes.report.priorities[0].func, 'hot_callee');
+    }
+
+    // 4A. Combined NCU CSV (kernel table + trailing `--page source` table) must NOT create bogus kernel rows
+    const combinedNcuCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void real_fp16_kernel(half*)","gpu__time_duration.sum","us","90.0"',
+      '"0","void real_fp16_kernel(half*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","28.0"',
+      '"0","void real_fp16_kernel(half*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","45.0"',
+      '"0","void real_fp16_kernel(half*)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio","","7.2"',
+      '',
+      '"Source File","Line","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive","Source"',
+      '"/repo/k.cu","31","64000","48000","half x = in[tx * N + ty];"'
+    ].join('\n');
+    const combPath = path.join(TMP_BUILD, 'ncu_combined.csv');
+    fs.writeFileSync(combPath, combinedNcuCsv, 'utf8');
+    const combRes = runAnalysis({ sourcePath: combPath });
+    assert.equal(combRes.report.kernels.length, 1,
+      `Combined NCU CSV must parse exactly 1 real kernel (no bogus source rows), got ${combRes.report.kernels.length}`);
+    assert.equal(combRes.report.kernels[0].verdict, 'NCU_UNCOALESCED_GLOBAL');
+    assert.equal(combRes.report.schemaHealth.status, 'ok');
+    assert.equal(combRes.report.agentPlan.primaryTarget.line, 31);
+
+    // 4B. `binary-unprobed` with `autoProfile: true` keeps agentPlan actionable (NOT masked by VERIFY_SCHEMA)
+    const unprobedDir2 = path.join(TMP_BUILD, 'unprobed_plan_check');
+    fs.mkdirSync(unprobedDir2, { recursive: true });
+    const appCpp2 = path.join(unprobedDir2, 'app2.cpp');
+    fs.writeFileSync(appCpp2, [
+      '#include <vector>',
+      'float strided_fn(const float* a, int n, int step) {',
+      '  float s = 0.0f;',
+      '  for (int i = 0; i < n; i += step) { s += a[i]; }',
+      '  return s;',
+      '}',
+      'int main() { std::vector<float> a(256, 1.0f); return strided_fn(a.data(), 256, 2) > 0 ? 0 : 1; }',
+      ''
+    ].join('\n'), 'utf8');
+    const exe2 = path.join(unprobedDir2, process.platform === 'win32' ? 'app2.exe' : 'app2');
+    let b2;
+    if (process.platform === 'win32') {
+      const msvc = resolveMsvcToolchain();
+      b2 = spawnSync(msvc.bin, ['/nologo', '/O2', '/std:c++17', '/EHsc', `/Fe${exe2}`, appCpp2], { cwd: unprobedDir2, env: msvc.env, encoding: 'utf8' });
+    } else {
+      const tc = resolveClangToolchain() || resolveGccToolchain();
+      b2 = spawnSync(tc.bin, ['-O3', '-std=c++17', '-o', exe2, appCpp2], { cwd: unprobedDir2, encoding: 'utf8' });
+    }
+    assert.equal(b2.status, 0);
+    const res2 = runAnalysis({ sourcePath: unprobedDir2, binPath: exe2, autoProfile: true, buildDir: path.join(TMP_BUILD, 'unprobed_plan_b') });
+    assert.equal(res2.report.mode, 'binary-unprobed');
+    assert.equal(res2.report.agentPlan.status, 'ACTION_REQUIRED',
+      `autoProfile perf fallback must NOT mask static/affine primaryTarget with VERIFY_SCHEMA; got: ${JSON.stringify(res2.report.agentPlan)}`);
+    assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'RUNTIME_STRIDE_DEPENDENT');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

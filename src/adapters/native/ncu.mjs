@@ -101,6 +101,14 @@ const METRIC_MAP = [
 
 const NCU_META_COL_RE = /^(?:id|process id|process name|host name|kernel name|context|stream|block size|grid size|device|cc|section name|rule name|rule type|rule description|estimated speedup type|estimated speedup|metric name|metric unit|metric value)$/i;
 
+function isNcuSourceHeaderRow(r) {
+  return (
+    Array.isArray(r) &&
+    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
+  );
+}
+
 function matchMetric(name) {
   const clean = String(name || '').trim();
   for (const m of METRIC_MAP) {
@@ -308,6 +316,8 @@ export function parseNcuCsvDetailed(csvText) {
   if (isLongFormat) {
     for (let i = hdrIdx + 1; i < rows.length; i++) {
       const r = rows[i];
+      if (isNcuSourceHeaderRow(r)) break; // Stop before trailing `--page source` section
+      if (r[0] && /^==PROF==/i.test(r[0])) continue;
       const kName = r[kCol];
       if (!kName) continue;
       const id = idCol >= 0 ? r[idCol] : String(i);
@@ -351,6 +361,8 @@ export function parseNcuCsvDetailed(csvText) {
     }
     for (let i = startRow; i < rows.length; i++) {
       const r = rows[i];
+      if (isNcuSourceHeaderRow(r)) break; // Stop before trailing `--page source` section
+      if (r[0] && /^==PROF==/i.test(r[0])) continue;
       const kName = r[kCol];
       if (!kName) continue;
       const id = idCol >= 0 ? r[idCol] : String(i - startRow);

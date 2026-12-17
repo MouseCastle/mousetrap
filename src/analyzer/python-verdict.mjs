@@ -610,6 +610,19 @@ export function diagnosePython({
     }
   }
 
+  // Prefer concrete callee data-layout verdicts (`PY_RUNTIME_NON_CONTIGUOUS_VIEW`,
+  // `PY_TENSORCORE_MISALIGNED_SHAPE`) over an enclosing `<module>`/driver loop's generic
+  // `PY_INTERPRETER_LOOP_BOUND` without disturbing normal wall-share ranking for other verdicts.
+  if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {
+    const layoutIdx = priorities.findIndex(p =>
+      p.verdict === 'PY_RUNTIME_NON_CONTIGUOUS_VIEW' || p.verdict === 'PY_TENSORCORE_MISALIGNED_SHAPE'
+    );
+    if (layoutIdx > 0) {
+      const [layoutItem] = priorities.splice(layoutIdx, 1);
+      priorities.unshift(layoutItem);
+    }
+  }
+
   // Determine overall top-level verdict
   let topVerdict = priorities[0]?.verdict || null;
   let topAction = priorities[0]?.action || null;

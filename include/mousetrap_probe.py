@@ -454,10 +454,28 @@ class _TensorLayoutSniffer:
     def _extract_layout(cls, v: Any) -> Optional[Dict[str, Any]]:
         if v is None or isinstance(v, (int, float, bool, str, bytes, list, dict, tuple, set)):
             return None
-        has_stride_fn = callable(getattr(v, "stride", None)) and hasattr(v, "shape")
-        iface = getattr(v, "__array_interface__", None)
-        has_iface = isinstance(iface, dict) and "shape" in iface
-        has_strides_attr = (not has_stride_fn) and hasattr(v, "strides") and hasattr(v, "shape")
+        try:
+            has_stride_fn = callable(getattr(v, "stride", None)) and hasattr(v, "shape")
+        except Exception:
+            has_stride_fn = False
+
+        iface = None
+        has_iface = False
+        if not has_stride_fn:
+            try:
+                iface = getattr(v, "__array_interface__", None)
+                has_iface = isinstance(iface, dict) and "shape" in iface
+            except Exception:
+                iface = None
+                has_iface = False
+
+        has_strides_attr = False
+        if not has_stride_fn and not has_iface:
+            try:
+                has_strides_attr = hasattr(v, "strides") and hasattr(v, "shape")
+            except Exception:
+                has_strides_attr = False
+
         if not (has_stride_fn or has_iface or has_strides_attr):
             return None
 
@@ -593,7 +611,10 @@ class _TensorLayoutSniffer:
         for arg_name, val in list(f_locals.items())[:16]:
             if arg_name.startswith("__"):
                 continue
-            meta = self._extract_layout(val)
+            try:
+                meta = self._extract_layout(val)
+            except Exception:
+                continue
             if meta is not None:
                 found_items.append((arg_name, meta))
 
@@ -932,7 +953,10 @@ def cprofile_capture(
 
     def _call_only_trace(frame, event, arg):
         if event == "call" and sniffer is not None:
-            sniffer.sniff_frame(frame.f_code, frame)
+            try:
+                sniffer.sniff_frame(frame.f_code, frame)
+            except Exception:
+                pass
         return None  # Disable per-line tracing -> 0% loop body overhead
 
     if include_threads:

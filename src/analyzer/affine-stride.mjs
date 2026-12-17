@@ -426,57 +426,65 @@ export function analyzeSourceAffineStrides(sourceText, filePath = 'source.cpp') 
     findings.push(item);
   };
 
-  // 1. CUDA `__global__` kernels: detect `tx`/`tid` derived from `threadIdx.x` and `ty` from `threadIdx.y`
-  const globalRe = /\b__global__\b[\s\S]{0,240}?\b([A-Za-z_]\w*)\s*\([^)]*\)\s*\{/g;
+  // 1. CUDA `__global__` / `__device__` kernels & device helpers:
+  //    analyze lane-affinity inside `__global__` and record ALL GPU body spans so the CPU `for`-loop pass skips them.
+  const gpuDeviceSpans = [];
+  const gpuFnRe = /\b(__global__|__device__)\b[\s\S]{0,240}?\b([A-Za-z_]\w*)\s*\([^)]*\)\s*(?:const\s*)?\{/g;
   let gm;
-  while ((gm = globalRe.exec(masked)) !== null) {
-    const kName = gm[1];
-    const openBrace = globalRe.lastIndex - 1;
+  while ((gm = gpuFnRe.exec(masked)) !== null) {
+    const qual = gm[1];
+    const kName = gm[2];
+    const openBrace = gpuFnRe.lastIndex - 1;
     const closeBrace = findMatchingBrace(masked, openBrace);
     if (closeBrace < 0) continue;
-    const body = masked.slice(openBrace, closeBrace + 1);
+    gpuDeviceSpans.push({ start: openBrace, end: closeBrace });
 
-    const activeVars = ['threadIdx.x'];
-    const outerVars = ['threadIdx.y', 'threadIdx.z', 'blockIdx.x', 'blockIdx.y'];
-    const txAssignRe = /\b(?:const\s+)?(?:int|unsigned|uint32_t|size_t|auto)\s+([A-Za-z_]\w*)\s*=\s*[^;\n]*\bthreadIdx\.x\b/g;
-    let tm;
-    while ((tm = txAssignRe.exec(body)) !== null) {
-      if (!activeVars.includes(tm[1])) activeVars.unshift(tm[1]);
-    }
-    const tyAssignRe = /\b(?:const\s+)?(?:int|unsigned|uint32_t|size_t|auto)\s+([A-Za-z_]\w*)\s*=\s*[^;\n]*\bthreadIdx\.y\b/g;
-    while ((tm = tyAssignRe.exec(body)) !== null) {
-      if (!outerVars.includes(tm[1])) outerVars.push(tm[1]);
-    }
+    if (qual === '__global__') {
+      const body = masked.slice(openBrace, closeBrace + 1);
+      const activeVars = ['threadIdx.x'];
+      const outerVars = ['threadIdx.y', 'threadIdx.z', 'blockIdx.x', 'blockIdx.y'];
+      const txAssignRe = /\b(?:const\s+)?(?:int|unsigned|uint32_t|size_t|auto)\s+([A-Za-z_]\w*)\s*=\s*[^;\n]*\bthreadIdx\.x\b/g;
+      let tm;
+      while ((tm = txAssignRe.exec(body)) !== null) {
+        if (!activeVars.includes(tm[1])) activeVars.unshift(tm[1]);
+      }
+      const tyAssignRe = /\b(?:const\s+)?(?:int|unsigned|uint32_t|size_t|auto)\s+([A-Za-z_]\w*)\s*=\s*[^;\n]*\bthreadIdx\.y\b/g;
+      while ((tm = tyAssignRe.exec(body)) !== null) {
+        if (!outerVars.includes(tm[1])) outerVars.push(tm[1]);
+      }
 
-    const subs = extractSubscriptsInRegion(masked, openBrace, closeBrace, lineStarts, rawLines);
-    for (const sub of subs) {
-      const av = activeVars.find(v => exprContainsVar(sub.expr, v)) || activeVars[0];
-      const res = classifySubscriptStride({
-        expr: sub.expr,
-        activeVar: av,
-        outerVars,
-        lineContext: sub.rawLine
-      });
-      if (res.verdict || res.alignmentRisk) {
-        push({
-          file: normFile,
-          line: sub.line,
-          func: kName,
-          array: sub.array,
-          code: sub.rawLine,
-          ...res
+      const subs = extractSubscriptsInRegion(masked, openBrace, closeBrace, lineStarts, rawLines);
+      for (const sub of subs) {
+        const av = activeVars.find(v => exprContainsVar(sub.expr, v)) || activeVars[0];
+        const res = classifySubscriptStride({
+          expr: sub.expr,
+          activeVar: av,
+          outerVars,
+          lineContext: sub.rawLine
         });
+        if (res.verdict || res.alignmentRisk) {
+          push({
+            file: normFile,
+            line: sub.line,
+            func: kName,
+            array: sub.array,
+            code: sub.rawLine,
+            ...res
+          });
+        }
       }
     }
-    globalRe.lastIndex = closeBrace + 1;
+    gpuFnRe.lastIndex = closeBrace + 1;
   }
 
-  // 2. C++ `for` loops: detect induction variable and optional runtime step (`i += step`)
+  // 2. C++ `for` loops (host code only — skip `__global__` / `__device__` spans):
+  //    detect induction variable and optional runtime step (`i += step`)
   const forRe = /\bfor\s*\(\s*([^;]*);([^;]*);([^)]*)\)\s*\{/g;
   let fm;
   const loopStack = [];
   while ((fm = forRe.exec(masked)) !== null) {
     const openBrace = forRe.lastIndex - 1;
+    if (gpuDeviceSpans.some(s => openBrace >= s.start && openBrace <= s.end)) continue;
     const closeBrace = findMatchingBrace(masked, openBrace);
     if (closeBrace < 0) continue;
 

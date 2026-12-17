@@ -579,6 +579,9 @@ export function formatBinaryUnprobedMarkdown(report) {
     `- **Binary**: \`${report.binPath}\` (exit ${report.binaryExitCode ?? 0}, zero \`mousetrap_probe.h\` instrumentation)` +
     (report.compileCommandsPath ? ` | **compile_commands.json**: \`${report.compileCommandsPath}\`` : '')
   );
+  if ((report.notes || []).length > 0) {
+    for (const n of report.notes) out.push(`- **Note**: ${n}`);
+  }
   out.push('');
   if ((report.perfHotspots || []).length > 0) {
     out.push('### Linux `perf` Hotspots (`srcline`, `symbol`)');
