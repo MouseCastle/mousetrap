@@ -342,6 +342,33 @@ export function classifyStage({
     };
   }
 
+  // 6b. SIMD_VERSIONED_SCALAR_FALLBACK_RISK (compiler emitted dual vector+scalar loop versioning,
+  //     and runtime stage either ran below minTripCount or severely underperformed peak BW/FLOP/s)
+  const vecVer = facts?.vecVersioning || asm?.vecVersioning || null;
+  if (vectorized && vecVer?.versioned) {
+    const minTrip = vecVer.minTripCount || (lanes * 2);
+    const workItems = stage.workItemsPerCall ?? stage.workItems ?? null;
+    const belowMinTrip = workItems != null && workItems > 0 && workItems < minTrip;
+    const lowBw = effectiveGBs != null && effectiveGBs < 0.25 * domainPeak;
+    const achievedGflops = (flopsPerIter != null && flopsPerIter > 0 && bwTimeUs > 0)
+      ? (flopsPerIter / (bwTimeUs * 1000))
+      : null;
+    const lowFlops = achievedGflops == null || achievedGflops < 2.0;
+    if (belowMinTrip || (lowBw && lowFlops)) {
+      return {
+        verdict: 'SIMD_VERSIONED_SCALAR_FALLBACK_RISK',
+        severity: 'high',
+        memoryDomain,
+        effectiveGBs,
+        barEffectiveGBs,
+        bwPctOfPeak,
+        wastedEffort: false,
+        summary: `Compiler generated an ${simdLabel} loop (${vecTag}) but gated it behind a runtime alias / trip-count (N >= ${minTrip}) scalar fallback${effectiveGBs != null ? ` (${effectiveGBs} GB/s < 25% of ${domainPeak} GB/s)` : ''}${belowMinTrip ? ` (workItems=${workItems} < ${minTrip})` : ''}`,
+        action: `Compiler generated an ${simdLabel} loop, but gated it behind a runtime alias / trip-count (N >= ${minTrip}) check; add MT_RESTRICT (__restrict) or verify runtime trip count >= ${minTrip}.`
+      };
+    }
+  }
+
   // 7. MEMORY_BW_BOUND
   if (mem.memUtilPct < 50 || ((vectorized || memoryDomain === 'device-vram') && bwPctOfPeak != null && bwPctOfPeak >= 65)) {
     const isCacheWaste = mem.memUtilPct < 50;

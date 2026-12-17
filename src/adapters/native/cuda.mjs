@@ -358,6 +358,63 @@ export function analyzePtxRuntimeStride(body) {
   };
 }
 
+/**
+ * Detect backward branch loop spans in PTX, in-loop conditional branches (data-dependent warp
+ * divergence risk), and global atomic/reduction instructions (L2 atomic contention risk).
+ */
+function analyzePtxLoopDivergenceAndAtomics(body) {
+  const clean = String(body || '')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, '');
+  const lines = clean.split(/\r?\n/).map(l => l.trim());
+
+  const labelPos = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const lm = lines[i].match(/^(\$?[A-Za-z0-9_.$]+):/);
+    if (lm && !labelPos.has(lm[1])) {
+      labelPos.set(lm[1], i);
+    }
+  }
+
+  const loopSpans = [];
+  const branches = [];
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (!ln || ln.startsWith('.')) continue;
+    const bm = ln.match(/^(?:(@!?%p\d+)\s+)?bra(?:\.(uni))?\s+(\$?[A-Za-z0-9_.$]+)\s*;?/);
+    if (!bm) continue;
+    const isPredicated = Boolean(bm[1]);
+    const isUniform = Boolean(bm[2]);
+    const target = bm[3];
+    const targetIdx = labelPos.get(target);
+    const isBackEdge = targetIdx != null && targetIdx < i;
+    if (isBackEdge) {
+      loopSpans.push({ start: targetIdx, end: i, label: target });
+    }
+    branches.push({ lineIdx: i, isPredicated, isUniform, target, isBackEdge });
+  }
+
+  let loopCondBranches = 0;
+  for (const b of branches) {
+    if (!b.isPredicated || b.isUniform) continue;
+    // Exclude loop back-edges themselves; count conditional branches strictly inside any loop span
+    if (b.isBackEdge) continue;
+    const insideLoop = loopSpans.some(sp => b.lineIdx > sp.start && b.lineIdx < sp.end);
+    if (insideLoop) loopCondBranches++;
+  }
+
+  const globalAtomics = (clean.match(/\b(?:atom|red)\.global\b/g) || []).length;
+  return {
+    loopCount: loopSpans.length,
+    loopCondBranches,
+    globalAtomics,
+    ptxRisk: {
+      dataDependentBranch: loopCondBranches > 0,
+      globalAtomicContention: globalAtomics > 0
+    }
+  };
+}
+
 export function parsePtxEntries(ptxText) {
   const txt = String(ptxText || '');
   const header = parsePtxHeader(txt);
@@ -409,6 +466,7 @@ export function parsePtxEntries(ptxText) {
     const globalVecRatioPct = ldGlobalTotal > 0 ? Math.round((ldGlob.vec / ldGlobalTotal) * 100) : null;
 
     const runtimeStride = analyzePtxRuntimeStride(body);
+    const loopDivAtom = analyzePtxLoopDivergenceAndAtomics(body);
 
     const ptxLines = body
       .split(/\r?\n/)
@@ -420,6 +478,7 @@ export function parsePtxEntries(ptxText) {
       hasDynamicSmem,
       ptxStaticSmemBytes,
       runtimeStride,
+      ptxRisk: loopDivAtom.ptxRisk,
       compute: {
         tensorCoreMma,
         tensorCoreWgmma,
@@ -449,7 +508,10 @@ export function parsePtxEntries(ptxText) {
         mbarrier,
         warpShuffle,
         atomics,
-        condBranches
+        globalAtomics: loopDivAtom.globalAtomics,
+        condBranches,
+        loopCondBranches: loopDivAtom.loopCondBranches,
+        loopCount: loopDivAtom.loopCount
       },
       snippet: ptxLines.slice(0, 28)
     });
@@ -763,7 +825,11 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     dp4aInt8: 0, cvtOps: 0, sfuDivOps: 0
   };
   const sync = ptx.syncControl || {
-    barSync: 0, mbarrier: 0, warpShuffle: 0, atomics: 0, condBranches: 0
+    barSync: 0, mbarrier: 0, warpShuffle: 0, atomics: 0, globalAtomics: 0, condBranches: 0, loopCondBranches: 0, loopCount: 0
+  };
+  const ptxRisk = ptx.ptxRisk || {
+    dataDependentBranch: (sync.loopCondBranches || 0) > 0,
+    globalAtomicContention: (sync.globalAtomics || 0) > 0
   };
 
   const hasSpill = ptxasRes ? (spillStores + spillLoads) > 0 : false;
@@ -804,6 +870,16 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
       `PTX %tid.x register-provenance (${rs.kind}): lane index multiplied by runtime .param ${rs.paramReg} (${rs.paramName}) feeding global memory (${rs.instructions[0]}); specialize a unit-stride (stride == 1) fast path or verify coalescing via ncu.`
     );
   }
+  if (ptxRisk.dataDependentBranch) {
+    findings.push(
+      `Data-dependent conditional branch inside PTX loop (${sync.loopCondBranches} in-loop @%p bra across ${sync.loopCount || 1} loop(s)); verify active warp lane efficiency (smsp__thread_inst_executed_per_inst_executed.ratio) via ncu.`
+    );
+  }
+  if (ptxRisk.globalAtomicContention) {
+    findings.push(
+      `Global atomic/reduction ops detected (${sync.globalAtomics} atom/red.global): if runtime keys collide (e.g. bucket/pad 0), L2 atomics serialize; aggregate per-warp via __shfl_down_sync / shared memory before 1 atomic per warp.`
+    );
+  }
 
   uncertainty.push('Global coalescing sector efficiency, shared-memory bank conflicts, and L2 hit rate require runtime hardware counters (Nsight Compute / ncu).');
 
@@ -837,6 +913,7 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     dynamicSmemBytes: dynamicSmemBytes || 0,
     hasDynamicSmem: Boolean(ptx.hasDynamicSmem),
     runtimeStride: ptx.runtimeStride || null,
+    ptxRisk,
     barriers,
     occupancyPct: occ.occupancyPct,
     limitingFactor: occ.limitingFactor,

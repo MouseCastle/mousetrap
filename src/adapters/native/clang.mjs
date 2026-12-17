@@ -7,6 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { detectAsmVecVersioning } from '../../analyzer/compiler-facts.mjs';
 
 function withEnglishLocale(baseEnv = process.env) {
   return {
@@ -264,6 +265,14 @@ export function parseUnixAsmForFunction(asmText, fnName, srcPath, fnStartLine, f
     }
   }
 
+  const vecVersioning = detectAsmVecVersioning(body, {
+    isArm64,
+    isMsvc: false,
+    fnStartLine,
+    fnEndLine,
+    maxLanes
+  });
+
   return {
     found: true,
     isa: isArm64 ? 'arm64' : 'x86_64',
@@ -279,6 +288,7 @@ export function parseUnixAsmForFunction(asmText, fnName, srcPath, fnStartLine, f
     mtxLine,
     xchgLine,
     firstYmmLine: firstVecLine,
+    vecVersioning,
     snippet
   };
 }

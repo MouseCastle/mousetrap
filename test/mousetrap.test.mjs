@@ -3022,6 +3022,185 @@ try {
     assert.equal(ncuTail.kernels[0].verdict, 'GPU_WAVE_QUANTIZATION_TAIL');
   });
 
+  // 41. v0.6.0 Data-Dependent Warp Divergence & Global Atomic Contention (PTX + NCU)
+  test('41. Data-dependent warp divergence & global atomic contention (PTX risk + NCU resolution)', () => {
+    const ptxText = [
+      '.version 8.0',
+      '.target sm_86',
+      '.address_size 64',
+      '.visible .entry hist_divergent_kernel(.param .u64 p_in, .param .u64 p_out, .param .u32 p_n) {',
+      '  .reg .pred %p<4>;',
+      '  .reg .b32 %r<8>;',
+      '  .reg .f32 %f<4>;',
+      '  .reg .b64 %rd<4>;',
+      '  mov.u32 %r1, 0;',
+      '$L_LOOP:',
+      '  ld.global.f32 %f1, [%rd1];',
+      '  setp.gt.f32 %p1, %f1, 0f00000000;',
+      '  @%p1 bra $L_SKIP;',
+      '  atom.global.add.f32 %f2, [%rd2], %f1;',
+      '$L_SKIP:',
+      '  add.s32 %r1, %r1, 1;',
+      '  setp.lt.s32 %p2, %r1, %r2;',
+      '  @%p2 bra $L_LOOP;',
+      '  ret;',
+      '}',
+      '.visible .entry branchless_loop_kernel(.param .u64 p_in) {',
+      '  .reg .pred %p<2>;',
+      '  .reg .b32 %r<4>;',
+      '  .reg .f32 %f<4>;',
+      '  .reg .b64 %rd<2>;',
+      '$L_CLEAN:',
+      '  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];',
+      '  add.s32 %r1, %r1, 1;',
+      '  setp.lt.s32 %p1, %r1, %r2;',
+      '  @%p1 bra $L_CLEAN;',
+      '  ret;',
+      '}'
+    ].join('\n');
+
+    const ptxRes = analyzePtxText({ ptxText });
+    const kDiv = ptxRes.kernels.find(k => k.kernelName === 'hist_divergent_kernel');
+    const kClean = ptxRes.kernels.find(k => k.kernelName === 'branchless_loop_kernel');
+    assert.equal(kDiv.syncControl.loopCondBranches, 1);
+    assert.equal(kDiv.syncControl.globalAtomics, 1);
+    assert.equal(kDiv.ptxRisk.dataDependentBranch, true);
+    assert.equal(kDiv.ptxRisk.globalAtomicContention, true);
+    assert.ok(kDiv.findings.some(f => /__shfl_down_sync/.test(f)));
+
+    assert.equal(kClean.syncControl.loopCondBranches, 0);
+    assert.equal(kClean.ptxRisk.dataDependentBranch, false);
+    assert.equal(kClean.ptxRisk.globalAtomicContention, false);
+
+    // NCU resolution: divergent kernel -> NCU_RUNTIME_WARP_DIVERGENCE; atomic hotspot -> NCU_GLOBAL_ATOMIC_CONTENTION
+    const ncuCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void hist_divergent_kernel(float*, float*, int)","gpu__time_duration.sum","us","220.0"',
+      '"0","void hist_divergent_kernel(float*, float*, int)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","30.0"',
+      '"0","void hist_divergent_kernel(float*, float*, int)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","28.0"',
+      '"0","void hist_divergent_kernel(float*, float*, int)","smsp__thread_inst_executed_per_inst_executed.ratio","","14.2"',
+      '"1","void scatter_atomic_kernel(float*, int*)","gpu__time_duration.sum","us","310.0"',
+      '"1","void scatter_atomic_kernel(float*, int*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","22.0"',
+      '"1","void scatter_atomic_kernel(float*, int*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","35.0"',
+      '"1","void scatter_atomic_kernel(float*, int*)","smsp__thread_inst_executed_per_inst_executed.ratio","","31.8"',
+      '"1","void scatter_atomic_kernel(float*, int*)","lts__t_sectors_op_atom.sum","","64000"',
+      '"1","void scatter_atomic_kernel(float*, int*)","smsp__average_warps_issue_stalled_lg_throttle_per_issue_active.ratio","","5.4"'
+    ].join('\n');
+
+    const ncuParsed = parseNcuCsvDetailed(ncuCsv);
+    const nDiv = ncuParsed.kernels.find(k => k.shortName.includes('hist_divergent_kernel'));
+    const nAtom = ncuParsed.kernels.find(k => k.shortName.includes('scatter_atomic_kernel'));
+    assert.equal(nDiv.activeThreadsPerWarp, 14.2);
+    assert.equal(nDiv.verdict, 'NCU_RUNTIME_WARP_DIVERGENCE');
+    assert.equal(nAtom.atomicSectors, 64000);
+    assert.equal(nAtom.verdict, 'NCU_GLOBAL_ATOMIC_CONTENTION');
+  });
+
+  // 42. v0.6.0 Compiler Dual-Loop Versioning ("Fake Vectorization" / Runtime Scalar Fallback)
+  test('42. Compiler dual-loop versioning (cmpl $32 + %ymm/%xmm blocks -> SIMD_VERSIONED_SCALAR_FALLBACK_RISK)', () => {
+    const srcText = [
+      'void saxpy_aliased(float* y, const float* x, float a, int n) {',
+      '  for (int i = 0; i < n; ++i) {',
+      '    y[i] = a * x[i] + y[i];',
+      '  }',
+      '}',
+      ''
+    ].join('\n');
+    const srcLines = srcText.split('\n');
+    const fnMap = parseFunctions(srcText);
+    const structsMap = new Map();
+    const vecByLine = parseClangRemarks(
+      'saxpy.cpp:2:3: remark: vectorized loop (vectorization width: 8, interleaved count: 2) [-Rpass=loop-vectorize]',
+      'saxpy.cpp'
+    );
+
+    const versionedAsm = [
+      '_Z13saxpy_aliasedPfPKffi:',
+      '  .loc 1 2 3',
+      '  cmpl $32, %edx',
+      '  jl .LBB0_scalar',
+      '  subq %rsi, %rdi',
+      '  cmpq $32, %rdi',
+      '  jb .LBB0_scalar',
+      '.LBB0_vec:',
+      '  .loc 1 3 5',
+      '  vmovups (%rsi,%rax,4), %ymm1',
+      '  vfmadd213ps (%rdi,%rax,4), %ymm0, %ymm1',
+      '  vmovups %ymm1, (%rdi,%rax,4)',
+      '  addq $8, %rax',
+      '  jne .LBB0_vec',
+      '  ret',
+      '.LBB0_scalar:',
+      '  .loc 1 3 5',
+      '  vmovss (%rsi,%rax,4), %xmm1',
+      '  vfmadd213ss (%rdi,%rax,4), %xmm0, %xmm1',
+      '  vmovss %xmm1, (%rdi,%rax,4)',
+      '  addq $1, %rax',
+      '  jne .LBB0_scalar',
+      '  .cfi_endproc'
+    ].join('\n');
+
+    const facts = extractFunctionFacts({
+      fnName: 'saxpy_aliased',
+      fnMap,
+      structsMap,
+      vecByLine,
+      asmText: versionedAsm,
+      srcPath: 'saxpy.cpp',
+      srcLines,
+      asmParser: parseUnixAsmForFunction,
+      isaHint: 'x86_64'
+    });
+    assert.equal(facts.vectorized, true);
+    assert.equal(facts.vecVersioning.versioned, true);
+    assert.equal(facts.vecVersioning.minTripCount, 32);
+    assert.equal(facts.vecVersioning.hasRuntimeGuard, true);
+
+    const fnFactsMap = new Map([['saxpy_aliased', facts]]);
+    // Underperforming runtime run (effectiveGBs ~ 4 GB/s < 25% of 50 GB/s peak) -> SIMD_VERSIONED_SCALAR_FALLBACK_RISK
+    const slowRun = analyzeRun({
+      run: {
+        id: 'VersionedFallback',
+        wallUs: 200.0,
+        stages: [{
+          id: 'saxpy_aliased',
+          role: 'Compute - Saxpy',
+          thread: 'Main',
+          us: 195.0,
+          bytesPerIter: 780000, // ~4.0 GB/s
+          workItemsPerCall: 24
+        }]
+      },
+      fnFactsMap,
+      structsMap,
+      peakBwGBs: 50
+    });
+    const slowStage = slowRun.stages[0];
+    assert.equal(slowStage.diagnosis.verdict, 'SIMD_VERSIONED_SCALAR_FALLBACK_RISK');
+    assert.match(slowStage.diagnosis.action, /MT_RESTRICT|__restrict/);
+    assert.match(slowStage.diagnosis.action, /32/);
+
+    // Fast runtime run (40 GB/s, workItems=65536 >= 32) -> must NOT false-trigger fallback risk
+    const fastRun = analyzeRun({
+      run: {
+        id: 'VersionedFast',
+        wallUs: 100.0,
+        stages: [{
+          id: 'saxpy_aliased',
+          role: 'Compute - Saxpy',
+          thread: 'Main',
+          us: 98.0,
+          bytesPerIter: 3920000, // 40 GB/s (80% of 50 GB/s)
+          workItemsPerCall: 65536
+        }]
+      },
+      fnFactsMap,
+      structsMap,
+      peakBwGBs: 50
+    });
+    assert.equal(fastRun.stages[0].diagnosis.verdict, 'MEMORY_BW_BOUND');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

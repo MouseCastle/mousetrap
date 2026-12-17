@@ -348,6 +348,170 @@ export function locateC5002RootCause(srcLines, vecEntry, fnStartLine) {
 }
 
 /**
+ * Segment function ASM into basic blocks by label and detect compiler dual-loop versioning
+ * ("fake vectorization"): the same source loop line range compiles to BOTH a vector block
+ * (`%ymm`/`%zmm`/NEON `vN.4s`) AND a separate scalar arithmetic block (`addss`/`mulss`/`fmadd213ss`
+ * or scalar ARM64 `fadd s`) preceded by a runtime trip-count (`cmp` imm >= 8) or pointer-overlap guard.
+ */
+export function detectAsmVecVersioning(bodyText, {
+  isArm64 = false,
+  isMsvc = false,
+  fnStartLine = 1,
+  fnEndLine = 1e9,
+  baseLower = '',
+  maxLanes = 8
+} = {}) {
+  const blocks = [];
+  let cur = {
+    label: '(entry)',
+    lines: new Set(),
+    hasVec: false,
+    hasScalarArith: false,
+    cmpImm: null,
+    hasPtrDiff: false,
+    hasCondJump: false
+  };
+  blocks.push(cur);
+
+  let inUserFile = true;
+  let curLine = null;
+  const labelRe = isMsvc
+    ? /^\s*(\$[A-Za-z0-9_@$]+):\s*(?:;.*)?$/
+    : /^\s*(\.?L[A-Za-z0-9_.$]+|[A-Za-z_.$][\w.$]*):\s*(?:(?:#|\/\/|;).*)?$/;
+
+  for (const raw of String(bodyText || '').split(/\r?\n/)) {
+    if (isMsvc) {
+      const fileM = raw.match(/^;\s*File\s+(.+)$/i);
+      if (fileM) {
+        inUserFile = !baseLower || fileM[1].trim().toLowerCase().endsWith(baseLower);
+        continue;
+      }
+      const lnM = raw.match(/^;\s*(\d+)\s*:/);
+      if (lnM) {
+        if (inUserFile) {
+          const ln = parseInt(lnM[1], 10);
+          if (ln >= fnStartLine && ln <= fnEndLine) curLine = ln;
+        }
+        continue;
+      }
+    } else {
+      const locM = raw.match(/^\s*\.loc\s+\d+\s+(\d+)/);
+      if (locM) {
+        const ln = parseInt(locM[1], 10);
+        if (ln >= fnStartLine && ln <= fnEndLine) curLine = ln;
+        continue;
+      }
+    }
+
+    const lblM = raw.match(labelRe);
+    if (lblM) {
+      cur = {
+        label: lblM[1],
+        lines: new Set(),
+        hasVec: false,
+        hasScalarArith: false,
+        cmpImm: null,
+        hasPtrDiff: false,
+        hasCondJump: false
+      };
+      blocks.push(cur);
+      continue;
+    }
+
+    const t = raw.trim();
+    if (!t || t.startsWith(';') || t.startsWith('#') || t.startsWith('//') || (!isMsvc && t.startsWith('.'))) continue;
+    const code = t.replace(/(?:#|\/\/|;).*$/, '').trim();
+    if (!code) continue;
+
+    if (curLine != null) cur.lines.add(curLine);
+
+    const isVec = isArm64
+      ? /\bv\d+\.(?:4s|2d|8h|16b|2s)\b|\bz\d+\.(?:s|d)\b/i.test(code)
+      : /%?(?:ymm|zmm)\d+\b/i.test(code);
+    const isScalarArith = isArm64
+      ? /\b(?:fadd|fsub|fmul|fdiv|fmadd|fmsub)\s+[sd]\d+/i.test(code)
+      : /\bv?(?:add|sub|mul|div|fmadd\d+|fmsub\d+|fnmadd\d+)(?:ss|sd)\b/i.test(code);
+
+    if (isVec) cur.hasVec = true;
+    if (isScalarArith) cur.hasScalarArith = true;
+
+    // Immediate trip-count compare (N_min >= 8)
+    let immVal = null;
+    if (isArm64) {
+      const cm = code.match(/\bcmp\s+[wx]\d+\s*,\s*#(0x[0-9a-f]+|\d+)\b/i);
+      if (cm) immVal = parseInt(cm[1], cm[1].startsWith('0x') ? 16 : 10);
+    } else {
+      const attM = code.match(/\bcmp[bwlq]?\s+\$(0x[0-9a-f]+|\d+)\b/i);
+      const intelM = code.match(/\bcmp\s+[^,]+,\s*(0x[0-9a-f]+|\d+)(h)?\b/i);
+      if (attM) immVal = parseInt(attM[1], attM[1].startsWith('0x') ? 16 : 10);
+      else if (intelM) immVal = parseInt(intelM[1], (intelM[1].startsWith('0x') || intelM[2]) ? 16 : 10);
+    }
+    if (immVal != null && Number.isFinite(immVal) && immVal >= 8 && immVal <= 4096) {
+      if (cur.cmpImm == null || immVal > cur.cmpImm) cur.cmpImm = immVal;
+    }
+
+    if (isArm64) {
+      if (/^\s*(?:sub|subs)\s+x\d+\s*,\s*x\d+\s*,\s*x\d+/i.test(code)) cur.hasPtrDiff = true;
+      if (/^\s*(?:b\.[a-z]+|cbn?z|tbn?z)\b/i.test(code)) cur.hasCondJump = true;
+    } else {
+      if (/^\s*(?:sub[q]?|lea[q]?)\b/i.test(code)) cur.hasPtrDiff = true;
+      if (/^\s*j(?:e|ne|z|nz|l|le|g|ge|b|be|a|ae|s|ns)\b/i.test(code)) cur.hasCondJump = true;
+    }
+  }
+
+  const linesOverlap = (setA, setB) => {
+    if (setA.size === 0 || setB.size === 0) return true;
+    for (const a of setA) {
+      for (const b of setB) {
+        if (Math.abs(a - b) <= 2) return true;
+      }
+    }
+    return false;
+  };
+
+  for (let vi = 0; vi < blocks.length; vi++) {
+    const vb = blocks[vi];
+    if (!vb.hasVec) continue;
+    const scalarPartner = blocks.find((sb, si) =>
+      si !== vi && sb.hasScalarArith && !sb.hasVec && linesOverlap(vb.lines, sb.lines)
+    );
+    if (!scalarPartner) continue;
+
+    // Look for a runtime trip-count or pointer-overlap guard preceding the vector block
+    let detectedMinTrip = null;
+    let hasPtrGuard = false;
+    for (let gi = 0; gi <= vi; gi++) {
+      const gb = blocks[gi];
+      if (gb.cmpImm != null && gb.hasCondJump) {
+        if (detectedMinTrip == null || gb.cmpImm > detectedMinTrip) detectedMinTrip = gb.cmpImm;
+      }
+      if (gb.hasPtrDiff && gb.hasCondJump) {
+        hasPtrGuard = true;
+      }
+    }
+
+    if (detectedMinTrip != null || hasPtrGuard) {
+      return {
+        versioned: true,
+        minTripCount: detectedMinTrip || (maxLanes * 2),
+        hasRuntimeGuard: true,
+        guardKind: detectedMinTrip != null && hasPtrGuard
+          ? 'trip-count+alias'
+          : (detectedMinTrip != null ? 'trip-count' : 'pointer-alias'),
+        vectorLabel: vb.label,
+        scalarLabel: scalarPartner.label
+      };
+    }
+  }
+
+  return {
+    versioned: false,
+    minTripCount: null,
+    hasRuntimeGuard: false
+  };
+}
+
+/**
  * Parse MSVC `/FAs` ASM listing for a single function `fnName`.
  */
 export function parseAsmForFunction(asmText, fnName, srcPath, fnStartLine, fnEndLine, srcLines) {
@@ -429,10 +593,19 @@ export function parseAsmForFunction(asmText, fnName, srcPath, fnStartLine, fnEnd
     }
   }
 
+  const vecVersioning = detectAsmVecVersioning(body, {
+    isArm64: false,
+    isMsvc: true,
+    fnStartLine,
+    fnEndLine,
+    baseLower,
+    maxLanes: 8
+  });
+
   return {
     found: true,
     ymms, xmms, mtxLocks, xchgLocks, gathers, divs, spills,
-    mtxLine, xchgLine, firstYmmLine, snippet
+    mtxLine, xchgLine, firstYmmLine, vecVersioning, snippet
   };
 }
 
@@ -515,6 +688,18 @@ export function extractFunctionFacts({
     ? locateC5002RootCause(srcLines, innerBlocked, fnInfo.startLine)
     : null;
 
+  const rawVersioning = asm.vecVersioning || null;
+  const vecVersioning = (isVectorized && rawVersioning?.versioned)
+    ? {
+        versioned: true,
+        minTripCount: rawVersioning.minTripCount || (lanes * 2),
+        hasRuntimeGuard: true,
+        guardKind: rawVersioning.guardKind || 'runtime-guard',
+        vectorLabel: rawVersioning.vectorLabel || null,
+        scalarLabel: rawVersioning.scalarLabel || null
+      }
+    : { versioned: false, minTripCount: null, hasRuntimeGuard: false };
+
   return {
     fnName,
     found: true,
@@ -526,6 +711,7 @@ export function extractFunctionFacts({
     maxLanes,
     vecRemark: primaryVec,
     allRemarks: remarks,
+    vecVersioning,
     rootCause,
     mem,
     asm: {
@@ -541,6 +727,7 @@ export function extractFunctionFacts({
       mtxLine: asm.mtxLine ?? null,
       xchgLine: asm.xchgLine ?? null,
       firstYmmLine: asm.firstYmmLine ?? null,
+      vecVersioning,
       snippet: asm.snippet || []
     }
   };

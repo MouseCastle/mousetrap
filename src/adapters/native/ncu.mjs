@@ -110,7 +110,10 @@ const METRIC_MAP = [
   { key: 'stallBarrier',          re: /^smsp__average_warps_issue_stalled_barrier_per_issue_active\.ratio$/i },
   { key: 'stallMathPipe',         re: /^smsp__average_warps_issue_stalled_math_pipe_throttle_per_issue_active\.ratio$/i },
   { key: 'stallWait',             re: /^smsp__average_warps_issue_stalled_wait_per_issue_active\.ratio$/i },
-  { key: 'stallNotSelected',      re: /^smsp__average_warps_issue_stalled_not_selected_per_issue_active\.ratio$/i }
+  { key: 'stallNotSelected',      re: /^smsp__average_warps_issue_stalled_not_selected_per_issue_active\.ratio$/i },
+  { key: 'stallLgThrottle',       re: /^smsp__average_warps_issue_stalled_lg_throttle_per_issue_active\.ratio$/i },
+  { key: 'activeThreadsPerWarp',  re: /^(?:smsp__thread_inst_executed_per_inst_executed\.ratio|thread instructions executed per instruction executed)$/i },
+  { key: 'atomicSectors',         re: /^(?:lts__t_sectors_op_atom\.sum|l1tex__t_set_conflicts_pipe_lsu_mem_global_op_atom\.sum|atomic sectors)$/i }
 ];
 
 const NCU_META_COL_RE = /^(?:id|process id|process name|host name|kernel name|context|stream|block size|grid size|device|cc|section name|rule name|rule type|rule description|estimated speedup type|estimated speedup|metric name|metric unit|metric value)$/i;
@@ -167,7 +170,10 @@ function emptyRec(kernelName, id) {
     stallBarrier: null,
     stallMathPipe: null,
     stallWait: null,
-    stallNotSelected: null
+    stallNotSelected: null,
+    stallLgThrottle: null,
+    activeThreadsPerWarp: null,
+    atomicSectors: 0
   };
 }
 
@@ -178,7 +184,8 @@ export function classifyNcuKernel(rec, opts = {}) {
     barrier: rec.stallBarrier,
     math_pipe_throttle: rec.stallMathPipe,
     wait: rec.stallWait,
-    not_selected: rec.stallNotSelected
+    not_selected: rec.stallNotSelected,
+    lg_throttle: rec.stallLgThrottle
   };
   const stallEntries = Object.entries(stalls)
     .filter(([, v]) => v != null && v > 0)
@@ -266,6 +273,24 @@ export function classifyNcuKernel(rec, opts = {}) {
     }
   }
 
+  const hasWarpDivergence = rec.activeThreadsPerWarp != null && rec.activeThreadsPerWarp < 22.0;
+  const hasGlobalAtomicEvidence = (rec.atomicSectors || 0) > 0 ||
+    Boolean(rec.staticPtx?.ptxRisk?.globalAtomicContention) ||
+    (rec.staticPtx?.syncControl?.globalAtomics || 0) > 0;
+  const isAtomicContention = hasGlobalAtomicEvidence && (
+    topStall?.reason === 'lg_throttle' ||
+    (rec.stallLgThrottle != null && rec.stallLgThrottle >= 2.0) ||
+    (rec.atomicSectors || 0) >= 10000
+  );
+
+  if (hasWarpDivergence) {
+    const effPct = +((rec.activeThreadsPerWarp / 32) * 100).toFixed(1);
+    findings.push(`Runtime warp divergence: active threads/warp = ${rec.activeThreadsPerWarp}/32 (${effPct}% lane efficiency < 69%); compact/sort work items or replace data-dependent in-loop branches with predication.`);
+  }
+  if (isAtomicContention) {
+    findings.push(`Global atomic contention (atomicSectors=${(rec.atomicSectors || 0).toLocaleString()}, lg_throttle=${rec.stallLgThrottle ?? 'n/a'}); aggregate per-warp via __shfl_down_sync or shared memory before issuing 1 global atomic per warp.`);
+  }
+
   let verdict = 'NCU_BALANCED_OK';
   let action = 'Inspect next hotter kernel on the critical path.';
   if (isUncoalesced) {
@@ -274,6 +299,12 @@ export function classifyNcuKernel(rec, opts = {}) {
   } else if (banks > 0 && topStall?.reason === 'short_scoreboard') {
     verdict = 'NCU_SMEM_BANK_CONFLICT';
     action = 'Apply XOR shared-memory swizzle or +1/+4 element stride padding on shared tiles to eliminate bank conflicts.';
+  } else if (hasWarpDivergence) {
+    verdict = 'NCU_RUNTIME_WARP_DIVERGENCE';
+    action = 'Sort/compact active work items by branch outcome or replace data-dependent branches with branchless predication so warp lane efficiency approaches 32/32.';
+  } else if (isAtomicContention) {
+    verdict = 'NCU_GLOBAL_ATOMIC_CONTENTION';
+    action = 'Aggregate per-warp via __shfl_down_sync or per-block shared-memory histogram before issuing 1 global atomic per warp/block.';
   } else if (dram != null && dram >= 60 && (sm == null || dram >= sm)) {
     verdict = 'NCU_DRAM_BW_BOUND';
     action = 'HBM memory-bandwidth bound: cut DRAM traffic via kernel fusion, weight/KV quantization, or larger tile reuse in L2/shared memory.';
@@ -362,7 +393,7 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
       } else {
         rec[spec.key] = bytes;
       }
-    } else if (spec.key === 'smemBankConflicts') {
+    } else if (spec.key === 'smemBankConflicts' || spec.key === 'atomicSectors') {
       rec[spec.key] += val;
     } else {
       rec[spec.key] = val;
