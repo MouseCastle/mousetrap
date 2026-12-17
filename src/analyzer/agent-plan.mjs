@@ -295,6 +295,55 @@ function selectPrimaryTarget(report) {
   return null;
 }
 
+function fmtBytes(bytes) {
+  if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function computeCacheResidentScaleWarning(report) {
+  let maxWorkingSetBytes = 0;
+  let isGpu = Boolean(report?.gpuPreset?.l2CacheMB);
+
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (activeRun && Array.isArray(activeRun.stages)) {
+    for (const st of activeRun.stages) {
+      const b = Number(st.bytesPerIter || 0);
+      if (b > maxWorkingSetBytes) maxWorkingSetBytes = b;
+      if (st.memoryDomain === 'device-vram' || st.diagnosis?.memoryDomain === 'device-vram') {
+        isGpu = true;
+      }
+    }
+  }
+
+  const layouts = [
+    ...(Array.isArray(report?.tensorLayouts) ? report.tensorLayouts : []),
+    ...(Array.isArray(report?.pythonAnalysis?.tensorLayouts) ? report.pythonAnalysis.tensorLayouts : [])
+  ];
+  if (layouts.length > 0) {
+    let totalTensorBytes = 0;
+    for (const tl of layouts) {
+      if (!Array.isArray(tl.shape) || tl.shape.length === 0) continue;
+      const elems = tl.shape.reduce((a, d) => a * (Number(d) || 0), 1);
+      const itemsize = Number(tl.itemsize || 4);
+      totalTensorBytes += elems * itemsize;
+      if (typeof tl.device === 'string' && /cuda|gpu/i.test(tl.device)) isGpu = true;
+    }
+    if (totalTensorBytes > maxWorkingSetBytes) maxWorkingSetBytes = totalTensorBytes;
+  }
+
+  if (maxWorkingSetBytes <= 0) return null;
+
+  const cacheMB = (isGpu && report?.gpuPreset?.l2CacheMB) ? report.gpuPreset.l2CacheMB : 16;
+  const cacheBytes = cacheMB * 1024 * 1024;
+  if (maxWorkingSetBytes < 0.5 * cacheBytes) {
+    return `CACHE_RESIDENT_WORKING_SET: Measured working set (${fmtBytes(maxWorkingSetBytes)}) fits inside L2/LLC cache (${cacheMB} MB); re-verify at production batch/sequence dimensions where DRAM/HBM traffic dominates.`;
+  }
+  return null;
+}
+
 /**
  * Compute deterministic `agentPlan` for any MouseTrap IR report.
  */
@@ -316,10 +365,12 @@ export function buildAgentPlan(report) {
 
   const primaryTarget = selectPrimaryTarget(report);
   if (!primaryTarget) {
+    const scaleWarning = computeCacheResidentScaleWarning(report);
     return {
       status: 'TARGET_MET',
       stopReason: 'All critical-path stages (>=10% wall) are within hardware roofline ceilings and zero high-severity host-device architecture defects remain. Stop optimizing to avoid premature complexity.',
       primaryTarget: null,
+      ...(scaleWarning ? { scaleWarning } : {}),
       doNotTouch,
       verificationSteps: [
         'Archive current IR JSON as baseline and guard future edits via `mousetrap check <src> --baseline baseline.json`.'

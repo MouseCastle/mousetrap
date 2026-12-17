@@ -53,6 +53,7 @@ import {
   collectProjectSourceFiles,
   tokenizeShellArgs
 } from './compile-db.mjs';
+import { probeLiveGpuEnvironment } from './hw-probe.mjs';
 import { resolveNvccToolchain } from '../adapters/native/cuda.mjs';
 import { DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS, buildDomainCeilings, resolveGpuPreset } from '../analyzer/roofline.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../report/markdown.mjs';
@@ -255,6 +256,9 @@ export function runAnalysis({
   vramBwGBs = null,
   nvlinkBwGBs = null,
   gpuPreset = null,
+  liveHw = false,
+  noLiveHw = false,
+  nvidiaSmiCsv = null,
   blockDim = null,
   dynamicSmemBytes = 0,
   ptxasLogPath = null,
@@ -281,7 +285,23 @@ export function runAnalysis({
   const sourceIsDir = fs.statSync(absSource).isDirectory();
   const effectiveBuildDir = buildDir || path.join(sourceIsDir ? absSource : path.dirname(absSource), '.mousetrap-build');
   const allIncludes = [PROBE_INCLUDE_DIR, ...includeDirs.map(d => path.resolve(d))];
-  const resolvedPreset = resolveGpuPreset(gpuPreset);
+  const explicitPreset = resolveGpuPreset(gpuPreset);
+  const isLiveGpuRun = Boolean(
+    (isCudaSource(absSource) && !staticOnly) ||
+    (binPath && (ncuCsvPath || nsysCsvPath))
+  );
+  const shouldProbeLiveHw = Boolean(
+    nvidiaSmiCsv ||
+    liveHw ||
+    (!noLiveHw && !staticOnly && !explicitPreset && isLiveGpuRun)
+  );
+  const hwCalibration = shouldProbeLiveHw
+    ? probeLiveGpuEnvironment({ nvidiaSmiCsv, disabled: noLiveHw })
+    : null;
+  const resolvedPreset = (nvidiaSmiCsv || liveHw)
+    ? (hwCalibration?.calibratedPreset || explicitPreset)
+    : (explicitPreset || hwCalibration?.calibratedPreset || null);
+
   const domainCeilings = buildDomainCeilings({
     peakBwGBs,
     numaBwGBs,
@@ -290,8 +310,17 @@ export function runAnalysis({
     nvlinkBwGBs,
     gpuPreset: resolvedPreset
   });
+  if (hwCalibration?.effectivePcieGBs != null && hwCalibration.hwWarnings?.some(w => w.startsWith('HW_PCIE_LINK_DEGRADED'))) {
+    domainCeilings['pcie-dma'] = hwCalibration.effectivePcieGBs;
+  }
 
   const emitOutputs = (report) => {
+    if (hwCalibration && !report.hwCalibration) {
+      report.hwCalibration = hwCalibration;
+      if (hwCalibration.hwWarnings?.length > 0) {
+        report.hwWarnings = hwCalibration.hwWarnings;
+      }
+    }
     if (!report.agentPlan) {
       report.agentPlan = buildAgentPlan(report);
     }
@@ -912,8 +941,9 @@ export function runAnalysis({
 
   // Direct PTX path (Triton/CUTLASS/FlashAttention `.ptx` without nvcc) or CUDA `.cu` path (+ optional ncu/nsys fusion)
   if (isPtxSource(absSource) || compiler === 'ptx' || isCudaSource(absSource) || compiler === 'cuda') {
-    const targetArch = arch || resolvedPreset?.arch || null;
-    const cuRes = (isPtxSource(absSource) || compiler === 'ptx')
+    const isPtxInput = isPtxSource(absSource) || compiler === 'ptx';
+    const targetArch = arch || (isPtxInput ? explicitPreset?.arch : resolvedPreset?.arch) || null;
+    const cuRes = isPtxInput
       ? analyzePtxFile({
           sourcePath: absSource,
           ptxasLogPath: ptxasLogPath ? path.resolve(ptxasLogPath) : null,

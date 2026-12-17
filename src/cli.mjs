@@ -20,7 +20,7 @@ const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
 
 function usage() {
-  console.log(`MouseTrap v0.5 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.6 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]
@@ -31,7 +31,9 @@ Usage:
     --bin-args <str>       Optional CLI arguments passed to --bin executable
     --auto-profile         On unprobed --bin on Linux, attempt perf record/report srcline fusion (graceful fallback)
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
-    --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
+    --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | h100pcie | b200
+    --live-hw              Query local nvidia-smi to auto-calibrate PCIe/SXM, clock throttling, & PCIe link ceilings
+    --no-live-hw           Disable automatic live nvidia-smi hardware probing on GPU workloads
     --include <dir>        Extra include directory (repeatable)
     --define|-D <MACRO>    Preprocessor macro define (repeatable)
     --std <ver>            C++ standard for nvcc (default c++17)
@@ -82,6 +84,8 @@ function parseAnalyzeFlags(argv, startIdx) {
     profiler: 'auto',
     arch: null,
     gpuPreset: null,
+    liveHw: false,
+    noLiveHw: false,
     staticOnly: false,
     peakBwGBs: DEFAULT_PEAK_BW_GBS,
     numaBwGBs: 24.0,
@@ -118,6 +122,8 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--profiler' && argv[i + 1]) opts.profiler = argv[++i];
     else if (a === '--arch' && argv[i + 1]) opts.arch = argv[++i];
     else if (a === '--gpu-preset' && argv[i + 1]) opts.gpuPreset = argv[++i];
+    else if (a === '--live-hw') opts.liveHw = true;
+    else if (a === '--no-live-hw') opts.noLiveHw = true;
     else if (a === '--build-dir' && argv[i + 1]) opts.buildDir = argv[++i];
     else if (a === '--compile-commands' && argv[i + 1]) opts.compileCommandsPath = argv[++i];
     else if (a === '--bin' && argv[i + 1]) opts.binPath = argv[++i];

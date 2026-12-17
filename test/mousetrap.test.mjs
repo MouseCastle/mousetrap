@@ -9,6 +9,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runAnalysis, runCheck } from '../src/core/engine.mjs';
 import { buildAgentPlan } from '../src/analyzer/agent-plan.mjs';
+import { parseNvidiaSmiCsv, probeLiveGpuEnvironment } from '../src/core/hw-probe.mjs';
 import { parseClangRemarks, parseUnixAsmForFunction, resolveClangToolchain } from '../src/adapters/native/clang.mjs';
 import { parseGccRemarks, resolveGccToolchain } from '../src/adapters/native/gcc.mjs';
 import { resolveMsvcToolchain } from '../src/adapters/native/msvc.mjs';
@@ -3199,6 +3200,82 @@ try {
       peakBwGBs: 50
     });
     assert.equal(fastRun.stages[0].diagnosis.verdict, 'MEMORY_BW_BOUND');
+  });
+
+  // 43. v0.6.0 Live `nvidia-smi` Hardware Roofline Calibration & Cache-Resident Working-Set Guard
+  test('43. Live nvidia-smi hardware roofline calibration (H100 PCIe/clock/PCIe) & CACHE_RESIDENT_WORKING_SET guard', () => {
+    const csv = 'NVIDIA H100 PCIe, 1200, 1755, 4, 5, 8, 16, SwPowerCap';
+    const hw = parseNvidiaSmiCsv(csv);
+    assert.ok(hw && hw.ok);
+    assert.equal(hw.matchedPresetId, 'h100pcie');
+    assert.equal(hw.calibratedPreset.vramGBs, 2000, 'H100 PCIe must auto-calibrate VRAM ceiling to 2000 GB/s (not 3350 SXM)');
+    assert.equal(hw.calibratedPreset.numSms, 114);
+    assert.equal(hw.calibratedPreset.l2CacheMB, 50);
+
+    const expectedTensor = +(756 * (1200 / 1755)).toFixed(2);
+    assert.ok(Math.abs(hw.calibratedPreset.tensorFp16Tflops - expectedTensor) <= 0.1,
+      `Expected compute ceiling scaled by 1200/1755 (~${expectedTensor}), got ${hw.calibratedPreset.tensorFp16Tflops}`);
+    assert.equal(hw.effectivePcieGBs, 12.5, 'Gen4 x8 PCIe link must calibrate to ~12.5 GB/s');
+    assert.equal(hw.calibratedPreset.pcieGBs, 12.5);
+    assert.ok(hw.hwWarnings.some(w => w.startsWith('HW_CLOCK_THROTTLED:')));
+    assert.ok(hw.hwWarnings.some(w => w.startsWith('HW_PCIE_LINK_DEGRADED:')));
+
+    // Also verify probeLiveGpuEnvironment respects injected CSV without spawning subprocess
+    const probed = probeLiveGpuEnvironment({ nvidiaSmiCsv: csv });
+    assert.equal(probed.calibratedPreset.vramGBs, 2000);
+
+    // Cache-resident working-set guard on TARGET_MET (512 KB << 50% of 16 MB LLC / 50 MB H100 L2)
+    const smallPlan = buildAgentPlan({
+      mode: 'runtime',
+      gpuPreset: hw.calibratedPreset,
+      hostFindings: [],
+      runs: [{
+        id: 'SmokeSmall',
+        wallUs: 20,
+        stages: [{
+          id: 'fast_kernel',
+          role: 'Compute - Small',
+          thread: 'T1',
+          us: 19,
+          pctOfCompute: 95,
+          bytesPerIter: 512 * 1024, // 512 KB
+          memoryDomain: 'device-vram',
+          facts: { found: true, vectorized: true },
+          diagnosis: { verdict: 'COMPUTE_BOUND', severity: 'low', wastedEffort: false }
+        }],
+        priorities: [],
+        wastedEffortWarnings: []
+      }]
+    });
+    assert.equal(smallPlan.status, 'TARGET_MET');
+    assert.ok(smallPlan.scaleWarning && smallPlan.scaleWarning.startsWith('CACHE_RESIDENT_WORKING_SET:'),
+      `512 KB smoke working set must attach CACHE_RESIDENT_WORKING_SET on TARGET_MET; got: ${smallPlan.scaleWarning}`);
+
+    // Large production working set (64 MB > 50% of 50 MB H100 L2) must NOT emit CACHE_RESIDENT_WORKING_SET
+    const largePlan = buildAgentPlan({
+      mode: 'runtime',
+      gpuPreset: hw.calibratedPreset,
+      hostFindings: [],
+      runs: [{
+        id: 'ProdLarge',
+        wallUs: 120,
+        stages: [{
+          id: 'fast_kernel',
+          role: 'Compute - Large',
+          thread: 'T1',
+          us: 118,
+          pctOfCompute: 98,
+          bytesPerIter: 64 * 1024 * 1024, // 64 MB
+          memoryDomain: 'device-vram',
+          facts: { found: true, vectorized: true },
+          diagnosis: { verdict: 'COMPUTE_BOUND', severity: 'low', wastedEffort: false }
+        }],
+        priorities: [],
+        wastedEffortWarnings: []
+      }]
+    });
+    assert.equal(largePlan.status, 'TARGET_MET');
+    assert.equal(largePlan.scaleWarning, undefined);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

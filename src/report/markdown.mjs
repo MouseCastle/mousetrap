@@ -549,6 +549,9 @@ export function formatAgentPlanMarkdown(agentPlan) {
   const out = [];
   out.push('### Agent Next-Step Plan');
   out.push(`- **Status**: \`${agentPlan.status}\`` + (agentPlan.stopReason ? ` — ${agentPlan.stopReason}` : ''));
+  if (agentPlan.scaleWarning) {
+    out.push(`- **Scale Warning**: \`${agentPlan.scaleWarning}\``);
+  }
   if (agentPlan.primaryTarget) {
     const pt = agentPlan.primaryTarget;
     const gainNote = pt.expectedMaxWallGainPct != null ? ` (max wall gain ~${pt.expectedMaxWallGainPct}%)` : '';
@@ -614,8 +617,17 @@ export function formatBinaryUnprobedMarkdown(report) {
 
 export function formatFullReportMarkdown(report) {
   const appendPlan = (md) => {
-    if (!report?.agentPlan) return md;
-    return `${md}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
+    let outMd = md;
+    if (Array.isArray(report?.hwWarnings) && report.hwWarnings.length > 0) {
+      const hwBlock = [
+        '> [HW CALIBRATION]',
+        ...report.hwWarnings.map(w => `> - ${w}`),
+        ''
+      ].join('\n');
+      outMd = `${hwBlock}\n${outMd}`;
+    }
+    if (!report?.agentPlan) return outMd;
+    return `${outMd}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
   };
   if (report.mode === 'binary-unprobed') return appendPlan(formatBinaryUnprobedMarkdown(report));
   if (report.mode === 'project-static') return appendPlan(formatProjectStaticMarkdown(report));
