@@ -325,6 +325,16 @@ export function formatNcuMarkdown(report) {
     }
     out.push('');
   }
+  const srcLines = report.uncoalescedLines || (report.kernels || []).flatMap(k => k.uncoalescedLines || []);
+  if (srcLines.length > 0) {
+    out.push('### Source-Line Coalescing Hotspots (`ncu --page source`)');
+    out.push('| Source Line | Sectors | Excessive Sectors | Excessive % | Code |');
+    out.push('|---|---:|---:|---:|---|');
+    for (const sl of srcLines.slice(0, 10)) {
+      out.push(`| \`${sl.basename || sl.file}:L${sl.line}\` | ${sl.sectors.toLocaleString()} | ${sl.excessiveSectors.toLocaleString()} | ${sl.excessivePct}% | \`${(sl.code || '-').slice(0, 64)}\` |`);
+    }
+    out.push('');
+  }
   return out.join('\n');
 }
 
@@ -561,11 +571,50 @@ export function formatAgentPlanMarkdown(agentPlan) {
   return out.join('\n');
 }
 
+export function formatBinaryUnprobedMarkdown(report) {
+  const out = [];
+  out.push(`# MouseTrap Zero-Probe Binary Analysis: \`${report.sourceFile}\``);
+  out.push(...formatSchemaWarningCallout(report.schemaHealth));
+  out.push(
+    `- **Binary**: \`${report.binPath}\` (exit ${report.binaryExitCode ?? 0}, zero \`mousetrap_probe.h\` instrumentation)` +
+    (report.compileCommandsPath ? ` | **compile_commands.json**: \`${report.compileCommandsPath}\`` : '')
+  );
+  out.push('');
+  if ((report.perfHotspots || []).length > 0) {
+    out.push('### Linux `perf` Hotspots (`srcline`, `symbol`)');
+    out.push('| Overhead | Source Line | Symbol |');
+    out.push('|---:|---|---|');
+    for (const h of report.perfHotspots.slice(0, 12)) {
+      out.push(`| ${h.overheadPct}% | \`${h.srcline}\` | \`${h.symbol}\` |`);
+    }
+    out.push('');
+  }
+  out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
+  if ((report.functions || []).length > 0) {
+    out.push('### Compiled C++ Functions (Vectorization & Locks)');
+    out.push('| File | Function | Lines | SIMD | Remark | Root Cause / Blocker |');
+    out.push('|---|---|---|---|---|---|');
+    for (const fn of report.functions.slice(0, 20)) {
+      const simdName = fn.simdLabel || 'AVX2';
+      const maxL = fn.maxLanes || 8;
+      const simd = fn.vectorized ? `${simdName} ${fn.lanes}/${maxL}` : `scalar 1/${maxL}`;
+      const rc = fn.rootCause ? `L${fn.rootCause.line}: \`${fn.rootCause.code}\`` : (fn.vectorized ? 'vectorized' : '-');
+      out.push(`| \`${fn.sourceFile || '-'}\` | \`${fn.fnName}\` | L${fn.lines[0]}-L${fn.lines[1]} | ${simd} | ${fn.vecRemark?.tag || '-'} | ${rc} |`);
+    }
+    out.push('');
+  }
+  if (report.ncu) out.push(formatNcuMarkdown({ ...report.ncu, sourceFile: `${report.sourceFile} + ncu` }));
+  if (report.nsys) out.push(formatNsysMarkdown({ ...report.nsys, sourceFile: `${report.sourceFile} + nsys` }));
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
   const appendPlan = (md) => {
     if (!report?.agentPlan) return md;
     return `${md}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
   };
+  if (report.mode === 'binary-unprobed') return appendPlan(formatBinaryUnprobedMarkdown(report));
   if (report.mode === 'project-static') return appendPlan(formatProjectStaticMarkdown(report));
   if (report.mode === 'python') return appendPlan(formatPythonMarkdown(report));
   if (report.mode === 'ncu') return appendPlan(formatNcuMarkdown(report));

@@ -165,11 +165,13 @@ function selectPrimaryTarget(report) {
   const ncuKernels = report?.ncu?.kernels || (report?.mode === 'ncu' ? report.kernels : []) || [];
   const actionableNcu = ncuKernels.find(k => k.verdict && !CLEAN_VERDICTS.has(k.verdict) && k.verdict !== 'NCU_SCHEMA_INCOMPLETE');
   if (actionableNcu) {
+    const topLine = actionableNcu.uncoalescedLines?.[0] || report?.ncu?.uncoalescedLines?.[0] || report?.uncoalescedLines?.[0] || null;
+    const kLabel = actionableNcu.shortName || actionableNcu.kernelName;
     return {
       kind: 'kernel',
-      target: actionableNcu.shortName || actionableNcu.kernelName,
-      file: report.sourceFile || null,
-      line: null,
+      target: topLine ? `${topLine.basename}:L${topLine.line} (${kLabel})` : kLabel,
+      file: topLine?.file || report.sourceFile || null,
+      line: topLine?.line || null,
       verdict: actionableNcu.verdict,
       expectedMaxWallGainPct: null,
       action: actionableNcu.action,
@@ -252,8 +254,8 @@ function selectPrimaryTarget(report) {
     }
   }
 
-  // 6. Static / project-static C++ blocked vectorization functions or affine stride risks
-  if (report?.mode === 'static' || report?.mode === 'project-static' || report?.mode === 'cuda') {
+  // 6. Static / project-static / binary-unprobed C++ blocked vectorization functions or affine stride risks
+  if (report?.mode === 'static' || report?.mode === 'project-static' || report?.mode === 'cuda' || report?.mode === 'binary-unprobed') {
     const affineHit = (report.affineStrideFindings || []).find(f =>
       f.verdict === 'DEFINITE_NON_COALESCED' || f.verdict === 'RUNTIME_STRIDE_DEPENDENT' || f.verdict === 'RUNTIME_INDIRECT_GATHER'
     );

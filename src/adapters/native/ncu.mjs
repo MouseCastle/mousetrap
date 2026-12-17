@@ -79,6 +79,11 @@ const METRIC_MAP = [
   { key: 'l1HitPct',              re: /^(?:l1tex__t_sector_hit_rate\.pct|l1\/tex hit rate)$/i },
   { key: 'l2HitPct',              re: /^(?:lts__t_sector_hit_rate\.pct|l2 hit rate)$/i },
   { key: 'globalLdSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld\.ratio$/i },
+  { key: 'globalStSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st\.ratio$/i },
+  { key: 'excessiveGlobalSectors', re: /^(?:derived__memory_l2_theoretical_sectors_global_excessive|memory_l2_theoretical_sectors_global_excessive|l2 theoretical sectors global excessive)$/i },
+  { key: 'totalGlobalSectors',    re: /^(?:memory_l2_theoretical_sectors_global|derived__memory_l2_theoretical_sectors_global|l2 theoretical sectors global)$/i },
+  { key: 'l1GlobalLdBytes',       re: /^l1tex__t_bytes_pipe_lsu_mem_global_op_ld\.sum$/i, isBytes: true },
+  { key: 'dramBytesRead',         re: /^dram__bytes_read\.sum$/i, isBytes: true },
   { key: 'smemBankConflicts',     re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared(?:_op_(?:ld|st))?\.sum$/i },
   { key: 'achievedOccupancyPct',  re: /^(?:sm__warps_active\.avg\.pct_of_peak_sustained_active|achieved occupancy)$/i },
   { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i },
@@ -118,6 +123,12 @@ function emptyRec(kernelName, id) {
     l1HitPct: null,
     l2HitPct: null,
     globalLdSectorsPerReq: null,
+    globalStSectorsPerReq: null,
+    excessiveGlobalSectors: null,
+    totalGlobalSectors: null,
+    excessiveSectorsPct: null,
+    l1GlobalLdBytes: null,
+    dramBytesRead: null,
     smemBankConflicts: 0,
     achievedOccupancyPct: null,
     theoreticalOccupancyPct: null,
@@ -133,7 +144,7 @@ function emptyRec(kernelName, id) {
   };
 }
 
-export function classifyNcuKernel(rec) {
+export function classifyNcuKernel(rec, opts = {}) {
   const stalls = {
     long_scoreboard: rec.stallLongScoreboard,
     short_scoreboard: rec.stallShortScoreboard,
@@ -151,12 +162,39 @@ export function classifyNcuKernel(rec) {
   const dram = rec.dramThroughputPct;
   const tc = rec.tensorPipePct;
   const sec = rec.globalLdSectorsPerReq;
+  const stSec = rec.globalStSectorsPerReq;
   const banks = rec.smemBankConflicts || 0;
   const occ = rec.achievedOccupancyPct;
 
+  const excessiveSectorsPct = (
+    rec.totalGlobalSectors != null &&
+    rec.totalGlobalSectors > 0 &&
+    rec.excessiveGlobalSectors != null
+  )
+    ? +((rec.excessiveGlobalSectors / rec.totalGlobalSectors) * 100).toFixed(1)
+    : rec.excessiveSectorsPct ?? null;
+
+  const isNarrowDtype = Boolean(
+    opts.isNarrowDtype ||
+    rec.staticPtx?.memory?.hasNarrowGlobalLoads ||
+    rec.staticPtx?.kernelProfile === 'simt-fp16-bf16' ||
+    rec.staticPtx?.kernelProfile === 'quantized-dequant' ||
+    /(?:fp16|bf16|f16|half|int8|i8|q4|q8)\b/i.test(rec.kernelName || '')
+  );
+  const ldThresh = isNarrowDtype ? 6.0 : 8.0;
+  const stThresh = 8.0;
+  const uncoalescedByExcessive = excessiveSectorsPct != null && excessiveSectorsPct >= 35;
+  const uncoalescedByLd = sec != null && sec >= ldThresh;
+  const uncoalescedBySt = stSec != null && stSec >= stThresh;
+  const isUncoalesced = uncoalescedByExcessive || uncoalescedByLd || uncoalescedBySt;
+
   const findings = [];
-  if (sec != null && sec >= 12) {
-    findings.push(`Severe uncoalesced global loads: ${sec} sectors/request (ideal <= 4 for 128B warp coalescing).`);
+  if (isUncoalesced) {
+    const parts = [];
+    if (uncoalescedByLd) parts.push(`global load ${sec} sectors/req (threshold >= ${ldThresh}${isNarrowDtype ? ' for FP16/BF16/INT8 narrow loads where ideal is 1-2' : ', ideal <= 4 for 128B warp coalescing'})`);
+    if (uncoalescedBySt) parts.push(`global store ${stSec} sectors/req (threshold >= ${stThresh})`);
+    if (uncoalescedByExcessive) parts.push(`excessive L2 global sectors ${excessiveSectorsPct}% (${rec.excessiveGlobalSectors}/${rec.totalGlobalSectors})`);
+    findings.push(`Uncoalesced global memory traffic: ${parts.join('; ')}.`);
   }
   if (banks > 0 && topStall?.reason === 'short_scoreboard') {
     findings.push(`Shared-memory bank conflicts (${banks.toLocaleString()}) paired with short_scoreboard stalls (${topStall.value}); pad shared tile stride or swizzle.`);
@@ -176,7 +214,7 @@ export function classifyNcuKernel(rec) {
 
   let verdict = 'NCU_BALANCED_OK';
   let action = 'Inspect next hotter kernel on the critical path.';
-  if (sec != null && sec >= 12) {
+  if (isUncoalesced) {
     verdict = 'NCU_UNCOALESCED_GLOBAL';
     action = 'Reorganize global tensor layout/indexing so consecutive warp lanes access contiguous 128B sectors (or use float4/half8 vectorized loads).';
   } else if (banks > 0 && topStall?.reason === 'short_scoreboard') {
@@ -205,6 +243,8 @@ export function classifyNcuKernel(rec) {
 
   return {
     ...rec,
+    excessiveSectorsPct,
+    isNarrowDtype,
     stalls,
     topStall,
     verdict,
@@ -248,11 +288,15 @@ export function parseNcuCsvDetailed(csvText) {
       rec.durationUs = durationToUs(val, unit);
     } else if (spec.isBytes) {
       const bytes = bytesFromUnit(val, unit);
-      let tr = smemTrack.get(rec);
-      if (!tr) { tr = { alloc: null, parts: 0 }; smemTrack.set(rec, tr); }
-      if (spec.additive) tr.parts += bytes;
-      else tr.alloc = bytes;
-      rec.sharedMemBytes = tr.alloc != null ? tr.alloc : tr.parts;
+      if (spec.key === 'sharedMemBytes') {
+        let tr = smemTrack.get(rec);
+        if (!tr) { tr = { alloc: null, parts: 0 }; smemTrack.set(rec, tr); }
+        if (spec.additive) tr.parts += bytes;
+        else tr.alloc = bytes;
+        rec.sharedMemBytes = tr.alloc != null ? tr.alloc : tr.parts;
+      } else {
+        rec[spec.key] = bytes;
+      }
     } else if (spec.key === 'smemBankConflicts') {
       rec[spec.key] += val;
     } else {
@@ -369,6 +413,102 @@ export function parseNcuCsv(csvText) {
   return parseNcuCsvDetailed(csvText).kernels;
 }
 
+export function isNcuSourceCsv(csvText) {
+  const rows = parseCsvRows(String(csvText || '').slice(0, 8192));
+  return rows.some(r =>
+    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
+  );
+}
+
+/**
+ * Parse `ncu --csv --page source` exports containing per-line global load/store sectors
+ * and excessive L2 global sectors, returning top uncoalesced `(file, line)` hotspots.
+ */
+export function parseNcuSourceCsv(csvText) {
+  const rows = parseCsvRows(csvText);
+  const hdrIdx = rows.findIndex(r =>
+    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
+  );
+  if (hdrIdx < 0) {
+    throw new Error('Unrecognized Nsight Compute --page source CSV (expected "Source File"/"File Name" and "Line"/"Source Line" columns).');
+  }
+
+  const hdr = rows[hdrIdx];
+  const colIdx = (re) => hdr.findIndex(c => re.test(c));
+  const fileCol = colIdx(/^(?:source file|file name|file)$/i);
+  const lineCol = colIdx(/^(?:source line|line number|line|#)$/i);
+  const codeCol = colIdx(/^(?:source|code|instruction|source line text)$/i);
+  const kernelCol = colIdx(/^kernel name$/i);
+
+  const sectorCols = [];
+  const excessiveCols = [];
+  const matchedFields = ['sourceFile', 'line'];
+  for (let c = 0; c < hdr.length; c++) {
+    const h = hdr[c];
+    if (/excessive/i.test(h) && /sector/i.test(h)) {
+      excessiveCols.push(c);
+      if (!matchedFields.includes('excessiveSectors')) matchedFields.push('excessiveSectors');
+    } else if (/sector/i.test(h) && /(?:global|l2|l1tex|load|store)/i.test(h)) {
+      sectorCols.push(c);
+      if (!matchedFields.includes('sectors')) matchedFields.push('sectors');
+    }
+  }
+
+  const agg = new Map(); // `${file}:${line}` -> stats
+  for (let i = hdrIdx + 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rawFile = String(r[fileCol] || '').replace(/\\/g, '/').trim();
+    const lineNo = parseInt(r[lineCol], 10);
+    if (!rawFile || !Number.isFinite(lineNo) || lineNo <= 0) continue;
+
+    let sectors = 0;
+    for (const c of sectorCols) sectors += (toNum(r[c]) || 0);
+    let excessiveSectors = 0;
+    for (const c of excessiveCols) excessiveSectors += (toNum(r[c]) || 0);
+    if (sectors <= 0 && excessiveSectors <= 0) continue;
+
+    const key = `${rawFile}:${lineNo}`;
+    let rec = agg.get(key);
+    if (!rec) {
+      rec = {
+        file: rawFile,
+        basename: rawFile.split('/').pop(),
+        line: lineNo,
+        kernelName: kernelCol >= 0 ? (r[kernelCol] || null) : null,
+        sectors: 0,
+        excessiveSectors: 0,
+        code: codeCol >= 0 ? String(r[codeCol] || '').trim() : ''
+      };
+      agg.set(key, rec);
+    }
+    rec.sectors += sectors;
+    rec.excessiveSectors += excessiveSectors;
+    if (!rec.code && codeCol >= 0 && r[codeCol]) rec.code = String(r[codeCol]).trim();
+  }
+
+  const uncoalescedLines = [...agg.values()]
+    .map(rec => ({
+      ...rec,
+      sectors: Math.round(rec.sectors),
+      excessiveSectors: Math.round(rec.excessiveSectors),
+      excessivePct: rec.sectors > 0 ? +((rec.excessiveSectors / rec.sectors) * 100).toFixed(1) : (rec.excessiveSectors > 0 ? 100 : 0)
+    }))
+    .sort((a, b) => b.excessiveSectors - a.excessiveSectors || b.sectors - a.sectors)
+    .slice(0, 16);
+
+  const schemaHealth = {
+    status: uncoalescedLines.length > 0 ? 'ok' : 'partial',
+    profiler: 'ncu-source',
+    matchedFields,
+    missingCoreFields: uncoalescedLines.length > 0 ? [] : ['sectors'],
+    warnings: uncoalescedLines.length > 0 ? [] : ['NCU --page source CSV header matched, but zero global sector line metrics were parsed.']
+  };
+
+  return { ok: true, profiler: 'ncu-source', uncoalescedLines, schemaHealth };
+}
+
 export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
   const byShort = new Map();
   for (const pk of ptxKernels) {
@@ -380,7 +520,7 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
     const base = (nk.shortName || nk.kernelName || '').replace(/<.*>$/, '');
     const matched = byShort.get(nk.kernelName) || byShort.get(base) || null;
     if (!matched) return nk;
-    return {
+    const fused = {
       ...nk,
       staticPtx: {
         kernelProfile: matched.kernelProfile,
@@ -388,24 +528,67 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = []) {
         spillStores: matched.spillStores,
         spillLoads: matched.spillLoads,
         limitingFactor: matched.limitingFactor,
+        runtimeStride: matched.runtimeStride || null,
         compute: matched.compute,
         memory: matched.memory,
         syncControl: matched.syncControl
       }
     };
+    return classifyNcuKernel(fused);
   });
 }
 
-export function analyzeNcuCsvFile({ csvPath, ptxKernels = [] }) {
+export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = null }) {
   const csvText = fs.readFileSync(csvPath, 'utf8');
+  const hasKernelHeader = /kernel name/i.test(csvText) && (/metric name/i.test(csvText) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|l1tex__|block size/i.test(csvText));
+  const hasInlineSourcePage = isNcuSourceCsv(csvText);
+
+  let sourcePage = null;
+  if (sourceCsvPath && fs.existsSync(sourceCsvPath)) {
+    sourcePage = parseNcuSourceCsv(fs.readFileSync(sourceCsvPath, 'utf8'));
+  } else if (hasInlineSourcePage) {
+    try { sourcePage = parseNcuSourceCsv(csvText); } catch { sourcePage = null; }
+  }
+
+  // Standalone `--page source` CSV without kernel summary table
+  if (!hasKernelHeader && sourcePage) {
+    const top = sourcePage.uncoalescedLines[0] || null;
+    const syntheticKernel = top
+      ? classifyNcuKernel({
+          ...emptyRec(top.kernelName || `${top.basename}:L${top.line}`, '0'),
+          excessiveGlobalSectors: top.excessiveSectors,
+          totalGlobalSectors: top.sectors || top.excessiveSectors,
+          uncoalescedLines: sourcePage.uncoalescedLines
+        })
+      : null;
+    return {
+      ok: true,
+      profiler: 'ncu',
+      totalDurationUs: 0,
+      kernels: syntheticKernel ? [syntheticKernel] : [],
+      uncoalescedLines: sourcePage.uncoalescedLines,
+      schemaHealth: sourcePage.schemaHealth
+    };
+  }
+
   const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText);
-  const kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed) : parsed;
+  let kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed) : parsed;
+  const uncoalescedLines = sourcePage?.uncoalescedLines || [];
+  if (uncoalescedLines.length > 0 && kernels.length > 0) {
+    kernels = kernels.map((k, idx) => {
+      const matchedLines = uncoalescedLines.filter(l => !l.kernelName || l.kernelName === k.kernelName || l.kernelName === k.shortName);
+      if (matchedLines.length > 0) return { ...k, uncoalescedLines: matchedLines };
+      if (idx === 0) return { ...k, uncoalescedLines };
+      return k;
+    });
+  }
   const totalDurationUs = +kernels.reduce((acc, k) => acc + (k.durationUs || 0), 0).toFixed(2);
   return {
     ok: true,
     profiler: 'ncu',
     totalDurationUs,
     kernels,
+    ...(uncoalescedLines.length > 0 ? { uncoalescedLines } : {}),
     schemaHealth
   };
 }

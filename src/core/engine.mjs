@@ -19,6 +19,7 @@ import {
   compileCuda,
   analyzePtxFile,
   analyzeNcuCsvFile,
+  isNcuSourceCsv,
   analyzeNsysCsvFile,
   scanPythonFile,
   resolvePythonInterpreter,
@@ -172,6 +173,69 @@ function compileTuStaticFacts({
   return { ok: true, toolchain: comp.toolchain, fnFactsMap };
 }
 
+function runLinuxPerfAutoProfile(absBin, binArgs = []) {
+  if (process.platform !== 'linux') {
+    return {
+      ok: false,
+      hotspots: [],
+      warning: `\`--auto-profile\` CPU perf sampling is only available on Linux (current OS: ${process.platform}); pass --ncu-csv / --nsys-csv or use mousetrap_probe.h for runtime metrics.`
+    };
+  }
+  const whichPerf = spawnSync('perf', ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (whichPerf.error || whichPerf.status !== 0) {
+    return {
+      ok: false,
+      hotspots: [],
+      warning: 'Linux `perf` tool not found on PATH; continuing with static TU + affine-stride + host-orchestration analysis.'
+    };
+  }
+
+  const tmpPerf = path.join(os.tmpdir(), `mousetrap_perf_${process.pid}_${Date.now()}.data`);
+  try {
+    const rec = spawnSync(
+      'perf',
+      ['record', '-e', 'cycles,LLC-load-misses', '-g', '-o', tmpPerf, '--', absBin, ...binArgs],
+      { cwd: path.dirname(absBin), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
+    );
+    if (rec.status !== 0 || !fs.existsSync(tmpPerf)) {
+      const msg = `${rec.stderr || rec.stdout || ''}`.trim().split(/\r?\n/).slice(0, 2).join(' ');
+      return {
+        ok: false,
+        hotspots: [],
+        warning: `Linux \`perf record\` failed or blocked by perf_event_paranoid (${msg || `exit ${rec.status}`}); continuing gracefully without perf samples.`
+      };
+    }
+
+    const rep = spawnSync(
+      'perf',
+      ['report', '--stdio', '-i', tmpPerf, '-s', 'srcline,symbol', '--percent-limit', '1.0', '--no-children'],
+      { cwd: path.dirname(absBin), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
+    );
+    if (rep.status !== 0) {
+      return {
+        ok: false,
+        hotspots: [],
+        warning: `Linux \`perf report\` exited ${rep.status}; continuing gracefully without perf hotspots.`
+      };
+    }
+
+    const hotspots = [];
+    for (const ln of String(rep.stdout || '').split(/\r?\n/)) {
+      const m = ln.match(/^\s*(\d+\.\d+)%\s+(\S+)\s+\[[^\]]+\]\s+(.+)$/);
+      if (!m) continue;
+      hotspots.push({
+        overheadPct: parseFloat(m[1]),
+        srcline: m[2],
+        symbol: m[3].trim()
+      });
+      if (hotspots.length >= 16) break;
+    }
+    return { ok: true, hotspots, warning: null };
+  } finally {
+    try { if (fs.existsSync(tmpPerf)) fs.unlinkSync(tmpPerf); } catch {}
+  }
+}
+
 export function runAnalysis({
   sourcePath,
   includeDirs = [],
@@ -181,6 +245,7 @@ export function runAnalysis({
   compileCommandsPath = null,
   binPath = null,
   binArgs = null,
+  autoProfile = false,
   compiler = 'auto',
   compilerPath = '',
   arch = null,
@@ -194,6 +259,7 @@ export function runAnalysis({
   dynamicSmemBytes = 0,
   ptxasLogPath = null,
   ncuCsvPath = null,
+  ncuSourceCsvPath = null,
   nsysCsvPath = null,
   kinetoPath = null,
   dynamoLogPath = null,
@@ -265,10 +331,6 @@ export function runAnalysis({
       throw new Error(`Pre-built benchmark failed (exit ${exec.status}):\n${exec.stderr || exec.stdout}`);
     }
     const rawMetrics = extractMetricsFromStdout(exec.stdout || '');
-    if (!rawMetrics || !Array.isArray(rawMetrics.runs) || rawMetrics.runs.length === 0) {
-      throw new Error('Pre-built binary ran cleanly but emitted no MouseTrap metrics JSON (use mousetrap_probe.h).');
-    }
-
     const db = loadCompileDatabase(absSource, compileCommandsPath) ||
       (!compileCommandsPath ? loadCompileDatabase(path.dirname(absBin), null) : null);
 
@@ -288,6 +350,98 @@ export function runAnalysis({
     const affineStrideFindings = collected.allCppCudaFiles.flatMap(fp => {
       try { return analyzeSourceAffineStrides(fs.readFileSync(fp, 'utf8'), fp); } catch { return []; }
     });
+
+    // Zero-Probe Pre-Built Binary Path (`mode: 'binary-unprobed'`): binary exited 0 without `mousetrap_probe.h` JSON
+    if (!rawMetrics || !Array.isArray(rawMetrics.runs) || rawMetrics.runs.length === 0) {
+      const functions = [];
+      const tuErrors = [];
+      let toolchain = { compiler: 'static-scan', version: '0.5', arch: process.arch };
+
+      const selectedCpp = collected.cppFiles.slice(0, 12);
+      if (selectedCpp.length > 0) {
+        let adapter = null;
+        try { adapter = selectCpuAdapter(compiler, compilerPath); } catch (e) {
+          tuErrors.push({ file: absSource, error: e.message });
+        }
+        if (adapter) {
+          selectedCpp.forEach((tuPath, idx) => {
+            const res = compileTuStaticFacts({
+              tuPath,
+              adapter,
+              buildDir: path.join(effectiveBuildDir, `unprobed_tu_${idx}`),
+              baseIncludeDirs: allIncludes,
+              baseDefines: defines,
+              baseStd: std,
+              arch,
+              compilerPath,
+              db,
+              structsMap
+            });
+            if (res.toolchain) toolchain = res.toolchain;
+            if (!res.ok) {
+              tuErrors.push({ file: path.basename(tuPath), error: res.error });
+              return;
+            }
+            for (const f of res.fnFactsMap.values()) {
+              if (f.found && f.fnName !== 'main') functions.push(f);
+            }
+          });
+        }
+      }
+
+      const ncuReport = ncuCsvPath
+        ? analyzeNcuCsvFile({
+            csvPath: path.resolve(ncuCsvPath),
+            sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+          })
+        : null;
+      const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
+
+      let perfHotspots = [];
+      let autoProfHealth = null;
+      if (autoProfile && !ncuReport && !nsysReport) {
+        const perfRes = runLinuxPerfAutoProfile(absBin, parsedBinArgs);
+        perfHotspots = perfRes.hotspots;
+        if (!perfRes.ok && perfRes.warning) {
+          autoProfHealth = {
+            status: 'partial',
+            profiler: 'binary-unprobed',
+            matchedFields: ['hostFindings', 'affineStrideFindings', 'functions'],
+            missingCoreFields: ['runtimeSamples'],
+            warnings: [perfRes.warning]
+          };
+        }
+      }
+
+      const mergedHealth = mergeSchemaHealth([
+        ncuReport?.schemaHealth,
+        nsysReport?.schemaHealth,
+        autoProfHealth
+      ]);
+
+      const report = {
+        schema: 'mousetrap-ir/0.3',
+        mode: 'binary-unprobed',
+        generatedAt: new Date().toISOString(),
+        sourceFile: path.basename(absSource),
+        sourcePath: absSource,
+        binPath: absBin,
+        binaryExitCode: exec.status,
+        ...(db?.dbPath ? { compileCommandsPath: db.dbPath } : {}),
+        gpuPreset: resolvedPreset,
+        toolchain,
+        functions,
+        structs: [...structsMap.values()],
+        hostFindings,
+        affineStrideFindings,
+        ...(ncuReport ? { ncu: ncuReport } : {}),
+        ...(nsysReport ? { nsys: nsysReport } : {}),
+        ...(perfHotspots.length > 0 ? { perfHotspots } : {}),
+        ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
+        ...(tuErrors.length > 0 ? { tuErrors } : {})
+      };
+      return emitOutputs(report);
+    }
 
     // Map stage IDs -> matching TU files so we compile ONLY the TUs containing probed stages
     const stageIds = new Set();
@@ -707,12 +861,20 @@ export function runAnalysis({
 
   // Direct Nsight Compute (ncu --csv) or Nsight Systems (nsys stats --format csv) path
   if (isCsvSource(absSource) || profiler === 'ncu' || profiler === 'nsys') {
-    const rawHead = fs.readFileSync(absSource, 'utf8').slice(0, 2048);
+    const rawHead = fs.readFileSync(absSource, 'utf8').slice(0, 4096);
     const kind = (profiler === 'ncu' || profiler === 'nsys')
       ? profiler
-      : (/kernel name/i.test(rawHead) && (/metric name/i.test(rawHead) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|block size|grid size/i.test(rawHead)) ? 'ncu' : 'nsys');
+      : (
+          isNcuSourceCsv(rawHead) ||
+          (/kernel name/i.test(rawHead) && (/metric name/i.test(rawHead) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|l1tex__|block size|grid size/i.test(rawHead)))
+            ? 'ncu'
+            : 'nsys'
+        );
     if (kind === 'ncu') {
-      const ncu = analyzeNcuCsvFile({ csvPath: absSource });
+      const ncu = analyzeNcuCsvFile({
+        csvPath: absSource,
+        sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+      });
       const report = {
         schema: 'mousetrap-ir/0.3',
         mode: 'ncu',
@@ -722,6 +884,7 @@ export function runAnalysis({
         gpuPreset: resolvedPreset,
         totalDurationUs: ncu.totalDurationUs,
         kernels: ncu.kernels,
+        ...(ncu.uncoalescedLines ? { uncoalescedLines: ncu.uncoalescedLines } : {}),
         schemaHealth: ncu.schemaHealth
       };
       return emitOutputs(report);
@@ -762,7 +925,13 @@ export function runAnalysis({
           dynamicSmemBytes
         });
     if (!cuRes.ok) throw new Error(cuRes.error);
-    const ncuReport = ncuCsvPath ? analyzeNcuCsvFile({ csvPath: path.resolve(ncuCsvPath), ptxKernels: cuRes.kernels }) : null;
+    const ncuReport = ncuCsvPath
+      ? analyzeNcuCsvFile({
+          csvPath: path.resolve(ncuCsvPath),
+          ptxKernels: cuRes.kernels,
+          sourceCsvPath: ncuSourceCsvPath ? path.resolve(ncuSourceCsvPath) : null
+        })
+      : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
     const cudaSrcText = isCudaSource(absSource) ? fs.readFileSync(absSource, 'utf8') : '';

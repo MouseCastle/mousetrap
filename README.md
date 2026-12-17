@@ -14,6 +14,10 @@
 - **Multi-Domain & Dual-Roofline Classification**: Automatically separates `SIMD_BLOCKED`, `MEMORY_BW_BOUND` (including shared DRAM bus pressure & decode-regime HBM limits), `TENSOR_COMPUTE_BOUND`, `GPU_LAUNCH_BOUND`, `GPU_SYNC_STALL`, `COMM_EXPOSED_BOUND` (PCIe/NVLink overlap), `SYNC_LOCK_BOUND`, `NUMA_REMOTE_BOUND`, `PCIE_BAR_BOUND`, and `COMPUTE_BOUND`.
 - **Wasted-Effort Guard (`NON_CRITICAL_IDLE` / `PY_NON_CRITICAL_COLD`)**: Flags non-critical threads and `<5%` cold Python sites so you don't waste hours optimizing stages that yield `~0%` wall-time gain.
 - **Runtime Semantic Equivalence Gate (`SEMANTIC_DRIFT`)**: Both C++17 ([`include/mousetrap_probe.h`](./include/mousetrap_probe.h)) and Python ([`include/mousetrap_probe.py`](./include/mousetrap_probe.py)) ship zero-dependency `verify_equivalence()` helpers checking input immutability (catches unsafe in-place buffer mutation), output contract, numerical `rtol`/`atol` + `topk`, and downstream parity—automatically failing `mousetrap diff` with exit code `2` on any drift.
+- **Zero-Touch Runtime Stride, Coalescing & Tensor Layout Detection (`v0.5`)**:
+  - **Python**: 1-shot zero-touch tensor/ndarray layout sniffer inside `--profile-cpu` (zero `import mousetrap_probe` in user code, inspects calls #1–#2 only) + offline Kineto `Input Dims`/`Input Strides`, hidden `aten::contiguous`, and misaligned FP16/BF16 GEMM (`align1`/`align2`) detection (`PY_RUNTIME_NON_CONTIGUOUS_VIEW`, `PY_TENSORCORE_MISALIGNED_SHAPE`).
+  - **C++ / CUDA / PTX**: Compile-time affine lane/loop stride classifier (`DEFINITE_STRIDED_VAR`, `PARAMETRIC_RUNTIME_STRIDE`, `INDIRECT_RUNTIME_GATHER`, `float4`/`__m256` + symbolic `lda` `alignmentRisk`) + PTX `%tid.x * %param` register-provenance pass (`GPU_RUNTIME_STRIDE_RISK`).
+  - **NCU & Zero-Probe `--bin`**: Dtype/excessive-sector-aware NCU coalescing (`>= 6.0` for FP16/BF16/INT8, `>= 8.0` general, `>= 35%` excessive sectors), `ncu --csv --page source` per-line attribution (`--ncu-source-csv`) into `agentPlan.primaryTarget.line`, and zero-probe `--bin` (`mode: 'binary-unprobed'` + optional Linux `--auto-profile` `perf` fusion).
 - **Context-Aware C++/CUDA Host-Device Orchestration Scanner**: Separates cold lifecycle code (`init()`, constructors, destructors) from hot loops/step methods to catch synchronous `cudaMemcpy`, hot-path `cudaMalloc`/`cudaFree`, in-loop `cudaStreamSynchronize`/`cudaDeviceSynchronize`, default-stream serialization, ungraphed decode launch fanout, and hot-loop lock/heap churn with zero cold false positives.
 - **Multi-File CMake & Pre-Built Binary Fusion (`compile_commands.json` + `--bin`)**: Analyzes full source directories (`project-static`) with automatic `compile_commands.json` + `@response.rsp` flag discovery, or executes pre-built CMake benchmarks (`--bin <exe> --bin-args "..."`) and compiles only matched critical-path TUs for compiler/ASM fusion.
 - **Deterministic `agentPlan`, `mousetrap check` Gate & `init-agent`**: Every report emits a single `agentPlan` (`primaryTarget`, `doNotTouch`, `status: ACTION_REQUIRED | TARGET_MET | VERIFY_SCHEMA`, `verificationSteps`). `mousetrap check` gates CI/agent loops with exit codes (`0` clean, `2` `SEMANTIC_DRIFT`/regression, `3` high-severity arch defect), and `mousetrap init-agent` scaffolds `.agents/skills/mousetrap-workflow/SKILL.md` (+ optional `--with-bench` smoke harness).
@@ -54,8 +58,8 @@ node src/cli.mjs analyze examples/pipeline_bench.cpp \
 node src/cli.mjs analyze examples/kernels_cuda.cu --arch sm_86 --block-dim 256
 node src/cli.mjs analyze kernel.ptx --arch sm_90 --dynamic-smem 98304
 
-# 5. Nsight Compute / Nsight Systems CSV analysis (or fuse with .cu/.ptx)
-node src/cli.mjs analyze ncu_export.csv --export-html build/ncu.html
+# 5. Nsight Compute / Nsight Systems CSV analysis (or fuse with .cu/.ptx / --page source)
+node src/cli.mjs analyze ncu_export.csv --ncu-source-csv ncu_source.csv --export-html build/ncu.html
 node src/cli.mjs analyze nsys_stats.csv --export-html build/nsys.html
 node src/cli.mjs analyze kernel.ptx --ncu-csv ncu_export.csv --gpu-preset h100
 
@@ -166,7 +170,7 @@ Exposed tools:
 
 MouseTrap's normalized IR (`mousetrap-ir/0.3`) decouples **language/toolchain/profiler adapters** from **bottleneck diagnosis** so new languages and hardware domains plug into the same Roofline, critical-path, and MCP pipeline:
 
-- **Now (`v0.4.0`)**: Everything in `v0.3.0` plus Context-Aware C++/CUDA Host-Device Orchestration static scanner (`host-cuda-scan.mjs`, 6 hot-path rules with zero cold init/dtor FPs), Multi-File CMake support (`compile_commands.json` + `@response.rsp` discovery, `project-static` directory scan, `--bin`/`--bin-args` pre-built executable fusion), deterministic `agentPlan` (`primaryTarget`, `doNotTouch`, `TARGET_MET`/`VERIFY_SCHEMA`), `mousetrap check` gate (`exit 0/2/3`) & MCP `mousetrap_check`, `mousetrap init-agent` workflow bootstrapper, compiler C/English locale forcing + locale-agnostic MSVC parsing, and standardized profiler `schemaHealth` guardrails across `ncu`/`nsys`/Kineto/`torch._dynamo`/Scalene/`py-spy`/`cProfile`.
+- **Now (`v0.5.0`)**: Everything in `v0.4.0` plus Zero-Touch Python `--profile-cpu` 1-shot tensor/ndarray layout sniffer (`tensorLayouts`), offline Kineto `Input Strides` + hidden `aten::contiguous` + misaligned FP16/BF16 GEMM correlation (`PY_RUNTIME_NON_CONTIGUOUS_VIEW` / `PY_TENSORCORE_MISALIGNED_SHAPE`), compile-time C++/CUDA affine stride & alignment classifier (`affine-stride.mjs`), PTX `%tid.x * %param` register-provenance verification (`GPU_RUNTIME_STRIDE_RISK`), dtype-aware NCU coalescing + `ncu --csv --page source` line attribution (`--ncu-source-csv`), and Zero-Probe `--bin` (`mode: 'binary-unprobed'` + optional Linux `--auto-profile` `perf` fusion).
 - **Planned**:
   - **Rust & Additional Native Toolchains**: Rust (`rustc --emit=asm` / LLVM remarks) and automated host STREAM bandwidth calibration.
   - **Multi-GPU Collective Overlap**: Distributed NCCL trace window correlation across ranks (AllReduce/AllGather compute overlap).

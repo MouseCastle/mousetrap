@@ -14,7 +14,7 @@ import { parseGccRemarks, resolveGccToolchain } from '../src/adapters/native/gcc
 import { resolveMsvcToolchain } from '../src/adapters/native/msvc.mjs';
 import { extractCompileFlags } from '../src/core/compile-db.mjs';
 import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/native/cuda.mjs';
-import { parseNcuCsv, parseNcuCsvDetailed } from '../src/adapters/native/ncu.mjs';
+import { parseNcuCsv, parseNcuCsvDetailed, parseNcuSourceCsv } from '../src/adapters/native/ncu.mjs';
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
 import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
 import { matchPythonLut, loadLutRules, validateLutDocument } from '../src/adapters/python/lut.mjs';
@@ -2673,6 +2673,114 @@ try {
 
     assert.equal(kClean.verdict, 'GPU_STATIC_OK');
     assert.equal(kClean.runtimeStride, null);
+  });
+
+  // 38. Dtype-Aware NCU FP16 Coalescing, `--page source` Line Attribution, & Zero-Probe `--bin` (`binary-unprobed`)
+  test('38. Dtype-aware NCU FP16 coalescing, --page source line attribution, and zero-probe --bin mode', () => {
+    // A. FP16 kernel at 7.5 sectors/req + `ncu --csv --page source` attributes exact `.cu:line` in agentPlan.primaryTarget
+    const ncuFp16Csv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void transpose_fp16_kernel(const half*, half*)","gpu__time_duration.sum","us","88.0"',
+      '"0","void transpose_fp16_kernel(const half*, half*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","30.0"',
+      '"0","void transpose_fp16_kernel(const half*, half*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","48.0"',
+      '"0","void transpose_fp16_kernel(const half*, half*)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld.ratio","","7.5"'
+    ].join('\n');
+    const ncuSourceCsv = [
+      '"Source File","Line","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive","Source"',
+      '"/repo/kernels/transpose.cu","42","102400","76800","half v = in[tx * N + ty];"',
+      '"/repo/kernels/transpose.cu","45","32768","1024","out[ty * N + tx] = v;"'
+    ].join('\n');
+
+    const ncuFp16Path = path.join(TMP_BUILD, 'ncu_fp16.csv');
+    const ncuSrcPath = path.join(TMP_BUILD, 'ncu_page_source.csv');
+    fs.writeFileSync(ncuFp16Path, ncuFp16Csv, 'utf8');
+    fs.writeFileSync(ncuSrcPath, ncuSourceCsv, 'utf8');
+
+    const srcParsed = parseNcuSourceCsv(ncuSourceCsv);
+    assert.equal(srcParsed.schemaHealth.status, 'ok');
+    assert.equal(srcParsed.uncoalescedLines[0].line, 42);
+    assert.equal(srcParsed.uncoalescedLines[0].excessivePct, 75);
+
+    const ncuRes = runAnalysis({ sourcePath: ncuFp16Path, ncuSourceCsvPath: ncuSrcPath });
+    assert.equal(ncuRes.report.kernels[0].verdict, 'NCU_UNCOALESCED_GLOBAL',
+      'FP16 kernel at 7.5 sectors/req (>=6.0 narrow threshold) must be flagged NCU_UNCOALESCED_GLOBAL');
+    assert.equal(ncuRes.report.agentPlan.primaryTarget.verdict, 'NCU_UNCOALESCED_GLOBAL');
+    assert.equal(ncuRes.report.agentPlan.primaryTarget.line, 42);
+    assert.match(ncuRes.report.agentPlan.primaryTarget.file, /transpose\.cu$/);
+    assert.match(ncuRes.markdown, /Source-Line Coalescing Hotspots/);
+
+    // B. Global store coalescing (>=8.0) and excessive sector ratio (>=35%) trigger NCU_UNCOALESCED_GLOBAL
+    const ncuStoreAndExcessiveCsv = [
+      '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
+      '"0","void scatter_store(float*)","gpu__time_duration.sum","us","50.0"',
+      '"0","void scatter_store(float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","20.0"',
+      '"0","void scatter_store(float*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","40.0"',
+      '"0","void scatter_store(float*)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio","","10.0"',
+      '"1","void excessive_l2(float*)","gpu__time_duration.sum","us","40.0"',
+      '"1","void excessive_l2(float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","22.0"',
+      '"1","void excessive_l2(float*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","42.0"',
+      '"1","void excessive_l2(float*)","memory_l2_theoretical_sectors_global","","10000"',
+      '"1","void excessive_l2(float*)","derived__memory_l2_theoretical_sectors_global_excessive","","4500"'
+    ].join('\n');
+    const stExParsed = parseNcuCsv(ncuStoreAndExcessiveCsv);
+    assert.equal(stExParsed[0].verdict, 'NCU_UNCOALESCED_GLOBAL');
+    assert.equal(stExParsed[1].verdict, 'NCU_UNCOALESCED_GLOBAL');
+    assert.equal(stExParsed[1].excessiveSectorsPct, 45);
+
+    // C. Zero-Probe `--bin` on an unmodified C++ binary (ZERO `mousetrap_probe.h`!) -> `mode: 'binary-unprobed'`
+    const unprobedDir = path.join(TMP_BUILD, 'unprobed_bin_proj');
+    fs.mkdirSync(unprobedDir, { recursive: true });
+    const unprobedCpp = path.join(unprobedDir, 'plain_app.cpp');
+    fs.writeFileSync(unprobedCpp, [
+      '#include <cstdio>',
+      '#include <vector>',
+      'float strided_sum(const float* a, int n, int step) {',
+      '  float s = 0.0f;',
+      '  for (int i = 0; i < n; i += step) {',
+      '    s += a[i];',
+      '  }',
+      '  return s;',
+      '}',
+      'int main() {',
+      '  std::vector<float> v(4096, 1.0f);',
+      '  float r = strided_sum(v.data(), 4096, 2);',
+      '  std::printf("done %.1f\\n", r);',
+      '  return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const plainExe = path.join(unprobedDir, process.platform === 'win32' ? 'plain_app.exe' : 'plain_app');
+    let buildRes;
+    if (process.platform === 'win32') {
+      const msvc = resolveMsvcToolchain();
+      buildRes = spawnSync(
+        msvc.bin,
+        ['/nologo', '/O2', '/std:c++17', '/EHsc', `/Fe${plainExe}`, unprobedCpp],
+        { cwd: unprobedDir, env: msvc.env, encoding: 'utf8' }
+      );
+    } else {
+      const tc = resolveClangToolchain() || resolveGccToolchain();
+      assert.ok(tc, 'Host C++ compiler required for Test 38');
+      buildRes = spawnSync(
+        tc.bin,
+        ['-O3', '-std=c++17', '-o', plainExe, unprobedCpp],
+        { cwd: unprobedDir, encoding: 'utf8' }
+      );
+    }
+    assert.equal(buildRes.status, 0, `Unprobed C++ build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+
+    const unprobedRes = runAnalysis({
+      sourcePath: unprobedDir,
+      binPath: plainExe,
+      autoProfile: true,
+      buildDir: path.join(TMP_BUILD, 'unprobed_b')
+    });
+    assert.equal(unprobedRes.report.mode, 'binary-unprobed');
+    assert.equal(unprobedRes.report.binaryExitCode, 0);
+    assert.ok(unprobedRes.report.affineStrideFindings.some(f => f.classification === 'PARAMETRIC_RUNTIME_STRIDE' && f.strideVar === 'step'),
+      'Zero-probe binary mode must still attach affine stride findings');
+    assert.match(unprobedRes.markdown, /Zero-Probe Binary Analysis/);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

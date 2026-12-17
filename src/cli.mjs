@@ -20,15 +20,16 @@ const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
 
 function usage() {
-  console.log(`MouseTrap v0.4 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.5 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]
     --compiler <name>      auto | msvc | clang | gcc | cuda | ptx
     --profiler <name>      auto | ncu | nsys | kineto | dynamo | scalene | py-spy | cprofile
     --compile-commands <p> Path to CMake compile_commands.json (auto-discovered if omitted)
-    --bin <exePath>        Execute pre-built benchmark binary and fuse metrics with source TUs
+    --bin <exePath>        Execute pre-built benchmark binary and fuse metrics with source TUs (zero-probe fallback supported)
     --bin-args <str>       Optional CLI arguments passed to --bin executable
+    --auto-profile         On unprobed --bin on Linux, attempt perf record/report srcline fusion (graceful fallback)
     --arch <target>        e.g. AVX2, native, apple-m3, sm_80, sm_86, sm_90
     --gpu-preset <name>    l4 | rtx4090 | a100 | h100 | b200
     --include <dir>        Extra include directory (repeatable)
@@ -38,7 +39,8 @@ Usage:
     --block-dim <N>        CUDA threads/block override for occupancy model
     --dynamic-smem <bytes> CUDA dynamic shared memory bytes for occupancy model
     --ptxas-log <file>     Optional ptxas -v log paired with a .ptx input
-    --ncu-csv <file>       Optional Nsight Compute (--csv) export to fuse with .cu/.ptx
+    --ncu-csv <file>       Optional Nsight Compute (--csv) export to fuse with .cu/.ptx/--bin
+    --ncu-source-csv <f>   Optional Nsight Compute (--csv --page source) export for per-line coalescing attribution
     --nsys-csv <file>      Optional Nsight Systems (stats --format csv) export
     --kineto <file.json>   Optional PyTorch Kineto Chrome Trace JSON to fuse with .py
     --dynamo-log <file>    Optional torch._dynamo.explain() / TORCH_LOGS output to fuse with .py
@@ -75,6 +77,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     compileCommandsPath: null,
     binPath: null,
     binArgs: null,
+    autoProfile: false,
     compiler: 'auto',
     profiler: 'auto',
     arch: null,
@@ -89,6 +92,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     dynamicSmemBytes: 0,
     ptxasLogPath: null,
     ncuCsvPath: null,
+    ncuSourceCsvPath: null,
     nsysCsvPath: null,
     kinetoPath: null,
     dynamoLogPath: null,
@@ -118,6 +122,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--compile-commands' && argv[i + 1]) opts.compileCommandsPath = argv[++i];
     else if (a === '--bin' && argv[i + 1]) opts.binPath = argv[++i];
     else if (a === '--bin-args' && argv[i + 1]) opts.binArgs = argv[++i];
+    else if (a === '--auto-profile') opts.autoProfile = true;
     else if (a === '--static') opts.staticOnly = true;
     else if (a === '--peak-bw' && argv[i + 1]) opts.peakBwGBs = parseFloat(argv[++i]);
     else if (a === '--numa-bw' && argv[i + 1]) opts.numaBwGBs = parseFloat(argv[++i]);
@@ -128,6 +133,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--dynamic-smem' && argv[i + 1]) opts.dynamicSmemBytes = parseInt(argv[++i], 10);
     else if (a === '--ptxas-log' && argv[i + 1]) opts.ptxasLogPath = argv[++i];
     else if (a === '--ncu-csv' && argv[i + 1]) opts.ncuCsvPath = argv[++i];
+    else if (a === '--ncu-source-csv' && argv[i + 1]) opts.ncuSourceCsvPath = argv[++i];
     else if (a === '--nsys-csv' && argv[i + 1]) opts.nsysCsvPath = argv[++i];
     else if (a === '--kineto' && argv[i + 1]) opts.kinetoPath = argv[++i];
     else if (a === '--dynamo-log' && argv[i + 1]) opts.dynamoLogPath = argv[++i];

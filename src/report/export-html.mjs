@@ -238,8 +238,8 @@ export function renderExportHtml(report) {
     bodyContent = renderCudaSection(report)
       + (report.ncu ? renderNcuSection(report.ncu) : '')
       + (report.nsys ? renderNsysSection(report.nsys) : '');
-  } else if (report.mode === 'static' || report.mode === 'project-static') {
-    bodyContent = `<section class="card"><h2>${report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis'}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], functions: report.functions || [], structs: report.structs || [] }, null, 2))}</pre></section>`;
+  } else if (report.mode === 'static' || report.mode === 'project-static' || report.mode === 'binary-unprobed') {
+    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>`;
   } else {
     bodyContent = `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
   }

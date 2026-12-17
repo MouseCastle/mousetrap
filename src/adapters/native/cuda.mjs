@@ -374,6 +374,7 @@ export function parsePtxEntries(ptxText) {
 
     const ldGlob = countGlobalOps(body, 'ld');
     const stGlob = countGlobalOps(body, 'st');
+    const hasNarrowGlobalLoads = /\bld\.global(?:\.[a-z0-9]+)*\.(?:b8|u8|s8|b16|u16|s16|f16|bf16)\b/.test(body);
     const ldShared = (body.match(/\bld\.shared\b/g) || []).length;
     const stShared = (body.match(/\bst\.shared\b/g) || []).length;
     const ldMatrix = (body.match(/\b(?:ldmatrix|stmatrix)\./g) || []).length;
@@ -440,7 +441,8 @@ export function parsePtxEntries(ptxText) {
         tmaAsync,
         ldLocal,
         stLocal,
-        globalVecRatioPct
+        globalVecRatioPct,
+        hasNarrowGlobalLoads
       },
       syncControl: {
         barSync,
