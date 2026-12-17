@@ -20,14 +20,9 @@ import json
 import re
 import sys
 
-OBS_MODULE_ROOTS = {"logging", "logger", "log", "pprint", "warnings", "wandb", "nvtx"}
-OBS_DIRECT_CALLS = {"print", "pprint", "warnings.warn", "wandb.log"}
-OBS_WRITER_METHODS = {
-    "add_scalar", "add_scalars", "add_histogram", "add_image", "add_images",
-    "add_figure", "add_video", "add_audio", "add_text", "add_graph",
-    "add_embedding", "add_pr_curve", "add_mesh", "add_hparams",
-}
-OBS_LOGGER_METHODS = {"debug", "info", "warning", "warn", "error", "critical", "exception", "log", "fatal"}
+OBS_STDLIB_PREFIXES = ("logging.", "warnings.", "pprint.", "traceback.", "sys.stdout.", "sys.stderr.")
+OBS_DIRECT_CALLS = {"print", "pprint", "warnings.warn", "traceback.print_exc", "traceback.print_stack"}
+OBS_LOGGER_METHODS = {"trace", "debug", "info", "warning", "warn", "error", "critical", "exception", "log", "fatal"}
 RETENTION_METHODS = {"append", "extend", "insert", "setdefault", "put", "put_nowait", "send", "appendleft", "add"}
 RETENTION_CONTAINER_RE = re.compile(
     r"(?:^|_)(?:frame|frames|saved|ring|history|archive|snapshot|snapshots|cache|replay|record|records|trace|traces|dump|buffer|buf|queue|q)(?:$|_)",
@@ -40,23 +35,19 @@ GUARD_FLAG_RE = re.compile(
 COLLECTOR_CALL_NAMES = {"list", "dict", "set", "deque", "collections.deque", "defaultdict", "collections.defaultdict"}
 
 
-def is_observability_call(raw_callee, resolved_callee, owner="", attr=""):
+def is_observability_call(raw_callee, resolved_callee, owner="", attr="", is_void_expr=False):
     rc = (resolved_callee or raw_callee or "").strip()
     raw = (raw_callee or "").strip()
     if rc in OBS_DIRECT_CALLS or raw in OBS_DIRECT_CALLS:
         return True
-    if rc.startswith("torch.cuda.nvtx.") or rc.startswith("nvtx.") or raw.startswith("nvtx."):
-        return True
-    if rc.startswith("logging.") or rc.startswith("wandb.") or rc.startswith("warnings."):
+    if rc.startswith(OBS_STDLIB_PREFIXES) or raw.startswith(OBS_STDLIB_PREFIXES):
         return True
     owner_leaf = (owner or "").split(".")[-1].lower()
-    if owner_leaf in {"logger", "log", "logging", "nvtx", "wandb"}:
+    if owner_leaf in {"logger", "log", "logging"}:
+        return True
+    if is_void_expr and attr in OBS_LOGGER_METHODS:
         return True
     if owner_leaf.endswith("logger") and attr in OBS_LOGGER_METHODS:
-        return True
-    if attr in OBS_WRITER_METHODS and (
-        "writer" in (owner or "").lower() or owner_leaf in {"tb", "sw", "summary", "summary_writer"}
-    ):
         return True
     return False
 
@@ -366,7 +357,7 @@ def extract_func_dataflow(fn_node, imports, lines):
                 return g
         return None
 
-    def expr_is_obs_call(expr):
+    def expr_is_obs_call(expr, is_void_expr=False):
         if isinstance(expr, ast.Await):
             expr = expr.value
         if not isinstance(expr, ast.Call):
@@ -375,7 +366,7 @@ def extract_func_dataflow(fn_node, imports, lines):
         attr = expr.func.attr if isinstance(expr.func, ast.Attribute) else ""
         owner = dotted_name(expr.func.value) if isinstance(expr.func, ast.Attribute) else ""
         resolved = resolve_callee(raw, imports) if raw else (f".{attr}" if attr else "")
-        return is_observability_call(raw, resolved, owner, attr)
+        return is_observability_call(raw, resolved, owner, attr, is_void_expr=is_void_expr)
 
     def walk_stmts(stmts, loop_depth, guard_stack):
         nonlocal has_explicit_output
@@ -551,7 +542,7 @@ def extract_func_dataflow(fn_node, imports, lines):
                 else:
                     calls = extract_ordered_calls(st.value, imports)
                     if calls:
-                        is_obs = expr_is_obs_call(st.value)
+                        is_obs = expr_is_obs_call(st.value, is_void_expr=True)
                         writes_ret = (not is_obs) and is_retention_call_expr(st.value, pre_loop_collectors)
                         steps.append({
                             "line": st.lineno,
@@ -628,6 +619,7 @@ class Scanner(ast.NodeVisitor):
         self.guard_stack = []
         self.obs_call_depth = 0
         self.retention_depth = 0
+        self.void_expr_call_ids = set()
         self.awaited_call_ids = set()
 
     def _active_guard(self):
@@ -913,6 +905,19 @@ class Scanner(ast.NodeVisitor):
             })
         self.generic_visit(node)
 
+    def visit_Expr(self, node):
+        val = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if isinstance(val, ast.Call):
+            self.void_expr_call_ids.add(id(val))
+        self.generic_visit(node)
+
+    def visit_Assert(self, node):
+        self.obs_call_depth += 1
+        self.visit(node.test)
+        if node.msg is not None:
+            self.visit(node.msg)
+        self.obs_call_depth -= 1
+
     def visit_Await(self, node):
         if isinstance(node.value, ast.Call):
             self.awaited_call_ids.add(id(node.value))
@@ -929,7 +934,8 @@ class Scanner(ast.NodeVisitor):
             if kw.arg:
                 kwargs[kw.arg] = literal_preview(kw.value)
         pos0 = literal_preview(node.args[0]) if node.args else None
-        is_obs = is_observability_call(raw, resolved, owner, attr)
+        is_void_expr = id(node) in self.void_expr_call_ids
+        is_obs = is_observability_call(raw, resolved, owner, attr, is_void_expr=is_void_expr)
         in_obs_arg = self.obs_call_depth > 0
         is_ret_call = (not is_obs) and is_retention_call_expr(node, self._current_collectors())
         guard_kind = self._active_guard()

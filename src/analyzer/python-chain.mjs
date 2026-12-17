@@ -281,13 +281,15 @@ function classifyLineage(nodes, { crossBoundary = false, channelName = '' } = {}
   return null;
 }
 
-const SNAPSHOT_COPY_ATTRS = new Set(['clone', 'copy', 'deepcopy', 'cpu', 'numpy', 'detach']);
-const SNAPSHOT_COPY_CALLEES = new Set(['copy.copy', 'copy.deepcopy', 'numpy.array', 'np.array']);
+// Strictly Python stdlib snapshot copy primitives; all third-party copy/transfer/observability
+// semantics are driven exclusively by external declarative `.lut.json` metadata.
+const STDLIB_COPY_ATTRS = new Set(['copy', 'deepcopy', 'tolist']);
+const STDLIB_COPY_CALLEES = new Set(['copy.copy', 'copy.deepcopy']);
 
 function isSnapshotCopyCall(callObj, tag) {
   if (tag && (tag.effect === 'alloc_copy' || tag.domainTransition === 'device->host')) return true;
-  if (SNAPSHOT_COPY_ATTRS.has(callObj?.attr || '')) return true;
-  if (SNAPSHOT_COPY_CALLEES.has(callObj?.resolvedCallee || callObj?.rawCallee || '')) return true;
+  if (STDLIB_COPY_ATTRS.has(callObj?.attr || '')) return true;
+  if (STDLIB_COPY_CALLEES.has(callObj?.resolvedCallee || callObj?.rawCallee || '')) return true;
   return false;
 }
 
@@ -379,9 +381,14 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
 
       const retentionProtected = isRetentionSnapshotProtected(df, step);
       const stepTaggedNodes = [];
+      let hasLutObsSink = false;
       for (const c of (step.calls || [])) {
         const tag = tagCallWithRules(c, chainRules, wildcards);
         if (!tag) continue;
+        if (tag.effect === 'observability_sink') {
+          hasLutObsSink = true;
+          continue;
+        }
 
         if (tag.channelRole === 'send') {
           // If this send step is a protected retention snapshot (`save_q.put(frame.copy())`
@@ -441,6 +448,10 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
           code: step.code,
           tag
         });
+      }
+
+      if (!includeSinks && hasLutObsSink && stepTaggedNodes.length === 0) {
+        continue;
       }
 
       // Propagate recvOrigin downstream into consumer steps

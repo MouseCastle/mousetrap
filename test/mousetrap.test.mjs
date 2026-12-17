@@ -3585,6 +3585,43 @@ try {
     assert.equal(gccAosRun.stages[0].diagnosis.verdict, 'MEMORY_BW_BOUND');
   });
 
+  // 47. Core Zero-Hardcoding Guard: py_ast_scan.py, host-cuda-scan.mjs & python-chain.mjs contain ZERO third-party library names
+  test('47. Core zero-hardcoding guard (no wandb/spdlog/torch/numpy/pandas in core scanners) & LUT observability_sink', () => {
+    const thirdPartyRe = /\b(?:wandb|spdlog|torch|numpy|pandas)\b/i;
+    const coreFiles = [
+      path.join(ROOT, 'src', 'adapters', 'python', 'py_ast_scan.py'),
+      path.join(ROOT, 'src', 'analyzer', 'host-cuda-scan.mjs'),
+      path.join(ROOT, 'src', 'analyzer', 'python-chain.mjs')
+    ];
+    for (const fp of coreFiles) {
+      const content = fs.readFileSync(fp, 'utf8');
+      const m = content.match(thirdPartyRe);
+      assert.equal(m, null, `Core file ${path.basename(fp)} must contain ZERO third-party library identifiers, found: ${m?.[0]}`);
+    }
+
+    // Verify LUT-driven `effect: "observability_sink"` (`torch.cuda.nvtx.*`) is suppressed by default and visible under `--include-sinks`
+    const nvtxDir = path.join(TMP_BUILD, 'v072_nvtx');
+    fs.mkdirSync(nvtxDir, { recursive: true });
+    const nvtxPy = path.join(nvtxDir, 'nvtx_test.py');
+    fs.writeFileSync(nvtxPy, [
+      'import torch',
+      'def step_annotated(x):',
+      '    torch.cuda.nvtx.range_push("fwd")',
+      '    y = x + 1',
+      '    torch.cuda.nvtx.range_pop()',
+      '    return y',
+      ''
+    ].join('\n'), 'utf8');
+    const defRes = runAnalysis({ sourcePath: nvtxPy, staticOnly: true, lutPaths: [TPL_TORCH] });
+    assert.equal(defRes.report.priorities.some(p => p.ruleId === 'torch.nvtx.range_sink'), false,
+      'LUT observability_sink rule must be suppressed by default');
+    assert.ok(defRes.report.summary.suppressedSinksCount >= 1);
+
+    const incRes = runAnalysis({ sourcePath: nvtxPy, staticOnly: true, lutPaths: [TPL_TORCH], includeSinks: true });
+    assert.ok(incRes.report.priorities.some(p => p.ruleId === 'torch.nvtx.range_sink'),
+      'includeSinks: true must expose LUT observability_sink rules');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });

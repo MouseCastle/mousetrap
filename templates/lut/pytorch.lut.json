@@ -338,6 +338,22 @@
       "confirmedBy": ["graph_break", "cudaStreamSynchronize"],
       "explanation": "Calling NumPy ops inside `nn.Module.forward()` breaks `torch.compile` fusion and forces CPU fallback.",
       "fixPattern": "Replace NumPy operations inside `forward()` with equivalent `torch.*` tensor ops."
+    },
+    {
+      "id": "torch.nvtx.range_sink",
+      "lib": "torch",
+      "trait": "LOOP_ALLOC_DISPATCH",
+      "severity": "low",
+      "domain": "host-py",
+      "effect": "observability_sink",
+      "requireLibs": ["torch"],
+      "match": {
+        "nodeType": "call",
+        "resolvedCalleeRegex": "^torch\\.cuda\\.nvtx\\."
+      },
+      "confirmedBy": [],
+      "explanation": "NVTX range annotation marker (observability sink, suppressed by default unless `--include-sinks`).",
+      "fixPattern": "Gate NVTX range annotations behind a profiling flag in tight production loops."
     }
   ]
 }

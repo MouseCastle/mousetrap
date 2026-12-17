@@ -210,9 +210,10 @@ export function diagnosePython({
   const opChains = scanResult ? analyzeOpChains({ scanResult, loadedRules, sourcePath, includeSinks }) : [];
   const uncertainty = [];
 
-  // Detect unguarded `.item()` / `.cpu()` / `.numpy()` / `nonzero()` inside observability calls
-  // (e.g. `logger.debug(f"max={logits.max().item()}")` with `guardKind === null`) even without a LUT!
-  const OBS_SYNC_ATTRS = new Set(['item', 'tolist', 'cpu', 'numpy', 'nonzero']);
+  // Drive observability-sync and snapshot-copy classification exclusively via declarative LUT
+  // metadata (`effect`, `trait`, `domainTransition`) + Python stdlib (`copy.copy`, `copy.deepcopy`,
+  // `.copy()`, `.tolist()`) — ZERO hardcoded third-party identifiers in core JS.
+  const STDLIB_COPY_CALLEE_RE = /^(?:copy\.(?:copy|deepcopy)|.*\.copy|.*\.tolist)$/;
   const obsSyncFindings = [];
   const obsSyncLines = new Set();
   const guardedSiteLines = new Set();
@@ -221,55 +222,63 @@ export function diagnosePython({
   for (const s of (scanResult?.sites || [])) {
     if (s.dataflowRole === 'observability-guarded') guardedSiteLines.add(s.line);
     if (s.dataflowRole === 'state-retention') retentionSiteLines.add(s.line);
+  }
+
+  let suppressedSinksCount = 0;
+  let retentionProtectedCount = 0;
+  const candidates = [];
+  for (const c of rawCandidates) {
+    // External LUT rules tagged `effect: "observability_sink"` are suppressed unless `--include-sinks`
+    if (c.effect === 'observability_sink') {
+      if (!includeSinks) {
+        suppressedSinksCount++;
+        continue;
+      }
+    }
+
+    if (!includeSinks && c.dataflowRole === 'observability-guarded') {
+      suppressedSinksCount++;
+      continue;
+    }
+
+    // Unguarded sync call (declared by external LUT `trait === 'IMPLICIT_GPU_SYNC'` / `effect === 'sync'`)
+    // executed inside an observability/logging argument -> separate as PY_UNGUARDED_OBSERVABILITY_SYNC
     if (
-      s.nodeType === 'call' &&
-      s.inObservabilityArg &&
-      !s.guardKind &&
-      (OBS_SYNC_ATTRS.has(s.attr) || s.resolvedCallee === 'torch.nonzero')
+      c.inObservabilityArg &&
+      !c.guardKind &&
+      (c.trait === 'IMPLICIT_GPU_SYNC' || c.effect === 'sync')
     ) {
-      if (!obsSyncLines.has(s.line)) {
-        obsSyncLines.add(s.line);
+      if (!obsSyncLines.has(c.line)) {
+        obsSyncLines.add(c.line);
         const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
         obsSyncFindings.push({
-          ruleId: 'py.unguarded_observability_sync',
+          ruleId: c.ruleId || 'py.unguarded_observability_sync',
           trait: 'IMPLICIT_GPU_SYNC',
           verdict: 'PY_UNGUARDED_OBSERVABILITY_SYNC',
           severity: 'medium',
           confidence: 'static-heuristic',
           dataflowRole: 'observability-unguarded',
-          target: `${baseName}:${s.line} (${s.func})`,
+          target: `${baseName}:${c.line} (${c.func})`,
           file: sourcePath,
-          line: s.line,
-          func: s.func,
-          loopDepth: s.loopDepth || 0,
-          inForward: s.funcName === 'forward',
-          callee: s.resolvedCallee || s.rawCallee,
-          code: s.code,
+          line: c.line,
+          func: c.func,
+          loopDepth: c.loopDepth || 0,
+          inForward: Boolean(c.inForward),
+          callee: c.callee,
+          code: c.code,
           wallSharePct: null,
           wastedEffort: false,
-          evidence: `Unguarded GPU-to-host sync \`${s.resolvedCallee || s.rawCallee}\` executes inside an observability/logging argument (\`${s.code}\`) even when log level is disabled.`,
-          action: 'Gate with `if logger.isEnabledFor(logging.DEBUG):` or periodic sampling (`if step % N == 0:`) so disabled logging does not stall GPU execution.'
+          evidence: `Unguarded sync call \`${c.callee}\` (LUT \`${c.ruleId}\`) executes inside an observability/logging argument (\`${c.code}\`) even when log level is disabled.`,
+          action: 'Gate with `if logger.isEnabledFor(logging.DEBUG):` or periodic sampling (`if step % N == 0:`) so disabled logging does not stall execution.'
         });
       }
+      continue;
     }
-  }
 
-  let suppressedSinksCount = 0;
-  let retentionProtectedCount = 0;
-  const SNAPSHOT_COPY_CALLEE_RE = /(?:^|\.)(?:clone|copy|deepcopy|cpu|numpy|contiguous|detach|array)$/;
-  const candidates = [];
-  for (const c of rawCandidates) {
-    // Deduplicate against dedicated PY_UNGUARDED_OBSERVABILITY_SYNC on the same line
-    if (obsSyncLines.has(c.line) && (c.trait === 'IMPLICIT_GPU_SYNC' || c.inObservabilityArg)) {
-      continue;
-    }
-    if (!includeSinks && c.dataflowRole === 'observability-guarded') {
-      suppressedSinksCount++;
-      continue;
-    }
     const isSnapshotCopyOrD2h = Boolean(
       c.domainTransition === 'device->host' ||
-      SNAPSHOT_COPY_CALLEE_RE.test(c.callee || '')
+      c.effect === 'alloc_copy' ||
+      STDLIB_COPY_CALLEE_RE.test(c.callee || '')
     );
     if (c.dataflowRole === 'state-retention' && isSnapshotCopyOrD2h) {
       retentionProtectedCount++;

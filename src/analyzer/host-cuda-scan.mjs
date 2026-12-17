@@ -485,7 +485,7 @@ function findKernelLaunches(maskedText, startOffset, endOffset, lineStarts) {
   return launches;
 }
 
-const OBS_LOG_SINK_RE = /\b(?:printf|fprintf|vprintf|puts|std::cout|std::cerr|spdlog::[A-Za-z_]\w*|LOG_[A-Z0-9_]+)\b/;
+const OBS_LOG_SINK_RE = /\b(?:printf|fprintf|vprintf|snprintf|puts|fputs|fwrite|perror|assert|std::(?:cout|cerr|clog|println))\b|::(?:trace|debug|info|warn|error|fatal)\s*\(|\b[A-Z0-9_]*(?:LOG|TRACE|ASSERT|CHECK)[A-Z0-9_]*\s*\(/;
 const RETENTION_DST_RE = /(?:^|_)(?:frame|frames|ring|archive|history|saved|snapshot|snapshots|capture|record|records|replay|host_frames|host_buf)(?:$|_|\[)/i;
 const GUARD_IF_FLAG_RE = /(?:^|[^A-Za-z0-9])(?:debug|trace|dump|log_enabled|logging|verbose|profile|profiling|record|save_frames|save_history|save_debug|unlikely|kDebug|g_debug|is_debug|enable_dump|dump_frames)(?:$|[^A-Za-z0-9])|(?:^|_)(?:debug|trace|dump|verbose|save_debug|save_frames)(?:$|_|\d)|__builtin_expect\s*\([^,]+,\s*0\s*\)|\[\[\s*unlikely\s*\]\]/i;
 const GUARD_IF_PERIODIC_RE = /\b[A-Za-z_]\w*\s*%\s*[A-Za-z0-9_]+|&\s*(?:0x[0-9a-f]+|\d+)\s*\)?\s*==\s*0/i;
