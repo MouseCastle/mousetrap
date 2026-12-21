@@ -18,9 +18,14 @@ import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
+let CLI_VERSION = '0.8.1';
+try {
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+  if (pkg?.version) CLI_VERSION = pkg.version;
+} catch { /* fallback */ }
 
 function usage() {
-  console.log(`MouseTrap v0.8 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v${CLI_VERSION} — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]
@@ -112,6 +117,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     exportHtmlPath: null,
     baselinePath: null,
     maxArchDefects: 0,
+    allowSafetyBlocks: false,
     asJson: false
   };
 
@@ -156,6 +162,7 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--export-html' && argv[i + 1]) opts.exportHtmlPath = argv[++i];
     else if (a === '--baseline' && argv[i + 1]) opts.baselinePath = argv[++i];
     else if (a === '--max-arch-defects' && argv[i + 1]) opts.maxArchDefects = parseInt(argv[++i], 10);
+    else if (a === '--allow-safety-blocks') opts.allowSafetyBlocks = true;
     else if (a === '--json') opts.asJson = true;
   }
   return opts;

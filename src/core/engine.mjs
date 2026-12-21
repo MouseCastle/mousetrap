@@ -1126,6 +1126,7 @@ export function runDiffFiles(baseJsonPath, headJsonPath) {
 export function runCheck({
   baselinePath = null,
   maxArchDefects = 0,
+  allowSafetyBlocks = false,
   ...analyzeOpts
 }) {
   const { report, markdown: baseMarkdown } = runAnalysis(analyzeOpts);
@@ -1143,7 +1144,7 @@ export function runCheck({
     }
   }
 
-  const gate = evaluateCheckGate({ report, diff, maxArchDefects });
+  const gate = evaluateCheckGate({ report, diff, maxArchDefects, allowSafetyBlocks });
   const headerLines = [
     `## MouseTrap Check Gate: **${gate.pass ? 'PASS' : `FAIL (exit ${gate.exitCode})`}** | Plan Status: \`${gate.agentPlan.status}\``
   ];

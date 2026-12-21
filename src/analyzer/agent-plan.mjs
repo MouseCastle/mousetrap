@@ -32,6 +32,12 @@ const CRITICAL_KERNEL_VERDICTS = new Set([
   'GPU_REG_SPILL'
 ]);
 
+const PYTHON_SAFETY_BLOCK_VERDICTS = new Set([
+  'RUNTIME_LOOP_SLOT_CLOBBER',
+  'RUNTIME_PTR_STABILITY_VIOLATION',
+  'BLOCK_LOOP_SLOT_CLOBBER'
+]);
+
 function dedupDoNotTouch(items) {
   const seen = new Set();
   const out = [];
@@ -80,16 +86,34 @@ function collectDoNotTouch(report) {
     });
   }
 
-  // Unsafe op-chains (live-out alias or cross-thread/queue shared boundary escape)
+  // Unsafe op-chains (live-out alias, loop slot-clobber, or cross-thread/queue shared boundary escape)
   const chains = [
     ...(report?.opChains || []),
     ...(report?.pythonAnalysis?.opChains || [])
   ];
   for (const ch of chains) {
-    if (ch.staticSafety === 'BLOCK_LIVE_OUT_ALIAS' || ch.staticSafety === 'BLOCK_SHARED_BOUNDARY_ESCAPE') {
+    if (
+      ch.staticSafety === 'BLOCK_LIVE_OUT_ALIAS' ||
+      ch.staticSafety === 'BLOCK_SHARED_BOUNDARY_ESCAPE' ||
+      ch.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER'
+    ) {
       raw.push({
         target: ch.target,
-        reason: `${ch.staticSafety}: ${(ch.safetyReasons || []).join(' ') || 'In-place mutation is unsafe due to live-out alias or shared boundary escape.'}`
+        reason: `${ch.staticSafety}: ${(ch.safetyReasons || []).join(' ') || 'In-place mutation or copy removal is unsafe due to alias/clobber/shared boundary escape.'}`
+      });
+    }
+  }
+
+  // Runtime Python safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`)
+  const pyPrios = [
+    ...(report?.priorities || []),
+    ...(report?.pythonAnalysis?.priorities || [])
+  ];
+  for (const p of pyPrios) {
+    if (PYTHON_SAFETY_BLOCK_VERDICTS.has(p.verdict)) {
+      raw.push({
+        target: p.target || `${p.file || report?.sourceFile || 'source.py'}:${p.line || 0} (${p.func || '<unknown>'})`,
+        reason: `${p.verdict}: ${p.evidence || 'Runtime memory safety block (slot clobber or pointer-stability violation).'}`
       });
     }
   }
@@ -433,10 +457,11 @@ export function buildAgentPlan(report) {
 /**
  * Evaluate deterministic `mousetrap check` exit codes:
  *   0 = clean pass
+ *   1 = Python memory/pointer safety block (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`, `BLOCK_LOOP_SLOT_CLOBBER`)
  *   2 = SEMANTIC_DRIFT or baseline regression (wall-time / vectorization)
  *   3 = High-severity architectural defect budget exceeded (or critical GPU_REG_SPILL)
  */
-export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0 }) {
+export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, allowSafetyBlocks = false }) {
   const agentPlan = report?.agentPlan || buildAgentPlan(report);
   const reasons = [];
 
@@ -463,6 +488,49 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0 }) {
       criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,
       agentPlan
     };
+  }
+
+  // Check 1B: Python memory / pointer safety blocks -> exit 1 (unless explicit opt-out `allowSafetyBlocks`)
+  if (!allowSafetyBlocks) {
+    const pyPrios = [
+      ...(report?.priorities || []),
+      ...(report?.pythonAnalysis?.priorities || []),
+      ...((report?.pythonSummaries || []).flatMap(ps => ps.priorities || []))
+    ];
+    const pyChains = [
+      ...(report?.opChains || []),
+      ...(report?.pythonAnalysis?.opChains || [])
+    ];
+    const safetyHits = [];
+    for (const p of pyPrios) {
+      if (PYTHON_SAFETY_BLOCK_VERDICTS.has(p.verdict)) {
+        safetyHits.push(`${p.verdict}@${p.target || `${p.func || '<unknown>'}:L${p.line || 0}`}`);
+      }
+    }
+    for (const ch of pyChains) {
+      if (
+        PYTHON_SAFETY_BLOCK_VERDICTS.has(ch.staticSafety) ||
+        PYTHON_SAFETY_BLOCK_VERDICTS.has(ch.pattern)
+      ) {
+        const tag = PYTHON_SAFETY_BLOCK_VERDICTS.has(ch.pattern) ? ch.pattern : ch.staticSafety;
+        safetyHits.push(`${tag}@${ch.target || ch.func}`);
+      }
+    }
+    if (safetyHits.length > 0) {
+      const uniqueHits = [...new Set(safetyHits)];
+      reasons.push(
+        `Python memory/pointer safety block (${uniqueHits.length}): ${uniqueHits.slice(0, 4).join(', ')}`
+      );
+      return {
+        pass: false,
+        exitCode: 1,
+        reasons,
+        safetyBlockCount: uniqueHits.length,
+        highArchDefectCount: activeHostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
+        criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,
+        agentPlan
+      };
+    }
   }
 
   // Check 2: High-severity host-device architecture defects or critical kernel register spill -> exit 3

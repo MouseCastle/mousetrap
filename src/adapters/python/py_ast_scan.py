@@ -33,6 +33,7 @@ GUARD_FLAG_RE = re.compile(
     re.I,
 )
 COLLECTOR_CALL_NAMES = {"list", "dict", "set", "deque", "collections.deque", "defaultdict", "collections.defaultdict"}
+MUTABLE_BUFFER_CONSTRUCTORS = {"bytearray", "memoryview", "array.array", "array"}
 STDLIB_COPY_METHODS = {"copy", "deepcopy", "tolist"}
 STDLIB_COPY_BUILTINS = {"bytes", "bytearray", "list", "tuple", "dict", "set", "copy.copy", "copy.deepcopy"}
 NON_OPAQUE_BUILTINS = {
@@ -99,13 +100,25 @@ def is_observability_call(raw_callee, resolved_callee, owner="", attr="", is_voi
 
 
 def is_empty_collector_expr(node):
-    if isinstance(node, (ast.List, ast.Dict, ast.Set)):
-        return True
+    if isinstance(node, (ast.List, ast.Set)):
+        return len(node.elts) == 0
+    if isinstance(node, ast.Dict):
+        return len(node.keys) == 0
     if isinstance(node, ast.Call):
         fn = dotted_name(node.func) or ""
         if fn in COLLECTOR_CALL_NAMES or fn.endswith(".deque"):
-            return True
+            return len(node.args) == 0 and len(node.keywords) == 0
     return False
+
+
+def is_mutable_buffer_ctor_expr(node, imports):
+    if not isinstance(node, ast.Call):
+        return (False, None)
+    raw = dotted_name(node.func) or ""
+    resolved = resolve_callee(raw, imports) if raw else ""
+    callee = resolved or raw or None
+    is_mut = raw in MUTABLE_BUFFER_CONSTRUCTORS or resolved in MUTABLE_BUFFER_CONSTRUCTORS
+    return (is_mut, callee)
 
 
 def _stmt_is_unconditional_exit(stmt):
@@ -671,7 +684,9 @@ def build_func_param_summary(fn_node, params):
     alias_to_idx = {p: idx for idx, p in enumerate(params)}
     mutated = set()
     returned = set()
-    intra_calls = []
+    intra_calls = []  # (call_node, target_var_names, is_return)
+    return_var_names = set()
+    mutated_var_names = set()
 
     def walk_body(stmts):
         for st in stmts:
@@ -690,37 +705,54 @@ def build_func_param_summary(fn_node, params):
                         alias_to_idx[tgt.id] = src_idx
                     elif isinstance(tgt, ast.Subscript):
                         rname = root_var_name(tgt)
-                        if rname in alias_to_idx:
-                            mutated.add(alias_to_idx[rname])
+                        if rname:
+                            mutated_var_names.add(rname)
+                            if rname in alias_to_idx:
+                                mutated.add(alias_to_idx[rname])
                 if isinstance(st.value, ast.Call):
-                    intra_calls.append((st.value, [t.id for t in st.targets if isinstance(t, ast.Name)]))
+                    intra_calls.append((st.value, [t.id for t in st.targets if isinstance(t, ast.Name)], False))
             elif isinstance(st, ast.AnnAssign) and st.value is not None:
                 if isinstance(st.target, ast.Name) and isinstance(st.value, ast.Name) and st.value.id in alias_to_idx:
                     alias_to_idx[st.target.id] = alias_to_idx[st.value.id]
                 elif isinstance(st.target, ast.Subscript):
                     rname = root_var_name(st.target)
-                    if rname in alias_to_idx:
-                        mutated.add(alias_to_idx[rname])
+                    if rname:
+                        mutated_var_names.add(rname)
+                        if rname in alias_to_idx:
+                            mutated.add(alias_to_idx[rname])
                 if isinstance(st.value, ast.Call):
-                    intra_calls.append((st.value, [st.target.id] if isinstance(st.target, ast.Name) else []))
+                    intra_calls.append((st.value, [st.target.id] if isinstance(st.target, ast.Name) else [], False))
             elif isinstance(st, ast.AugAssign):
                 if isinstance(st.target, ast.Subscript):
                     rname = root_var_name(st.target)
-                    if rname in alias_to_idx:
-                        mutated.add(alias_to_idx[rname])
+                    if rname:
+                        mutated_var_names.add(rname)
+                        if rname in alias_to_idx:
+                            mutated.add(alias_to_idx[rname])
             elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
-                intra_calls.append((st.value, []))
+                intra_calls.append((st.value, [], False))
             elif isinstance(st, ast.Return) and st.value is not None:
-                if isinstance(st.value, ast.Name) and st.value.id in alias_to_idx:
-                    returned.add(alias_to_idx[st.value.id])
-                elif isinstance(st.value, (ast.Tuple, ast.List)):
-                    for elt in st.value.elts:
-                        if isinstance(elt, ast.Name) and elt.id in alias_to_idx:
-                            returned.add(alias_to_idx[elt.id])
-                elif isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name):
-                    vn, is_idx = extract_arg_var_info(st.value)
-                    if vn in alias_to_idx and not is_idx:
-                        returned.add(alias_to_idx[vn])
+                rv = st.value.value if isinstance(st.value, ast.Await) else st.value
+                if isinstance(rv, ast.Name):
+                    return_var_names.add(rv.id)
+                    if rv.id in alias_to_idx:
+                        returned.add(alias_to_idx[rv.id])
+                elif isinstance(rv, ast.Call):
+                    intra_calls.append((rv, [], True))
+                elif isinstance(rv, (ast.Tuple, ast.List)):
+                    for elt in rv.elts:
+                        if isinstance(elt, ast.Name):
+                            return_var_names.add(elt.id)
+                            if elt.id in alias_to_idx:
+                                returned.add(alias_to_idx[elt.id])
+                        elif isinstance(elt, ast.Call):
+                            intra_calls.append((elt, [], True))
+                elif isinstance(rv, ast.Subscript) and isinstance(rv.value, ast.Name):
+                    vn, is_idx = extract_arg_var_info(rv)
+                    if vn and not is_idx:
+                        return_var_names.add(vn)
+                        if vn in alias_to_idx:
+                            returned.add(alias_to_idx[vn])
             elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
                 walk_body(st.body)
                 walk_body(st.orelse)
@@ -736,14 +768,23 @@ def build_func_param_summary(fn_node, params):
                 walk_body(st.finalbody)
 
     walk_body(fn_node.body)
-    return {
+    summary = {
         "paramNames": list(params),
         "mutatedParamIndices": sorted(mutated),
         "returnedParamIndices": sorted(returned),
     }
+    internal = {
+        "alias_to_idx": alias_to_idx,
+        "mutated": mutated,
+        "returned": returned,
+        "intra_calls": intra_calls,
+        "return_var_names": return_var_names,
+        "mutated_var_names": mutated_var_names,
+    }
+    return summary, internal
 
 
-def _resolve_call_summary(call_node, imports, module_summaries, current_class=None):
+def _resolve_call_summary(call_node, imports, module_summaries, current_class=None, unambiguous_methods=None):
     """Look up an intra-module function/method summary for a call AST node."""
     raw = dotted_name(call_node.func) or ""
     if not raw:
@@ -757,6 +798,8 @@ def _resolve_call_summary(call_node, imports, module_summaries, current_class=No
             q = f"{current_class}.{attr}"
             if q in module_summaries:
                 return module_summaries[q]
+        if unambiguous_methods and attr in unambiguous_methods:
+            return unambiguous_methods[attr]
     resolved = resolve_callee(raw, imports)
     if resolved in module_summaries:
         return module_summaries[resolved]
@@ -787,11 +830,12 @@ def _is_non_opaque_builtin_call(call_node, imports):
     return False
 
 
-def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, lines):
+def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, lines, unambiguous_methods=None):
     """Detect name-agnostic pre-loop non-indexed buffer reuse & slot-clobber events inside loops."""
     df = fn_info.get("dataflow") or {}
     params = list(df.get("params") or [])
     pre_loop_collectors = set(df.get("preLoopCollectors") or [])
+    var_uses = df.get("varUses") or {}
     current_class = fn_info.get("className")
 
     def code_at(ln):
@@ -800,6 +844,8 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
     # Collect variables defined at loop_depth == 0 (excluding empty collectors and scalar constants)
     pre_loop_vars = set(params)
     pre_loop_var_def_line = {p: fn_node.lineno for p in params}
+    pre_loop_mutable_buf_vars = set()
+    pre_loop_init_callee = {}  # varName -> init call callee (for optional LUT buffer-allocator checks)
 
     def collect_pre_loop_defs(stmts):
         for st in stmts:
@@ -807,15 +853,25 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                 continue
             if isinstance(st, ast.Assign):
                 if not is_empty_collector_expr(st.value) and not is_scalar_const_expr(st.value):
+                    is_mut_ctor, init_callee = is_mutable_buffer_ctor_expr(st.value, imports)
                     for tgt in st.targets:
                         if isinstance(tgt, ast.Name) and tgt.id not in pre_loop_collectors:
                             pre_loop_vars.add(tgt.id)
                             pre_loop_var_def_line.setdefault(tgt.id, st.lineno)
+                            if is_mut_ctor:
+                                pre_loop_mutable_buf_vars.add(tgt.id)
+                            if init_callee:
+                                pre_loop_init_callee[tgt.id] = init_callee
             elif isinstance(st, ast.AnnAssign) and st.value is not None:
                 if not is_empty_collector_expr(st.value) and not is_scalar_const_expr(st.value):
+                    is_mut_ctor, init_callee = is_mutable_buffer_ctor_expr(st.value, imports)
                     if isinstance(st.target, ast.Name) and st.target.id not in pre_loop_collectors:
                         pre_loop_vars.add(st.target.id)
                         pre_loop_var_def_line.setdefault(st.target.id, st.lineno)
+                        if is_mut_ctor:
+                            pre_loop_mutable_buf_vars.add(st.target.id)
+                        if init_callee:
+                            pre_loop_init_callee[st.target.id] = init_callee
             elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
                 collect_pre_loop_defs(st.body)
                 if hasattr(st, "orelse"):
@@ -862,7 +918,11 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
             raw = dotted_name(call_node.func) or ""
             resolved = resolve_callee(raw, imports) if raw else ""
             callee_label = resolved or raw or "<call>"
-            summary = _resolve_call_summary(call_node, imports, module_summaries, current_class=current_class)
+            summary = _resolve_call_summary(
+                call_node, imports, module_summaries,
+                current_class=current_class,
+                unambiguous_methods=unambiguous_methods,
+            )
             matched_returns = []
 
             arg_entries = []
@@ -1101,6 +1161,21 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                 })
             elif vn in opaque_passed:
                 op = opaque_passed[vn][0]
+                loop_end_line = getattr(loop_node, "end_lineno", loop_node.lineno)
+                v_read_lines = (var_uses.get(vn) or {}).get("readLines") or []
+                live_out_after_loop = any(ln > loop_end_line for ln in v_read_lines)
+                self_escapes_in_loop = any(e.get("aliasVar") is None for e in un_list)
+                has_copy_guard = len(cp_list) > 0
+                is_mutable_buf = vn in pre_loop_mutable_buf_vars
+                init_callee = pre_loop_init_callee.get(vn)
+                has_concrete_reuse_signal = bool(
+                    self_escapes_in_loop
+                    or live_out_after_loop
+                    or has_copy_guard
+                    or is_mutable_buf
+                )
+                if not has_concrete_reuse_signal and not init_callee:
+                    continue
                 events.append({
                     "caseKind": "opaque_arg_reuse",
                     "varName": vn,
@@ -1111,6 +1186,9 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                     "callLine": op["callLine"],
                     "inLoopMutatedArg": False,
                     "returnsArgAlias": False,
+                    "hasConcreteReuseSignal": has_concrete_reuse_signal,
+                    "isMutableBufInit": is_mutable_buf,
+                    "initCallee": init_callee,
                     "opaqueLoopArgReuse": {
                         "varName": vn,
                         "argIndex": op["argIndex"],
@@ -1261,6 +1339,7 @@ class Scanner(ast.NodeVisitor):
         resolved_decs = [with_expr_name(d, self.imports) for d in node.decorator_list]
         receiver_methods = collect_func_receiver_methods(node)
         dataflow = extract_func_dataflow(node, self.imports, self.lines)
+        param_summary, param_internal = build_func_param_summary(node, dataflow.get("params", []))
         fn_info = {
             "name": node.name,
             "qualname": qualname,
@@ -1272,30 +1351,97 @@ class Scanner(ast.NodeVisitor):
             "resolvedDecorators": [d for d in resolved_decs if d],
             "receiverMethods": receiver_methods,
             "dataflow": dataflow,
-            "paramSummary": build_func_param_summary(node, dataflow.get("params", [])),
+            "paramSummary": param_summary,
             "startLine": node.lineno,
             "endLine": getattr(node, "end_lineno", node.lineno),
         }
         self.functions.append(fn_info)
-        self._func_nodes.append((node, fn_info))
+        self._func_nodes.append((node, fn_info, param_internal))
         self.fn_stack.append(fn_info)
         self.generic_visit(node)
         self.fn_stack.pop()
 
     def finalize_module_analysis(self):
         module_summaries = {}
-        for _, fn_info in self._func_nodes:
+        method_by_attr = {}
+        for _, fn_info, _ in self._func_nodes:
             ps = fn_info.get("paramSummary")
             if not ps:
                 continue
             module_summaries[fn_info["qualname"]] = ps
-            if fn_info["name"] not in module_summaries:
+            if fn_info["kind"] == "func" and fn_info["name"] not in module_summaries:
                 module_summaries[fn_info["name"]] = ps
-        for fn_node, fn_info in self._func_nodes:
+            if fn_info["kind"] == "method":
+                method_by_attr.setdefault(fn_info["name"], []).append(ps)
+        unambiguous_methods = {
+            attr: lst[0] for attr, lst in method_by_attr.items() if len(lst) == 1
+        }
+
+        # Bounded fixed-point interprocedural propagation (up to 6 passes) for multi-hop wrappers
+        for _ in range(6):
+            changed = False
+            for _, fn_info, internal in self._func_nodes:
+                ps = fn_info.get("paramSummary")
+                if not ps or not internal:
+                    continue
+                alias_to_idx = internal["alias_to_idx"]
+                mutated = internal["mutated"]
+                returned = internal["returned"]
+                cur_cls = fn_info.get("className")
+                for call_node, target_vars, is_ret_call in internal["intra_calls"]:
+                    sub_sum = _resolve_call_summary(
+                        call_node, self.imports, module_summaries,
+                        current_class=cur_cls,
+                        unambiguous_methods=unambiguous_methods,
+                    )
+                    if sub_sum is None:
+                        continue
+                    arg_entries = [(idx, None, a) for idx, a in enumerate(call_node.args)]
+                    for kw in call_node.keywords:
+                        if kw.arg is not None:
+                            arg_entries.append((None, kw.arg, kw.value))
+                    for idx, kw_name, a_expr in arg_entries:
+                        vn, is_idx = extract_arg_var_info(a_expr)
+                        if not vn or is_idx or vn not in alias_to_idx:
+                            continue
+                        caller_pidx = alias_to_idx[vn]
+                        callee_pidx = _match_call_arg_index(sub_sum, idx, kw_name)
+                        if callee_pidx is None:
+                            continue
+                        if callee_pidx in sub_sum["mutatedParamIndices"] and caller_pidx not in mutated:
+                            mutated.add(caller_pidx)
+                            changed = True
+                        if callee_pidx in sub_sum["returnedParamIndices"]:
+                            if is_ret_call and caller_pidx not in returned:
+                                returned.add(caller_pidx)
+                                changed = True
+                            for tv in target_vars:
+                                if tv not in alias_to_idx:
+                                    alias_to_idx[tv] = caller_pidx
+                                    changed = True
+                                if tv in internal["return_var_names"] and caller_pidx not in returned:
+                                    returned.add(caller_pidx)
+                                    changed = True
+                                if tv in internal["mutated_var_names"] and caller_pidx not in mutated:
+                                    mutated.add(caller_pidx)
+                                    changed = True
+                new_mut = sorted(mutated)
+                new_ret = sorted(returned)
+                if new_mut != ps["mutatedParamIndices"]:
+                    ps["mutatedParamIndices"] = new_mut
+                    changed = True
+                if new_ret != ps["returnedParamIndices"]:
+                    ps["returnedParamIndices"] = new_ret
+                    changed = True
+            if not changed:
+                break
+
+        for fn_node, fn_info, _ in self._func_nodes:
             df = fn_info.get("dataflow")
             if df is not None:
                 df["loopBufferEvents"] = analyze_loop_buffer_events(
-                    fn_node, fn_info, module_summaries, self.imports, self.lines
+                    fn_node, fn_info, module_summaries, self.imports, self.lines,
+                    unambiguous_methods=unambiguous_methods,
                 )
 
     def visit_FunctionDef(self, node):

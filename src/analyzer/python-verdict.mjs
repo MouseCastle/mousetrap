@@ -685,9 +685,10 @@ export function diagnosePython({
       });
     }
 
-    // 2C-bis. Zero-probe runtime pointer-alias (`ret_ptr == arg_ptr`) & slot-clobber fusion
+    // 2C-bis. Zero-probe runtime pointer-alias (`ret_ptr == arg_ptr`), pointer-stability & slot-clobber fusion
     const returnAliases = Array.isArray(cpuProf.returnAliases) ? cpuProf.returnAliases : [];
     const runtimeSlotClobbers = Array.isArray(cpuProf.runtimeSlotClobbers) ? cpuProf.runtimeSlotClobbers : [];
+    const runtimePtrMoves = Array.isArray(cpuProf.runtimePtrMoves) ? cpuProf.runtimePtrMoves : [];
     const aliasByCallee = new Map();
     for (const ra of returnAliases) {
       if (ra.isInPlaceAlias) {
@@ -807,6 +808,32 @@ export function diagnosePython({
       });
     }
 
+    // Emit RUNTIME_PTR_STABILITY_VIOLATION whenever backing storage moves in-place (`entryPtr -> exitPtr`)
+    for (const pm of runtimePtrMoves) {
+      const sameFile = !sourcePath || sameSourceFile(pm.file, pm.basename, sourcePath);
+      if (!sameFile) continue;
+      const argLabel = pm.argName ? `\`${pm.argName}\` (arg #${pm.argPosition})` : `arg #${pm.argPosition}`;
+      priorities.push({
+        verdict: 'RUNTIME_PTR_STABILITY_VIOLATION',
+        severity: 'high',
+        safetyBlock: 'BLOCK',
+        confidence: 'profiler-confirmed',
+        source: cpuProf.profiler,
+        dataflowRole: 'compute-spine',
+        target: `${pm.basename || path.basename(sourcePath || 'source.py')}:${pm.line} (${pm.callee})`,
+        file: pm.file,
+        line: pm.line,
+        func: pm.callee,
+        wallSharePct: null,
+        argPosition: pm.argPosition,
+        argName: pm.argName,
+        entryPtr: pm.entryPtr,
+        exitPtr: pm.exitPtr,
+        evidence: `Zero-probe runtime sniffer detected backing-storage relocation inside \`${pm.callee}\` on ${argLabel}: physical address moved in-place (${pm.entryPtr} -> ${pm.exitPtr}), invalidating any captured CUDA Graph or borrowed zero-copy view.`,
+        action: 'Pre-allocate fixed-capacity buffers outside the hot path (never `.resize_()`/`.extend()` backing storage in-place during steady-state or CUDA Graph replay), or re-capture/re-bind views after reallocation.'
+      });
+    }
+
     // If py-spy / scalene shows >=80% global native self-time and no Python hot line took ownership, emit handoff
     if (priorities.length === 0 && cs.nativeShareOfCpuPct >= 80) {
       const topNat = cpuProf.topNativeFrames?.[0]?.name || 'native C/C++/CUDA library';
@@ -907,14 +934,16 @@ export function diagnosePython({
     }
   }
 
-  // Prioritize hard runtime safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`) first, then concrete
-  // callee data-layout verdicts over generic `PY_INTERPRETER_LOOP_BOUND`, and launch-geometry
-  // cliffs over generic `PY_NATIVE_KERNEL_HANDOFF`.
-  if (priorities.length > 1 && priorities[0]?.verdict !== 'RUNTIME_LOOP_SLOT_CLOBBER') {
-    const clobIdx = priorities.findIndex(p => p.verdict === 'RUNTIME_LOOP_SLOT_CLOBBER');
-    if (clobIdx > 0) {
-      const [clobItem] = priorities.splice(clobIdx, 1);
-      priorities.unshift(clobItem);
+  // Prioritize hard runtime safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`)
+  // first, then concrete callee data-layout verdicts over generic `PY_INTERPRETER_LOOP_BOUND`, and
+  // launch-geometry cliffs over generic `PY_NATIVE_KERNEL_HANDOFF`.
+  const isHardRuntimeSafety = (v) =>
+    v === 'RUNTIME_LOOP_SLOT_CLOBBER' || v === 'RUNTIME_PTR_STABILITY_VIOLATION';
+  if (priorities.length > 1 && !isHardRuntimeSafety(priorities[0]?.verdict)) {
+    const safetyIdx = priorities.findIndex(p => isHardRuntimeSafety(p.verdict));
+    if (safetyIdx > 0) {
+      const [safetyItem] = priorities.splice(safetyIdx, 1);
+      priorities.unshift(safetyItem);
     }
   }
   if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {
@@ -1008,6 +1037,7 @@ export function diagnosePython({
     tensorLayouts: cpuProf?.tensorLayouts || [],
     returnAliases: cpuProf?.returnAliases || [],
     runtimeSlotClobbers: cpuProf?.runtimeSlotClobbers || [],
+    runtimePtrMoves: cpuProf?.runtimePtrMoves || [],
     uncertainty
   };
 }

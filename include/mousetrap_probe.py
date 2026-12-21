@@ -408,6 +408,7 @@ class _TensorLayoutSniffer:
         self._records: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
         self._return_aliases: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {}
         self._slot_clobbers: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+        self._ptr_moves: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {}
         self._callsite_ret_ptrs: Dict[Tuple[str, int, str], Dict[int, int]] = {}
         self._ptr_to_alias_callees: Dict[int, set] = {}
         self._probe_file = os.path.normcase(os.path.abspath(__file__))
@@ -757,8 +758,8 @@ class _TensorLayoutSniffer:
                                 prev["innerStride"] = meta["innerStride"]
                             prev["samples"] = int(prev.get("samples", 1)) + 1
 
-        # 2. Capture entry argument buffer pointers for return-to-arg aliasing (calls #1-#6)
-        arg_ptrs: List[Tuple[int, str, int]] = []
+        # 2. Capture entry argument buffer pointers for return-to-arg aliasing & pointer-stability checks (calls #1-#6)
+        arg_ptrs: List[Tuple[int, str, int, int, Any]] = []
         try:
             n_params = int(getattr(code, "co_argcount", 0)) + int(getattr(code, "co_kwonlyargcount", 0))
             varnames = getattr(code, "co_varnames", ()) or ()
@@ -766,12 +767,13 @@ class _TensorLayoutSniffer:
             offset = 1 if (param_names and param_names[0] in ("self", "cls")) else 0
             for raw_idx, pname in enumerate(param_names[offset:]):
                 if pname in f_locals:
+                    arg_val = f_locals[pname]
                     try:
-                        ptr = self._extract_data_ptr(f_locals[pname])
+                        ptr = self._extract_data_ptr(arg_val)
                     except Exception:
                         ptr = 0
                     if ptr > 0:
-                        arg_ptrs.append((raw_idx, pname, ptr))
+                        arg_ptrs.append((raw_idx, pname, id(arg_val), ptr, arg_val))
             # Also inspect *args / **kwargs if present
             flags = int(getattr(code, "co_flags", 0))
             extra_idx = n_params
@@ -787,7 +789,7 @@ class _TensorLayoutSniffer:
                         except Exception:
                             ptr = 0
                         if ptr > 0:
-                            arg_ptrs.append((base_pos + i, f"*{va_name}[{i}]", ptr))
+                            arg_ptrs.append((base_pos + i, f"*{va_name}[{i}]", id(elem), ptr, elem))
             if flags & 0x08 and extra_idx < len(varnames):
                 kw_name = varnames[extra_idx]
                 kw_val = f_locals.get(kw_name)
@@ -799,7 +801,7 @@ class _TensorLayoutSniffer:
                         except Exception:
                             ptr = 0
                         if ptr > 0:
-                            arg_ptrs.append((base_pos + i, str(k), ptr))
+                            arg_ptrs.append((base_pos + i, str(k), id(elem), ptr, elem))
         except Exception:
             arg_ptrs = []
 
@@ -872,14 +874,38 @@ class _TensorLayoutSniffer:
         lineno = entry["line"]
         funcname = entry["func"]
 
-        # 1. Return-to-Arg Address Aliasing (`ret_ptr == arg_ptr`)
+        # 1. Pointer-Stability Violation check (`exit_data_ptr != entry_data_ptr` on same object id)
+        for pos_idx, param_name, _obj_id, entry_ptr, arg_obj in entry["arg_ptrs"]:
+            try:
+                exit_ptr = self._extract_data_ptr(arg_obj)
+            except Exception:
+                exit_ptr = 0
+            if exit_ptr > 0 and exit_ptr != entry_ptr:
+                with self._lock:
+                    mkey = (fn_str, lineno, funcname, pos_idx)
+                    if mkey not in self._ptr_moves:
+                        self._ptr_moves[mkey] = {
+                            "file": fn_str,
+                            "line": lineno,
+                            "callee": funcname,
+                            "argPosition": pos_idx,
+                            "argName": param_name,
+                            "entryPtr": hex(entry_ptr),
+                            "exitPtr": hex(exit_ptr),
+                        }
+
+        # 2. Return-to-Arg Address Aliasing (`ret_ptr == arg_ptr`)
         try:
             ret_ptr = self._extract_data_ptr(retval)
         except Exception:
             ret_ptr = 0
         if ret_ptr > 0:
-            for pos_idx, param_name, arg_ptr in entry["arg_ptrs"]:
-                if ret_ptr == arg_ptr:
+            for pos_idx, param_name, _obj_id, arg_ptr, arg_obj in entry["arg_ptrs"]:
+                try:
+                    cur_arg_ptr = self._extract_data_ptr(arg_obj) or arg_ptr
+                except Exception:
+                    cur_arg_ptr = arg_ptr
+                if ret_ptr == arg_ptr or ret_ptr == cur_arg_ptr:
                     with self._lock:
                         rkey = (fn_str, lineno, funcname, pos_idx)
                         if rkey not in self._return_aliases:
@@ -934,6 +960,12 @@ class _TensorLayoutSniffer:
         with self._lock:
             items = list(self._slot_clobbers.values())
         items.sort(key=lambda r: (r["file"], r["line"], r["func"], r["container"]))
+        return items
+
+    def ptr_moves(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._ptr_moves.values())
+        items.sort(key=lambda r: (r["file"], r["line"], r["callee"], r["argPosition"]))
         return items
 
 
@@ -1177,6 +1209,7 @@ class _PerThreadProfileRecorder:
             "tensorLayouts": self._sniffer.to_list() if self._sniffer is not None else [],
             "returnAliases": self._sniffer.return_aliases() if self._sniffer is not None else [],
             "runtimeSlotClobbers": self._sniffer.slot_clobbers() if self._sniffer is not None else [],
+            "runtimePtrMoves": self._sniffer.ptr_moves() if self._sniffer is not None else [],
         }
 
 
@@ -1342,6 +1375,7 @@ def cprofile_capture(
             payload["tensorLayouts"] = sniffer.to_list()
             payload["returnAliases"] = sniffer.return_aliases()
             payload["runtimeSlotClobbers"] = sniffer.slot_clobbers()
+            payload["runtimePtrMoves"] = sniffer.ptr_moves()
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

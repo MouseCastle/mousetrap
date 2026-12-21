@@ -17,7 +17,10 @@ function badgeClass(verdict) {
     case 'SYNC_LOCK_BOUND':
     case 'PY_IMPLICIT_GPU_SYNC':
     case 'PY_GRAPH_BREAK':
-    case 'PY_DYNAMIC_RECOMPILE': return 'b-crit';
+    case 'PY_DYNAMIC_RECOMPILE':
+    case 'RUNTIME_LOOP_SLOT_CLOBBER':
+    case 'RUNTIME_PTR_STABILITY_VIOLATION':
+    case 'BLOCK_LOOP_SLOT_CLOBBER': return 'b-crit';
     case 'MEMORY_BW_BOUND':
     case 'PY_LAUNCH_OVERHEAD':
     case 'PY_PAGEABLE_OR_HIDDEN_COPY':
@@ -148,6 +151,8 @@ function renderCudaSection(report) {
         <td><span class="badge ${badgeClass(k.verdict)}">${esc(k.verdict)}</span></td>
       </tr>`;
   }).join('\n');
+  const lineageItems = (report.lineagePaths || []).map(lp => `
+      <li><code>${esc(lp.target)}</code>: <span class="mono">${esc(lp.summaryLine)}</span> <span class="muted">(avoidable: ${lp.avoidableCopies?.length || 0}, zero-copy: ${lp.zeroCopyHops?.length || 0}, protected: ${lp.protectedSinks?.length || 0})</span></li>`).join('\n');
   return `
     <section class="card">
       <h2>CUDA / PTX Static Analysis (${esc(report.toolchain?.arch || 'sm_86')})</h2>
@@ -155,6 +160,7 @@ function renderCudaSection(report) {
         <thead><tr><th>Kernel</th><th>Profile</th><th>Regs (Spill S/L)</th><th class="num">Smem</th><th>Occupancy</th><th>Verdict</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
+      ${lineageItems ? `<h3>End-to-End Typed Memory Lineage (5-Hop)</h3><ul>${lineageItems}</ul>` : ''}
     </section>`;
 }
 

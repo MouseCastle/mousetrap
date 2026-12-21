@@ -479,6 +479,20 @@ export function parseCProfileJson(rawJsonOrObj) {
     };
   });
 
+  const runtimePtrMoves = (Array.isArray(data.runtimePtrMoves) ? data.runtimePtrMoves : []).map(pm => {
+    const file = normalizePyFilePath(pm.file || '');
+    return {
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(pm.line || 0) || 0,
+      callee: String(pm.callee || '<unknown>'),
+      argPosition: Number(pm.argPosition ?? 0),
+      argName: pm.argName ? String(pm.argName) : null,
+      entryPtr: pm.entryPtr ? String(pm.entryPtr) : null,
+      exitPtr: pm.exitPtr ? String(pm.exitPtr) : null
+    };
+  });
+
   return {
     ok: true,
     profiler: 'cprofile',
@@ -493,13 +507,15 @@ export function parseCProfileJson(rawJsonOrObj) {
       maxCopyMbS: 0,
       tensorLayoutCount: tensorLayouts.length,
       returnAliasCount: returnAliases.length,
-      runtimeSlotClobberCount: runtimeSlotClobbers.length
+      runtimeSlotClobberCount: runtimeSlotClobbers.length,
+      runtimePtrMoveCount: runtimePtrMoves.length
     },
     hotLocations,
     topNativeFrames: topNativeFrames.slice(0, 8),
     tensorLayouts,
     returnAliases,
-    runtimeSlotClobbers
+    runtimeSlotClobbers,
+    runtimePtrMoves
   };
 }
 

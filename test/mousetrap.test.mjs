@@ -17,7 +17,7 @@ import { extractCompileFlags } from '../src/core/compile-db.mjs';
 import { resolveNvccToolchain, estimateSmOccupancy, analyzePtxText } from '../src/adapters/native/cuda.mjs';
 import { parseNcuCsv, parseNcuCsvDetailed, parseNcuSourceCsv } from '../src/adapters/native/ncu.mjs';
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
-import { resolvePythonInterpreter, fallbackJsPythonScan } from '../src/adapters/python/ast-scan.mjs';
+import { resolvePythonInterpreter, fallbackJsPythonScan, scanPythonFile } from '../src/adapters/python/ast-scan.mjs';
 import { matchPythonLut, loadLutRules, validateLutDocument } from '../src/adapters/python/lut.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
 import { parseDynamoLog } from '../src/adapters/python/dynamo.mjs';
@@ -3949,7 +3949,162 @@ try {
     }
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '0.8.0');
+    assert.equal(pkg.version, '0.8.1');
+  });
+
+  // 51. v0.8.1 Adversarial Audit Fixes + Zero-Probe Runtime Pointer-Stability Violation + Check Gate Exit 1
+  test('51. v0.8.1 read-only FP fix, multi-hop/method summary, RUNTIME_PTR_STABILITY_VIOLATION & check exit 1', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) return;
+    const dir = path.join(TMP_BUILD, 'v081_audit');
+    fs.mkdirSync(dir, { recursive: true });
+
+    // 1. Read-only pre-loop weights/config + non-empty literal `[1.0, 2.0, 3.0]` must produce 0 WARN_OPAQUE_LOOP_BUFFER_REUSE FP
+    const roPy = path.join(dir, 'readonly_weights.py');
+    fs.writeFileSync(roPy, [
+      'from ext_ops import get_weights, compute, run_step',
+      'def infer(xs, config):',
+      '    weights = get_weights()',
+      '    scales = [1.0, 2.0, 3.0]',
+      '    outputs = []',
+      '    results = []',
+      '    for x in xs:',
+      '        y = compute(x, weights, scales)',
+      '        r = run_step(x, config)',
+      '        outputs.append(y)',
+      '        results.append(r)',
+      '    return outputs, results',
+      ''
+    ].join('\n'), 'utf8');
+    const roRes = runAnalysis({ sourcePath: roPy, staticOnly: true });
+    const roWarns = roRes.report.opChains.filter(c => c.staticSafety === 'WARN_OPAQUE_LOOP_BUFFER_REUSE');
+    assert.equal(roWarns.length, 0,
+      `Read-only weights/config/non-empty list must produce 0 WARN_OPAQUE_LOOP_BUFFER_REUSE; got ${JSON.stringify(roWarns)}`);
+    const roScan = scanPythonFile({ sourcePath: roPy });
+    const inferFn = roScan.functions.find(f => f.name === 'infer');
+    assert.equal(inferFn.dataflow.preLoopCollectors.includes('scales'), false,
+      'Non-empty literal [1.0, 2.0, 3.0] must NOT be classified as an empty collector');
+    assert.ok(inferFn.dataflow.preLoopCollectors.includes('outputs'));
+
+    // 2. 2-hop helper (`outer -> inner`) AND unambiguous class method `p.fill_method(s, buf)` -> BLOCK_LOOP_SLOT_CLOBBER
+    const mhPy = path.join(dir, 'multihop_method.py');
+    fs.writeFileSync(mhPy, [
+      'def inner(src, slot_a):',
+      '    slot_a[:] = src',
+      '    return slot_a',
+      '',
+      'def outer(s, z):',
+      '    return inner(s, z)',
+      '',
+      'class Packer:',
+      '    def fill_method(self, src, target_b):',
+      '        target_b[:] = src',
+      '        return target_b',
+      '',
+      'def run_two_hop(scenes):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in scenes:',
+      '        frames.append(outer(s, buf))',
+      '    return frames',
+      '',
+      'def run_method(scenes, p):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in scenes:',
+      '        frames.append(p.fill_method(s, buf))',
+      '    return frames',
+      ''
+    ].join('\n'), 'utf8');
+    const mhRes = runAnalysis({ sourcePath: mhPy, staticOnly: true });
+    assert.ok(
+      mhRes.report.opChains.some(c => c.func === 'run_two_hop' && c.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER'),
+      `2-hop outer->inner helper must emit BLOCK_LOOP_SLOT_CLOBBER; got ${JSON.stringify(mhRes.report.opChains)}`
+    );
+    assert.ok(
+      mhRes.report.opChains.some(c => c.func === 'run_method' && c.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER'),
+      `Unambiguous class method p.fill_method must emit BLOCK_LOOP_SLOT_CLOBBER; got ${JSON.stringify(mhRes.report.opChains)}`
+    );
+
+    // 3. Zero-probe `--profile-cpu` nested closure in-place realloc -> RUNTIME_PTR_STABILITY_VIOLATION + check exit 1
+    const ptrMovePy = path.join(dir, 'ptr_move.py');
+    fs.writeFileSync(ptrMovePy, [
+      'def op(buf):',
+      '    def inner_grow():',
+      '        buf.extend(b"X" * (1 << 18))',
+      '    inner_grow()',
+      '    return len(buf)',
+      '',
+      'def run_realloc():',
+      '    buf = bytearray(16)',
+      '    return op(buf)',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = run_realloc()',
+      ''
+    ].join('\n'), 'utf8');
+    const htmlMove = path.join(dir, 'ptr_move.html');
+    const moveRes = runAnalysis({ sourcePath: ptrMovePy, profileCpu: true, exportHtmlPath: htmlMove });
+    assert.ok(
+      moveRes.report.runtimePtrMoves.some(pm => pm.callee === 'op' && pm.entryPtr !== pm.exitPtr),
+      `Nested closure realloc must record runtimePtrMoves with entryPtr != exitPtr; got ${JSON.stringify(moveRes.report.runtimePtrMoves)}`
+    );
+    assert.equal(moveRes.report.verdict, 'RUNTIME_PTR_STABILITY_VIOLATION',
+      `Must emit RUNTIME_PTR_STABILITY_VIOLATION; got ${moveRes.report.verdict}`);
+    const movePrio = moveRes.report.priorities.find(p => p.verdict === 'RUNTIME_PTR_STABILITY_VIOLATION');
+    assert.equal(movePrio.safetyBlock, 'BLOCK');
+    assert.equal(movePrio.severity, 'high');
+    assert.ok(
+      moveRes.report.agentPlan.doNotTouch.some(d => /RUNTIME_PTR_STABILITY_VIOLATION/.test(d.reason)),
+      `doNotTouch must include RUNTIME_PTR_STABILITY_VIOLATION; got ${JSON.stringify(moveRes.report.agentPlan.doNotTouch)}`
+    );
+    const moveHtml = fs.readFileSync(htmlMove, 'utf8');
+    assert.ok(moveHtml.includes('badge b-crit">RUNTIME_PTR_STABILITY_VIOLATION'),
+      'HTML export must render RUNTIME_PTR_STABILITY_VIOLATION with b-crit red badge');
+
+    // `mousetrap check --profile-cpu` exits 1 for RUNTIME_PTR_STABILITY_VIOLATION
+    const chkMove = runCheck({ sourcePath: ptrMovePy, profileCpu: true });
+    assert.equal(chkMove.pass, false);
+    assert.equal(chkMove.exitCode, 1, `mousetrap check must exit 1 on RUNTIME_PTR_STABILITY_VIOLATION; got ${chkMove.exitCode}`);
+
+    // Opt-out `allowSafetyBlocks: true` allows check gate to pass
+    const chkMoveOptOut = runCheck({ sourcePath: ptrMovePy, profileCpu: true, allowSafetyBlocks: true });
+    assert.equal(chkMoveOptOut.pass, true);
+    assert.equal(chkMoveOptOut.exitCode, 0);
+
+    // `mousetrap check --profile-cpu` also exits 1 for RUNTIME_LOOP_SLOT_CLOBBER (CLI subprocess verification)
+    const clobPy = path.join(dir, 'check_clobber.py');
+    fs.writeFileSync(clobPy, [
+      'def render(scene, slot_xyz=None):',
+      '    slot_xyz[0] = scene & 0xFF',
+      '    return slot_xyz',
+      '',
+      'def run_clobber():',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in range(4):',
+      '        frames.append(render(s, slot_xyz=buf))',
+      '    return frames',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = run_clobber()',
+      ''
+    ].join('\n'), 'utf8');
+    const cliCheck = spawnSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), 'check', clobPy, '--profile-cpu'], {
+      cwd: ROOT,
+      encoding: 'utf8'
+    });
+    assert.equal(cliCheck.status, 1,
+      `CLI mousetrap check --profile-cpu must exit 1 on RUNTIME_LOOP_SLOT_CLOBBER; got status=${cliCheck.status}, stdout=${cliCheck.stdout}`);
+
+    // CLI `--help` prints exact `v0.8.1`
+    const cliHelp = spawnSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), '--help'], {
+      cwd: ROOT,
+      encoding: 'utf8'
+    });
+    assert.equal(cliHelp.status, 0);
+    assert.ok(cliHelp.stdout.includes('MouseTrap v0.8.1'),
+      `CLI usage must print exact MouseTrap v0.8.1; got: ${cliHelp.stdout.split('\n')[0]}`);
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

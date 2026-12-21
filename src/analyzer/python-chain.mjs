@@ -473,6 +473,23 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         }
       }
 
+      // Narrow Case 3: skip read-only pre-loop weights/configs unless a concrete buffer-reuse signal
+      // holds (self escapes / live-out, copy-guard, mutable buffer constructor, or LUT-tagged buffer allocator)
+      if (effectiveCaseKind === 'opaque_arg_reuse' && ev.hasConcreteReuseSignal === false) {
+        let isLutBufAlloc = false;
+        if (ev.initCallee && chainRules.length > 0) {
+          const initTag = tagCallWithRules(
+            { rawCallee: ev.initCallee, resolvedCallee: ev.initCallee, attr: ev.initCallee.includes('.') ? ev.initCallee.split('.').pop() : '' },
+            chainRules,
+            wildcards
+          );
+          if (initTag && (initTag.effect === 'alloc_copy' || initTag.effect === 'alloc_buffer' || initTag.hopKind === 'alloc_copy' || initTag.hopKind === 'direct_write')) {
+            isLutBufAlloc = true;
+          }
+        }
+        if (!isLutBufAlloc) continue;
+      }
+
       const isConfirmedClobber = effectiveCaseKind === 'direct_mutation_escape' || effectiveCaseKind === 'callee_mutation_escape';
       const pattern = isConfirmedClobber ? 'LOOP_SLOT_CLOBBER' : 'OPAQUE_LOOP_BUFFER_REUSE';
       const staticSafety = isConfirmedClobber ? 'BLOCK_LOOP_SLOT_CLOBBER' : 'WARN_OPAQUE_LOOP_BUFFER_REUSE';
