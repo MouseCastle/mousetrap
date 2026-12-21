@@ -18,7 +18,7 @@
  */
 import path from 'node:path';
 import { normalizePyFilePath } from '../adapters/python/kineto.mjs';
-import { analyzeOpChains } from './python-chain.mjs';
+import { analyzeOpChains, formatLineageSummary } from './python-chain.mjs';
 
 const HOT_SHARE_THRESHOLD_PCT = 5.0;
 
@@ -208,6 +208,7 @@ export function diagnosePython({
   const lutFiles = lutResult?.loadedFiles || [];
   const lutRuleCount = lutResult?.ruleCount ?? 0;
   const opChains = scanResult ? analyzeOpChains({ scanResult, loadedRules, sourcePath, includeSinks }) : [];
+  const lineagePaths = Array.isArray(opChains?.lineagePaths) ? [...opChains.lineagePaths] : [];
   const uncertainty = [];
 
   // Drive observability-sync and snapshot-copy classification exclusively via declarative LUT
@@ -342,6 +343,7 @@ export function diagnosePython({
         lutRuleCount,
         staticCandidateCount: staticFindings.length,
         opChainCount: opChains.length,
+        lineagePathCount: lineagePaths.length,
         suppressedSinksCount,
         retentionProtectedCount,
         confirmedHotCount: 0,
@@ -349,6 +351,7 @@ export function diagnosePython({
       },
       priorities: staticFindings,
       opChains,
+      lineagePaths,
       wastedEffortWarnings: [],
       uncertainty
     };
@@ -692,7 +695,7 @@ export function diagnosePython({
       }
     }
 
-    // Automatically tag matching opChains with runtime-confirmed `direct_write` + `returns_arg_alias`
+    // Automatically tag matching opChains and lineagePaths with runtime-confirmed `direct_write` + `returns_arg_alias`
     for (const ch of opChains) {
       if (Array.isArray(ch.steps)) {
         for (const st of ch.steps) {
@@ -705,6 +708,56 @@ export function diagnosePython({
             st.isInPlaceAlias = true;
           }
         }
+      }
+    }
+    for (const ra of returnAliases) {
+      if (!ra.isInPlaceAlias) continue;
+      let matchedExisting = false;
+      for (const lp of lineagePaths) {
+        for (const h of (lp.hops || [])) {
+          const leaf = String(h.callee || '').split('.').pop();
+          if (h.callee === ra.callee || leaf === ra.callee) {
+            h.hopKind = 'direct_write';
+            h.avoidable = false;
+            h.returnsArgAlias = true;
+            h.matchedArgPosition = ra.matchedArgPosition;
+            h.runtimeConfirmed = true;
+            matchedExisting = true;
+          }
+        }
+        if (matchedExisting) {
+          lp.summaryLine = formatLineageSummary(lp.hops);
+          lp.avoidableCopies = lp.hops.filter(h => h.avoidable);
+          lp.zeroCopyHops = lp.hops.filter(h => h.hopKind === 'direct_write' || h.hopKind === 'handle_share' || h.hopKind === 'zero_copy_view');
+          lp.hasAvoidableCopy = lp.avoidableCopies.length > 0;
+        }
+      }
+      if (!matchedExisting) {
+        const hop = {
+          line: ra.line,
+          callee: ra.callee,
+          ruleId: 'runtime.return_arg_alias',
+          hopKind: 'direct_write',
+          protected: false,
+          avoidable: false,
+          returnsArgAlias: true,
+          matchedArgPosition: ra.matchedArgPosition,
+          runtimeConfirmed: true
+        };
+        lineagePaths.push({
+          id: `rt-alias::${ra.callee}:L${ra.line}:arg${ra.matchedArgPosition}`,
+          func: ra.callee,
+          target: `${ra.basename || path.basename(sourcePath || 'source.py')}:${ra.line} (${ra.callee})`,
+          startLine: ra.line,
+          endLine: ra.line,
+          hops: [hop],
+          summaryLine: '[direct_write]',
+          avoidableCopies: [],
+          zeroCopyHops: [hop],
+          protectedSinks: [],
+          hasAvoidableCopy: false,
+          runtimeConfirmed: true
+        });
       }
     }
 
@@ -937,6 +990,7 @@ export function diagnosePython({
       lutRuleCount,
       staticCandidateCount: candidates.length,
       opChainCount: opChains.length,
+      lineagePathCount: lineagePaths.length,
       suppressedSinksCount,
       retentionProtectedCount,
       confirmedHotCount: priorities.length,
@@ -947,6 +1001,7 @@ export function diagnosePython({
     },
     priorities,
     opChains,
+    lineagePaths,
     wastedEffortWarnings,
     topKernels: kineto?.topKernels || [],
     topNativeFrames: cpuProf?.topNativeFrames || [],

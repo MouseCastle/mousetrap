@@ -20,7 +20,7 @@ const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
 
 function usage() {
-  console.log(`MouseTrap v0.7 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v0.8 — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]

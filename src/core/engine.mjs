@@ -543,6 +543,7 @@ export function runAnalysis({
       runs: analyzedRuns,
       diff: autoDiff,
       hostFindings,
+      ...(hostFindings.lineagePaths?.length ? { lineagePaths: hostFindings.lineagePaths } : {}),
       ...(tuErrors.length > 0 ? { tuErrors } : {})
     };
     return emitOutputs(report);
@@ -683,6 +684,7 @@ export function runAnalysis({
       structs: [...structsMap.values()],
       kernels,
       hostFindings,
+      lineagePaths: hostFindings.lineagePaths || [],
       summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings,
       pythonSummaries,
@@ -994,6 +996,7 @@ export function runAnalysis({
       toolchain: cuRes.toolchain,
       kernels: cuRes.kernels,
       hostFindings,
+      lineagePaths: hostFindings.lineagePaths || [],
       summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings,
       ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
@@ -1066,6 +1069,7 @@ export function runAnalysis({
       functions: [...fnFactsMap.values()].filter(f => f.found && f.fnName !== 'main'),
       structs: [...structsMap.values()],
       hostFindings,
+      lineagePaths: hostFindings.lineagePaths || [],
       summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings
     };

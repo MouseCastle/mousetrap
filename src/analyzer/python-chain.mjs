@@ -22,6 +22,68 @@
  *   - PASS_LOCAL_ONLY              : Strictly local, dead after chain (still requires runtime Equivalence Gate)
  */
 import path from 'node:path';
+import { VALID_HOP_KINDS } from '../adapters/python/lut.mjs';
+
+const VALID_HOP_KIND_SET = new Set(VALID_HOP_KINDS);
+const ZERO_COPY_HOPS = new Set(['direct_write', 'handle_share', 'zero_copy_view']);
+
+export function resolveHopKind(tag, { retentionProtected = false, dataflowRole = 'compute-spine', runtimeAlias = false } = {}) {
+  if (runtimeAlias) return 'direct_write';
+  if (tag?.hopKind && VALID_HOP_KIND_SET.has(tag.hopKind)) return tag.hopKind;
+  if (retentionProtected || dataflowRole === 'state-retention') {
+    if (tag?.effect === 'alloc_copy' || tag?.domainTransition === 'device->host') return 'sink_copy';
+  }
+  if (tag?.effect && VALID_HOP_KIND_SET.has(tag.effect)) return tag.effect;
+  if (tag?.effect === 'inplace_mutate') return 'direct_write';
+  if (tag?.effect === 'view') return 'zero_copy_view';
+  return null;
+}
+
+export function formatLineageSummary(hops = []) {
+  return hops
+    .filter(h => h && h.hopKind)
+    .map(h => (h.hopKind === 'sink_copy' || h.protected) ? `[${h.hopKind} (protected)]` : `[${h.hopKind}]`)
+    .join(' -> ');
+}
+
+function buildLineagePathEntry({ id, func, target, channel = null, startLine, endLine, hops, pathLabel = null }) {
+  const typedHops = hops
+    .filter(h => h && h.hopKind)
+    .map(h => {
+      const isProtected = h.hopKind === 'sink_copy' || Boolean(h.protected);
+      const isAvoidable = h.hopKind === 'alloc_copy' && !isProtected;
+      return {
+        line: h.line || 0,
+        callee: h.callee || '',
+        ruleId: h.ruleId || null,
+        hopKind: h.hopKind,
+        protected: isProtected,
+        avoidable: isAvoidable,
+        ...(h.returnsArgAlias ? { returnsArgAlias: true } : {}),
+        ...(h.matchedArgPosition != null ? { matchedArgPosition: h.matchedArgPosition } : {}),
+        ...(h.runtimeConfirmed ? { runtimeConfirmed: true } : {})
+      };
+    });
+  if (typedHops.length === 0) return null;
+  const avoidableCopies = typedHops.filter(h => h.avoidable);
+  const zeroCopyHops = typedHops.filter(h => ZERO_COPY_HOPS.has(h.hopKind));
+  const protectedSinks = typedHops.filter(h => h.protected);
+  return {
+    id,
+    func,
+    target,
+    ...(channel ? { channel } : {}),
+    ...(pathLabel ? { pathLabel } : {}),
+    startLine,
+    endLine,
+    hops: typedHops,
+    summaryLine: formatLineageSummary(typedHops),
+    avoidableCopies,
+    zeroCopyHops,
+    protectedSinks,
+    hasAvoidableCopy: avoidableCopies.length > 0
+  };
+}
 
 function matchesCallSpec(spec, callObj, wildcards) {
   if (!spec || typeof spec !== 'object') return false;
@@ -35,6 +97,21 @@ function matchesCallSpec(spec, callObj, wildcards) {
   if (Array.isArray(spec.attrIn) && !spec.attrIn.includes(callObj.attr)) return false;
   if (spec.attrRegex && !new RegExp(spec.attrRegex).test(callObj.attr || '')) return false;
   if (spec.isAwaited != null && Boolean(callObj.isAwaited) !== Boolean(spec.isAwaited)) return false;
+
+  // Path/overload-level arity & kwarg presence checks (name-agnostic: driven strictly by external LUT)
+  const callArgs = Array.isArray(callObj.callArgs) ? callObj.callArgs : [];
+  const posCount = callArgs.filter(a => a.index != null).length;
+  const kwNames = new Set(callArgs.filter(a => a.kwName != null).map(a => a.kwName));
+  if (spec.argCount != null && posCount !== spec.argCount) return false;
+  if (spec.minArgCount != null && posCount < spec.minArgCount) return false;
+  if (spec.maxArgCount != null && posCount > spec.maxArgCount) return false;
+  if (Array.isArray(spec.hasKwargs) && spec.hasKwargs.length > 0) {
+    if (!spec.hasKwargs.every(k => kwNames.has(k))) return false;
+  }
+  if (Array.isArray(spec.missingKwargs) && spec.missingKwargs.length > 0) {
+    if (spec.missingKwargs.some(k => kwNames.has(k))) return false;
+  }
+
   if (Array.isArray(spec.anyOf) && spec.anyOf.length > 0) {
     if (!spec.anyOf.some(sub => matchesCallSpec(sub, callObj, wildcards))) return false;
   }
@@ -62,6 +139,7 @@ function tagCallWithRules(callObj, rules, wildcards) {
         hopKind: r.hopKind || null,
         mutatesArg: r.mutatesArg ?? null,
         returnsAliasOf: r.returnsAliasOf ?? null,
+        pathLabel: r.pathLabel || null,
         fixPattern: r.fixPattern || null
       };
     }
@@ -219,7 +297,9 @@ function classifyLineage(nodes, { crossBoundary = false, channelName = '' } = {}
   let copyCount = 0;
 
   for (const n of nodes) {
-    if (n.tag.effect === 'alloc_copy') copyCount++;
+    const effHop = n.hopKind || resolveHopKind(n.tag, { retentionProtected: n.retentionProtected, dataflowRole: n.dataflowRole });
+    if (effHop === 'alloc_copy' && !n.retentionProtected) copyCount++;
+    else if (!effHop && n.tag.effect === 'alloc_copy' && !n.retentionProtected) copyCount++;
     if (n.tag.domainTransition) {
       transitions.push(n.tag.domainTransition);
       const ep = transitionEndpoints(n.tag.domainTransition);
@@ -346,7 +426,15 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
 
   const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
   const findings = [];
+  const lineagePaths = [];
   const seenChainKey = new Set();
+  const seenLineageKey = new Set();
+  const pushLineagePath = (entry) => {
+    if (!entry) return;
+    if (seenLineageKey.has(entry.id)) return;
+    seenLineageKey.add(entry.id);
+    lineagePaths.push(entry);
+  };
 
   // Pass 0 (LUT-independent): Name-agnostic static loop-buffer reuse & slot-clobber gate
   for (const fn of functions) {
@@ -456,7 +544,10 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
     }
   }
 
-  if (chainRules.length === 0) return findings;
+  if (chainRules.length === 0) {
+    findings.lineagePaths = lineagePaths;
+    return findings;
+  }
 
   // Cross-function channel maps: channelName -> producers[] / consumers[]
   const producersByChannel = new Map();
@@ -529,8 +620,23 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
             const up = lineageByVar.get(av);
             if (up && up.nodes.length > preNodes.length) preNodes = up.nodes;
           }
+          const sendHopKind = resolveHopKind(tag, { retentionProtected, dataflowRole: step.dataflowRole });
+          const sendNode = sendHopKind ? [{
+            line: step.line,
+            callee: c.resolvedCallee || c.rawCallee,
+            attr: c.attr,
+            targetVar: step.targetVar,
+            writesExternal: Boolean(step.writesExternal),
+            writesRetentionState: Boolean(step.writesRetentionState),
+            dataflowRole: step.dataflowRole || 'compute-spine',
+            retentionProtected: false,
+            hopKind: sendHopKind,
+            loopDepth: step.loopDepth || 0,
+            code: step.code,
+            tag
+          }] : [];
           // Include any tagged calls evaluated inline as arguments on the same step
-          const combinedPre = [...preNodes, ...stepTaggedNodes];
+          const combinedPre = [...preNodes, ...stepTaggedNodes, ...sendNode];
           if (combinedPre.length > 0) {
             if (!producersByChannel.has(chName)) producersByChannel.set(chName, []);
             producersByChannel.get(chName).push({
@@ -538,6 +644,8 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
               isAsync: Boolean(fn.isAsync),
               sendLine: step.line,
               channel: chName,
+              pathLabel: tag.pathLabel || null,
+              sendHopKind,
               retentionProtected,
               nodes: combinedPre
             });
@@ -547,12 +655,14 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
 
         if (tag.channelRole === 'recv') {
           const chName = normalizeChannelName(c.owner || c.resolvedCallee);
+          const recvHopKind = resolveHopKind(tag, { retentionProtected, dataflowRole: step.dataflowRole });
           if (step.targetVar) {
             const rec = {
               func: fn.qualname,
               isAsync: Boolean(fn.isAsync),
               recvLine: step.line,
               channel: chName,
+              recvHopKind,
               nodes: []
             };
             recvOriginByVar.set(step.targetVar, rec);
@@ -562,6 +672,11 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
           continue;
         }
 
+        const isRetCopy = retentionProtected && isSnapshotCopyCall(c, tag);
+        const hopKind = resolveHopKind(tag, {
+          retentionProtected: isRetCopy,
+          dataflowRole: step.dataflowRole || 'compute-spine'
+        });
         stepTaggedNodes.push({
           line: step.line,
           callee: c.resolvedCallee || c.rawCallee,
@@ -570,7 +685,8 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
           writesExternal: Boolean(step.writesExternal),
           writesRetentionState: Boolean(step.writesRetentionState),
           dataflowRole: step.dataflowRole || 'compute-spine',
-          retentionProtected: retentionProtected && isSnapshotCopyCall(c, tag),
+          retentionProtected: isRetCopy || hopKind === 'sink_copy',
+          hopKind,
           loopDepth: step.loopDepth || 0,
           code: step.code,
           tag
@@ -625,6 +741,39 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
         lineageByVar.set(step.targetVar, { rootVars, nodes: combinedNodes });
       }
 
+      // Emit typed end-to-end lineage path whenever a lineage accumulates >= 2 typed hops
+      // (or terminates in a sink_copy / retention step)
+      const typedCombined = combinedNodes.filter(n => n.hopKind);
+      if (typedCombined.length >= 2) {
+        const lStart = typedCombined[0].line;
+        const lEnd = typedCombined[typedCombined.length - 1].line;
+        // Replace any shorter prefix lineage with the same func+startLine so we keep the full end-to-end chain
+        const prefixIdx = lineagePaths.findIndex(lp =>
+          !lp.channel && lp.func === fn.qualname && lp.startLine === lStart && lp.endLine <= lEnd && lp.hops.length < typedCombined.length
+        );
+        const lpEntry = buildLineagePathEntry({
+          id: `fn::${fn.qualname}::${lStart}-${lEnd}`,
+          func: fn.qualname,
+          target: `${baseName}:${lStart}-${lEnd} (${fn.qualname})`,
+          startLine: lStart,
+          endLine: lEnd,
+          hops: typedCombined.map(n => ({
+            line: n.line,
+            callee: n.callee,
+            ruleId: n.tag.ruleId,
+            hopKind: n.hopKind,
+            protected: Boolean(n.retentionProtected || n.hopKind === 'sink_copy')
+          }))
+        });
+        if (lpEntry) {
+          if (prefixIdx >= 0) {
+            seenLineageKey.delete(lineagePaths[prefixIdx].id);
+            lineagePaths.splice(prefixIdx, 1);
+          }
+          pushLineagePath(lpEntry);
+        }
+      }
+
       if (combinedNodes.length >= 2) {
         const cls = classifyLineage(combinedNodes);
         const endsInProtectedRetention = retentionProtected &&
@@ -655,6 +804,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
                 ruleId: n.tag.ruleId,
                 domain: n.tag.domain,
                 effect: n.tag.effect,
+                hopKind: n.hopKind || null,
                 domainTransition: n.tag.domainTransition,
                 ...(n.retentionProtected ? { retentionSafety: 'RETENTION_SNAPSHOT_PROTECTED' } : {})
               })),
@@ -673,13 +823,60 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
     }
   }
 
-  // Cross-function Producer -> Channel -> Consumer analysis
+  // Cross-function & path-level Producer -> Channel -> Consumer analysis
   for (const [chName, producers] of producersByChannel.entries()) {
     const consumers = consumersByChannel.get(chName) || [];
     for (const prod of producers) {
+      // Path-level (not transport-level) emission: each distinct producer callsite/overload
+      // on `chName` emits its own typed lineage edge even if no consumer exists in this file
+      if (consumers.length === 0) {
+        const prodTyped = prod.nodes.filter(n => n.hopKind);
+        if (prodTyped.length > 0) {
+          const sLine = prodTyped[0].line || prod.sendLine;
+          const eLine = prodTyped[prodTyped.length - 1].line || prod.sendLine;
+          pushLineagePath(buildLineagePathEntry({
+            id: `chan::${chName}::${prod.func}:L${prod.sendLine}`,
+            func: prod.func,
+            target: `${baseName}:${sLine}${eLine !== sLine ? `-${eLine}` : ''} (${prod.func} -[${chName}]->)`,
+            channel: chName,
+            pathLabel: prod.pathLabel || null,
+            startLine: sLine,
+            endLine: eLine,
+            hops: prodTyped.map(n => ({
+              line: n.line,
+              callee: n.callee,
+              ruleId: n.tag.ruleId,
+              hopKind: n.hopKind,
+              protected: Boolean(n.retentionProtected || n.hopKind === 'sink_copy')
+            }))
+          }));
+        }
+        continue;
+      }
       for (const cons of consumers) {
-        if (cons.nodes.length === 0) continue;
         const combined = [...prod.nodes, ...cons.nodes];
+        const typedCross = combined.filter(n => n.hopKind);
+        if (typedCross.length > 0) {
+          const sLine = typedCross[0].line || prod.sendLine;
+          const eLine = typedCross[typedCross.length - 1].line || cons.recvLine;
+          pushLineagePath(buildLineagePathEntry({
+            id: `cross::${chName}::${prod.func}:L${prod.sendLine}->${cons.func}:L${cons.recvLine}`,
+            func: `${prod.func} -> ${cons.func}`,
+            target: `${baseName}:${prod.sendLine}->${cons.recvLine} (${prod.func} -[${chName}]-> ${cons.func})`,
+            channel: chName,
+            pathLabel: prod.pathLabel || null,
+            startLine: sLine,
+            endLine: eLine,
+            hops: typedCross.map(n => ({
+              line: n.line,
+              callee: n.callee,
+              ruleId: n.tag.ruleId,
+              hopKind: n.hopKind,
+              protected: Boolean(n.retentionProtected || n.hopKind === 'sink_copy')
+            }))
+          }));
+        }
+        if (cons.nodes.length === 0) continue;
         const cls = classifyLineage(combined, { crossBoundary: true, channelName: chName });
         if (!cls) continue;
         if (prod.retentionProtected && cls.pattern === 'CHAIN_CROSS_BOUNDARY_COPY') continue;
@@ -700,6 +897,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
             ruleId: n.tag.ruleId,
             domain: n.tag.domain,
             effect: n.tag.effect,
+            hopKind: n.hopKind || null,
             domainTransition: n.tag.domainTransition
           })),
           domains: cls.domains,
@@ -717,5 +915,6 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
     }
   }
 
+  findings.lineagePaths = lineagePaths;
   return findings;
 }

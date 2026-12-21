@@ -207,6 +207,8 @@ function renderPythonSection(report) {
         <td class="mono">${esc(p.ruleId || '-')}</td>
         <td>${esc(p.action)}</td>
       </tr>`).join('\n');
+  const lineageItems = (report.lineagePaths || []).map(lp => `
+      <li><code>${esc(lp.target)}</code>: <span class="mono">${esc(lp.summaryLine)}</span> <span class="muted">(avoidable: ${lp.avoidableCopies?.length || 0}, zero-copy: ${lp.zeroCopyHops?.length || 0}, protected: ${lp.protectedSinks?.length || 0})</span></li>`).join('\n');
   const warnItems = (report.wastedEffortWarnings || []).map(w => `
       <li><strong>${esc(w.target)}</strong> (${w.wallSharePct}% wall): ${esc(w.reason)}</li>`).join('\n');
   const uncItems = (report.uncertainty || []).map(u => `<li>${esc(u)}</li>`).join('\n');
@@ -223,6 +225,7 @@ function renderPythonSection(report) {
       </div>
       <p><strong>Action:</strong> ${esc(report.action)}</p>
       ${rows ? `<table><thead><tr><th>Location</th><th class="num">Wall %</th><th>Verdict</th><th>LUT Rule</th><th>Fix Pattern</th></tr></thead><tbody>${rows}</tbody></table>` : ''}
+      ${lineageItems ? `<h3>End-to-End Typed Memory Lineage (5-Hop)</h3><ul>${lineageItems}</ul>` : ''}
       ${warnItems ? `<div class="warn-box"><h3>Wasted-Effort Guard (PY_NON_CRITICAL_COLD)</h3><ul>${warnItems}</ul></div>` : ''}
       ${uncItems ? `<div class="warn-box"><h3>Uncertainty / Profiler Cross-Check</h3><ul>${uncItems}</ul></div>` : ''}
     </section>`;
@@ -239,7 +242,7 @@ export function renderExportHtml(report) {
       + (report.ncu ? renderNcuSection(report.ncu) : '')
       + (report.nsys ? renderNsysSection(report.nsys) : '');
   } else if (report.mode === 'static' || report.mode === 'project-static' || report.mode === 'binary-unprobed') {
-    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>`;
+    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>`;
   } else {
     bodyContent = `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
   }

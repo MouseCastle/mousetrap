@@ -786,6 +786,7 @@ export function scanHostCudaSource({
           verdict: 'UNGUARDED_OBSERVABILITY_SYNC',
           severity: 'medium',
           pathRole: 'observability-unguarded',
+          hopKind: 'sink_copy',
           guardKind: null,
           file: normFile,
           basename,
@@ -808,6 +809,7 @@ export function scanHostCudaSource({
         verdict: 'PAGEABLE_SYNC_TRANSFER',
         severity: isRetentionDst ? 'medium' : 'high',
         pathRole,
+        hopKind: isRetentionDst ? 'sink_copy' : 'alloc_copy',
         guardKind,
         ...(isRetentionDst ? { retentionSafety: 'RETENTION_SNAPSHOT_PROTECTED' } : {}),
         file: normFile,
@@ -838,6 +840,7 @@ export function scanHostCudaSource({
         verdict: 'HOT_DEVICE_ALLOC_SYNC',
         severity: 'high',
         pathRole: guardKind ? 'observability-guarded' : 'compute-spine',
+        hopKind: 'alloc_copy',
         guardKind,
         file: normFile,
         basename,
@@ -866,6 +869,7 @@ export function scanHostCudaSource({
           verdict: 'UNGUARDED_OBSERVABILITY_SYNC',
           severity: 'medium',
           pathRole: 'observability-unguarded',
+          hopKind: 'sink_copy',
           guardKind: null,
           file: normFile,
           basename,
@@ -1021,7 +1025,51 @@ export function scanHostCudaSource({
     a.line - b.line
   );
   findings.suppressedSinksCount = suppressedSinksCount;
+  findings.lineagePaths = buildHostLineagePaths(findings);
   return findings;
+}
+
+export function buildHostLineagePaths(hostFindings = []) {
+  const byFunc = new Map();
+  for (const f of hostFindings) {
+    if (!f.hopKind) continue;
+    const key = `${f.basename}::${f.func}`;
+    if (!byFunc.has(key)) {
+      byFunc.set(key, { func: f.func, basename: f.basename, hops: [] });
+    }
+    const isProtected = f.hopKind === 'sink_copy' || f.retentionSafety === 'RETENTION_SNAPSHOT_PROTECTED';
+    byFunc.get(key).hops.push({
+      line: f.line,
+      callee: f.ruleId,
+      ruleId: f.ruleId,
+      hopKind: f.hopKind,
+      protected: isProtected,
+      avoidable: f.hopKind === 'alloc_copy' && !isProtected
+    });
+  }
+  const paths = [];
+  for (const [k, rec] of byFunc.entries()) {
+    rec.hops.sort((a, b) => a.line - b.line);
+    const startLine = rec.hops[0].line;
+    const endLine = rec.hops[rec.hops.length - 1].line;
+    const summaryLine = rec.hops
+      .map(h => h.protected ? `[${h.hopKind} (protected)]` : `[${h.hopKind}]`)
+      .join(' -> ');
+    paths.push({
+      id: `host::${k}::${startLine}-${endLine}`,
+      func: rec.func,
+      target: `${rec.basename}:${startLine}${endLine !== startLine ? `-${endLine}` : ''} (${rec.func})`,
+      startLine,
+      endLine,
+      hops: rec.hops,
+      summaryLine,
+      avoidableCopies: rec.hops.filter(h => h.avoidable),
+      zeroCopyHops: rec.hops.filter(h => h.hopKind === 'direct_write' || h.hopKind === 'handle_share' || h.hopKind === 'zero_copy_view'),
+      protectedSinks: rec.hops.filter(h => h.protected),
+      hasAvoidableCopy: rec.hops.some(h => h.avoidable)
+    });
+  }
+  return paths;
 }
 
 export function scanHostCudaFile(filePath, opts = {}) {
@@ -1057,5 +1105,6 @@ export function scanHostCudaFiles(filePaths = [], opts = {}) {
     a.line - b.line
   );
   allFindings.suppressedSinksCount = totalSuppressed;
+  allFindings.lineagePaths = buildHostLineagePaths(allFindings);
   return allFindings;
 }

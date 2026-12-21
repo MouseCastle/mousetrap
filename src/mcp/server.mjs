@@ -11,7 +11,7 @@ import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
 export { runAnalysis, runDiffFiles, runCheck };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let SERVER_VERSION = '0.3.0';
+let SERVER_VERSION = '0.8.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
   if (pkg?.version) SERVER_VERSION = pkg.version;
@@ -173,6 +173,7 @@ export function startMcpServer() {
             exitCode: res.exitCode,
             reasons: res.reasons,
             agentPlan: res.agentPlan,
+            ...(res.report?.lineagePaths?.length ? { lineagePaths: res.report.lineagePaths } : {}),
             markdown: res.markdown
           }, null, 2);
         } else {

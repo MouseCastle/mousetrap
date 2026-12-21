@@ -33,7 +33,16 @@ export const VALID_TRAITS = [
   'SERIAL_HOST_IO_GIL'
 ];
 
+export const VALID_HOP_KINDS = [
+  'direct_write',
+  'alloc_copy',
+  'handle_share',
+  'zero_copy_view',
+  'sink_copy'
+];
+
 const VALID_TRAIT_SET = new Set(VALID_TRAITS);
+const VALID_HOP_KIND_SET = new Set(VALID_HOP_KINDS);
 const PROJECT_LUT_FILENAMES = ['.mousetrap.lut.json', 'mousetrap.lut.json'];
 
 function compileRegex(pattern, flags = '') {
@@ -72,6 +81,9 @@ export function validateLutDocument(doc, sourceLabel = '<inline>') {
     if (!r.fixPattern || typeof r.fixPattern !== 'string') {
       throw new Error(`Invalid LUT rule "${r.id}" in ${sourceLabel}: missing string "fixPattern".`);
     }
+    if (r.hopKind != null && !VALID_HOP_KIND_SET.has(r.hopKind)) {
+      throw new Error(`Invalid LUT rule "${r.id}" in ${sourceLabel}: unknown hopKind "${r.hopKind}" (valid: ${VALID_HOP_KINDS.join(', ')}).`);
+    }
     normalizedRules.push({
       id: r.id,
       lib: r.lib || doc.name || 'custom',
@@ -79,8 +91,12 @@ export function validateLutDocument(doc, sourceLabel = '<inline>') {
       severity: r.severity || 'medium',
       domain: r.domain || null,
       effect: r.effect || null,
+      hopKind: r.hopKind || null,
       domainTransition: r.domainTransition || null,
       channelRole: r.channelRole || null,
+      mutatesArg: Number.isInteger(r.mutatesArg) ? r.mutatesArg : null,
+      returnsAliasOf: Number.isInteger(r.returnsAliasOf) ? r.returnsAliasOf : null,
+      pathLabel: r.pathLabel || null,
       requireLibs: Array.isArray(r.requireLibs) ? r.requireLibs : [],
       requireClassBases: Array.isArray(r.requireClassBases) ? r.requireClassBases : [],
       allowIfNoImports: Boolean(r.allowIfNoImports),
@@ -247,6 +263,15 @@ function evaluateMatchSpec(spec, site, ctx) {
   if (spec.argCount != null && site.argCount !== spec.argCount) return false;
   if (spec.minArgCount != null && (site.argCount || 0) < spec.minArgCount) return false;
   if (spec.maxArgCount != null && (site.argCount || 0) > spec.maxArgCount) return false;
+
+  if (Array.isArray(spec.hasKwargs) && spec.hasKwargs.length > 0) {
+    const kws = site.keywords || {};
+    if (!spec.hasKwargs.every(k => Object.prototype.hasOwnProperty.call(kws, k))) return false;
+  }
+  if (Array.isArray(spec.missingKwargs) && spec.missingKwargs.length > 0) {
+    const kws = site.keywords || {};
+    if (spec.missingKwargs.some(k => Object.prototype.hasOwnProperty.call(kws, k))) return false;
+  }
 
   if (spec.sliceKind != null && site.sliceKind !== spec.sliceKind) return false;
   if (spec.isRangeLen != null && Boolean(site.isRangeLen) !== Boolean(spec.isRangeLen)) return false;

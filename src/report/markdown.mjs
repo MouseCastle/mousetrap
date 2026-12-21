@@ -59,6 +59,23 @@ export function formatAffineStrideMarkdown(affineFindings = []) {
   return out;
 }
 
+function formatLineagePathsMarkdown(lineagePaths = []) {
+  if (!Array.isArray(lineagePaths) || lineagePaths.length === 0) return [];
+  const out = [];
+  out.push('### End-to-End Typed Memory Lineage (5-Hop)');
+  out.push('| Path | Typed Hop Chain | Avoidable Copies | Zero-Copy Hops | Protected Sinks |');
+  out.push('|---|---|---:|---:|---:|');
+  for (const lp of lineagePaths.slice(0, 12)) {
+    const label = lp.pathLabel ? `${lp.target} (${lp.pathLabel})` : lp.target;
+    const avoid = lp.avoidableCopies?.length || 0;
+    const zc = lp.zeroCopyHops?.length || 0;
+    const prot = lp.protectedSinks?.length || 0;
+    out.push(`| \`${label}\` | \`${lp.summaryLine}\` | ${avoid > 0 ? `**${avoid}**` : '0'} | ${zc} | ${prot} |`);
+  }
+  out.push('');
+  return out;
+}
+
 export function formatRunMarkdown(run, opts = {}) {
   const isPython = Boolean(opts.isPython);
   const out = [];
@@ -195,6 +212,7 @@ export function formatStaticMarkdown(report) {
     }
   }
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatLineagePathsMarkdown(report.lineagePaths));
   out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
   return out.join('\n');
 }
@@ -290,6 +308,7 @@ export function formatCudaMarkdown(report) {
     out.push('');
   }
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatLineagePathsMarkdown(report.lineagePaths));
   out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
   if (report.ncu) {
     out.push(formatNcuMarkdown({ ...report.ncu, sourceFile: `${report.sourceFile} + ncu` }));
@@ -446,6 +465,8 @@ export function formatPythonMarkdown(report) {
     out.push('');
   }
 
+  out.push(...formatLineagePathsMarkdown(report.lineagePaths));
+
   const warns = report.wastedEffortWarnings || [];
   if (warns.length > 0) {
     out.push('### Wasted-Effort Guard (`PY_NON_CRITICAL_COLD` — Do NOT Optimize First)');
@@ -498,6 +519,7 @@ export function formatProjectStaticMarkdown(report) {
   out.push('');
 
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatLineagePathsMarkdown(report.lineagePaths));
   out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
 
   if ((report.functions || []).length > 0) {
@@ -596,6 +618,7 @@ export function formatBinaryUnprobedMarkdown(report) {
     out.push('');
   }
   out.push(...formatHostFindingsMarkdown(report.hostFindings));
+  out.push(...formatLineagePathsMarkdown(report.lineagePaths));
   out.push(...formatAffineStrideMarkdown(report.affineStrideFindings));
   if ((report.functions || []).length > 0) {
     out.push('### Compiled C++ Functions (Vectorization & Locks)');

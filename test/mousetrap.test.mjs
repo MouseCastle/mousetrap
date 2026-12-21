@@ -3622,6 +3622,336 @@ try {
       'includeSinks: true must expose LUT observability_sink rules');
   });
 
+  // 48. v0.8.0 Name-Agnostic Static Loop-Buffer Reuse & Slot-Clobber Safety (Cases 1, 2, 3 + Negative Tests)
+  test('48. v0.8.0 static loop-buffer reuse & slot-clobber gate (Cases 1/2/3 + ring/copy negative tests)', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) return;
+    const dir = path.join(TMP_BUILD, 'v080_static_clobber');
+    fs.mkdirSync(dir, { recursive: true });
+
+    // Case 1: direct in-loop mutation + uncopied escape -> BLOCK_LOOP_SLOT_CLOBBER
+    const case1Py = path.join(dir, 'case1_direct.py');
+    fs.writeFileSync(case1Py, [
+      'def run_direct(scenes):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in scenes:',
+      '        buf[:] = s',
+      '        frames.append(buf)',
+      '    return frames',
+      ''
+    ].join('\n'), 'utf8');
+    const r1 = runAnalysis({ sourcePath: case1Py, staticOnly: true });
+    const c1 = r1.report.opChains.find(c => c.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER');
+    assert.ok(c1, `Case 1 must emit BLOCK_LOOP_SLOT_CLOBBER; got ${JSON.stringify(r1.report.opChains)}`);
+    assert.equal(c1.pattern, 'LOOP_SLOT_CLOBBER');
+    assert.equal(c1.varName, 'buf');
+
+    // Case 2: intra-module interprocedural summary with arbitrary parameter name `banana` -> BLOCK_LOOP_SLOT_CLOBBER
+    const case2Py = path.join(dir, 'case2_interproc.py');
+    fs.writeFileSync(case2Py, [
+      'def fill(src, banana):',
+      '    banana[:] = src',
+      '    return banana',
+      '',
+      'def run_helper(scenes):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in scenes:',
+      '        res = fill(s, banana=buf)',
+      '        frames.append(res)',
+      '    return frames',
+      ''
+    ].join('\n'), 'utf8');
+    const r2 = runAnalysis({ sourcePath: case2Py, staticOnly: true });
+    const c2 = r2.report.opChains.find(c => c.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER' && c.func === 'run_helper');
+    assert.ok(c2, `Case 2 must emit BLOCK_LOOP_SLOT_CLOBBER without kwarg name hardcoding; got ${JSON.stringify(r2.report.opChains)}`);
+    assert.equal(c2.callee, 'fill');
+    assert.equal(c2.argIndex, 1);
+
+    // Case 3: opaque external call passing non-indexed pre-loop var -> WARN_OPAQUE_LOOP_BUFFER_REUSE
+    const case3Py = path.join(dir, 'case3_opaque.py');
+    fs.writeFileSync(case3Py, [
+      'from ext_renderer import ext_render',
+      'def run_opaque(scenes):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for scene in scenes:',
+      '        res = ext_render(scene, target_slot=buf)',
+      '        frames.append(res)',
+      '    return frames',
+      ''
+    ].join('\n'), 'utf8');
+    const r3 = runAnalysis({ sourcePath: case3Py, staticOnly: true });
+    const c3 = r3.report.opChains.find(c => c.staticSafety === 'WARN_OPAQUE_LOOP_BUFFER_REUSE');
+    assert.ok(c3, `Case 3 must emit WARN_OPAQUE_LOOP_BUFFER_REUSE; got ${JSON.stringify(r3.report.opChains)}`);
+    assert.equal(c3.opaqueLoopArgReuse.varName, 'buf');
+    assert.equal(c3.opaqueLoopArgReuse.kwName, 'target_slot');
+
+    // Negative tests: ring-indexed `bufs[i % 2]` AND snapshot copy `frames.append(buf.copy())` must NOT false-positive
+    const negPy = path.join(dir, 'neg_safe.py');
+    fs.writeFileSync(negPy, [
+      'from ext_renderer import ext_render',
+      'def run_ring_and_copy(scenes):',
+      '    bufs = [bytearray(64), bytearray(64)]',
+      '    single = bytearray(64)',
+      '    ring_frames = []',
+      '    copied_frames = []',
+      '    for i, scene in enumerate(scenes):',
+      '        res = ext_render(scene, target_slot=bufs[i % 2])',
+      '        ring_frames.append(res)',
+      '        single[:] = scene',
+      '        copied_frames.append(single.copy())',
+      '    return ring_frames, copied_frames',
+      ''
+    ].join('\n'), 'utf8');
+    const rNeg = runAnalysis({ sourcePath: negPy, staticOnly: true });
+    const negClob = rNeg.report.opChains.filter(c =>
+      c.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER' || c.staticSafety === 'WARN_OPAQUE_LOOP_BUFFER_REUSE'
+    );
+    assert.equal(negClob.length, 0, `Ring-indexed buf[i % 2] and buf.copy() must NOT false-positive; got ${JSON.stringify(negClob)}`);
+  });
+
+  // 49. v0.8.0 Zero-Probe Runtime Pointer-Alias (`ret_ptr == arg_ptr`) & Slot-Clobber Sniffer
+  test('49. v0.8.0 zero-probe --profile-cpu ret_ptr==arg_ptr & RUNTIME_LOOP_SLOT_CLOBBER (clobber vs copy vs double-buffer)', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) return;
+    const dir = path.join(TMP_BUILD, 'v080_runtime_clobber');
+    fs.mkdirSync(dir, { recursive: true });
+
+    // A. Clobbering script with arbitrary kwarg name `slot_xyz`
+    const clobberPy = path.join(dir, 'runtime_clobber.py');
+    fs.writeFileSync(clobberPy, [
+      'def render(scene, slot_xyz=None):',
+      '    slot_xyz[0] = scene & 0xFF',
+      '    return slot_xyz',
+      '',
+      'def run_clobber():',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in range(4):',
+      '        frames.append(render(s, slot_xyz=buf))',
+      '    return frames',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = run_clobber()',
+      ''
+    ].join('\n'), 'utf8');
+
+    const resClob = runAnalysis({ sourcePath: clobberPy, profileCpu: true });
+    assert.ok(
+      resClob.report.returnAliases.some(ra => ra.callee === 'render' && ra.matchedArgPosition === 1 && ra.isInPlaceAlias),
+      `Must detect ret_ptr == arg_ptr on arbitrary kwarg slot_xyz (pos 1); got ${JSON.stringify(resClob.report.returnAliases)}`
+    );
+    assert.ok(
+      resClob.report.runtimeSlotClobbers.length >= 1,
+      `Must detect cross-iteration physical address collision; got ${JSON.stringify(resClob.report.runtimeSlotClobbers)}`
+    );
+    assert.equal(resClob.report.verdict, 'RUNTIME_LOOP_SLOT_CLOBBER',
+      `Must promote to hard RUNTIME_LOOP_SLOT_CLOBBER verdict; got ${resClob.report.verdict}`);
+    const clobPrio = resClob.report.priorities.find(p => p.verdict === 'RUNTIME_LOOP_SLOT_CLOBBER');
+    assert.equal(clobPrio.safetyBlock, 'BLOCK');
+    assert.equal(clobPrio.severity, 'high');
+    assert.ok(
+      resClob.report.lineagePaths.some(lp => lp.hops.some(h => h.hopKind === 'direct_write' && h.returnsArgAlias)),
+      `Runtime-confirmed ret_ptr == arg_ptr must auto-tag direct_write + returnsArgAlias without LUT; got ${JSON.stringify(resClob.report.lineagePaths)}`
+    );
+
+    // B. Clean copy script (copying snapshot before retaining -> 0 slot clobbers)
+    const copyPy = path.join(dir, 'runtime_copy_clean.py');
+    fs.writeFileSync(copyPy, [
+      'def render(scene, slot_xyz=None):',
+      '    slot_xyz[0] = scene & 0xFF',
+      '    return slot_xyz',
+      '',
+      'def run_clean_copy():',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in range(4):',
+      '        frames.append(render(s, slot_xyz=buf).copy())',
+      '    return frames',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = run_clean_copy()',
+      ''
+    ].join('\n'), 'utf8');
+    const resCopy = runAnalysis({ sourcePath: copyPy, profileCpu: true });
+    assert.ok(resCopy.report.returnAliases.some(ra => ra.callee === 'render' && ra.isInPlaceAlias));
+    assert.equal(resCopy.report.runtimeSlotClobbers.length, 0,
+      `Copying before append must have 0 runtime slot clobbers; got ${JSON.stringify(resCopy.report.runtimeSlotClobbers)}`);
+    assert.notEqual(resCopy.report.verdict, 'RUNTIME_LOOP_SLOT_CLOBBER');
+
+    // C. Clean double-buffered ring script (`bufs[i % 2]` into 2-slot ring -> 0 slot clobbers)
+    const dblPy = path.join(dir, 'runtime_double_buf.py');
+    fs.writeFileSync(dblPy, [
+      'def render(scene, slot_xyz=None):',
+      '    slot_xyz[0] = scene & 0xFF',
+      '    return slot_xyz',
+      '',
+      'def run_double_buf():',
+      '    bufs = [bytearray(64), bytearray(64)]',
+      '    ring = [None, None]',
+      '    for i in range(4):',
+      '        ring[i % 2] = render(i, slot_xyz=bufs[i % 2])',
+      '    return ring',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = run_double_buf()',
+      ''
+    ].join('\n'), 'utf8');
+    const resDbl = runAnalysis({ sourcePath: dblPy, profileCpu: true });
+    assert.equal(resDbl.report.runtimeSlotClobbers.length, 0,
+      `Double-buffered 2-slot ring must have 0 runtime slot clobbers; got ${JSON.stringify(resDbl.report.runtimeSlotClobbers)}`);
+    assert.notEqual(resDbl.report.verdict, 'RUNTIME_LOOP_SLOT_CLOBBER');
+  });
+
+  // 50. v0.8.0 Closed 5-Hop Typed Memory Lineage + Strict Zero-Hardcoding & Zero-Kwarg-Whitelist Guard
+  test('50. v0.8.0 typed 5-hop lineage (same-channel path separation, 4-hop chain, MD/HTML) & 0-hardcoding/0-kwarg guard', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) return;
+    const dir = path.join(TMP_BUILD, 'v080_lineage');
+    fs.mkdirSync(dir, { recursive: true });
+
+    const lutPath = path.join(dir, 'pipeline.lut.json');
+    fs.writeFileSync(lutPath, JSON.stringify({
+      schema: 'mousetrap-lut/1',
+      name: 'typed-lineage-test',
+      rules: [
+        {
+          id: 'chan.publish.direct',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'shared-mem',
+          hopKind: 'direct_write',
+          channelRole: 'send',
+          pathLabel: 'direct-slot-overload',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', attrIn: ['publish'], minArgCount: 2 },
+          explanation: 'Direct write into pre-allocated shared-memory slot.',
+          fixPattern: 'Keep direct-write overload.'
+        },
+        {
+          id: 'chan.publish.copy',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'shared-mem',
+          effect: 'alloc_copy',
+          hopKind: 'alloc_copy',
+          channelRole: 'send',
+          pathLabel: 'copy-bytes-overload',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', attrIn: ['publish'], maxArgCount: 1 },
+          explanation: 'Copy-serializes payload bytes before writing into shared-memory slot.',
+          fixPattern: 'Switch to 2-arg direct_write overload.'
+        },
+        {
+          id: 'pipe.encode_copy',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'host',
+          effect: 'alloc_copy',
+          hopKind: 'alloc_copy',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', rawCalleeIn: ['encode_copy'] },
+          explanation: 'Materializes an avoidable payload copy on compute spine.',
+          fixPattern: 'Serialize directly into destination slot.'
+        },
+        {
+          id: 'pipe.ipc_share',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'ipc',
+          hopKind: 'handle_share',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', rawCalleeIn: ['ipc_share'] },
+          explanation: 'Zero-copy IPC handle share.',
+          fixPattern: 'Zero-copy handoff (clean).'
+        },
+        {
+          id: 'pipe.wrap_view',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'view',
+          hopKind: 'zero_copy_view',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', rawCalleeIn: ['wrap_view'] },
+          explanation: 'Metadata-only zero-copy view.',
+          fixPattern: 'Zero-copy view (clean).'
+        },
+        {
+          id: 'pipe.overlay_copy',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          domain: 'ui',
+          effect: 'alloc_copy',
+          hopKind: 'sink_copy',
+          allowIfNoImports: true,
+          match: { nodeType: 'call', rawCalleeIn: ['overlay_copy'] },
+          explanation: 'Intentional UI overlay snapshot copy.',
+          fixPattern: 'Protected sink copy (do NOT remove).'
+        }
+      ]
+    }, null, 2), 'utf8');
+
+    // (a) Two paths on the SAME channel (`shm_bus`): direct_write vs alloc_copy must stay distinct
+    const sameChanPy = path.join(dir, 'same_channel.py');
+    fs.writeFileSync(sameChanPy, [
+      'def send_both(shm_bus, msg, slot):',
+      '    shm_bus.publish(msg, slot)',
+      '    shm_bus.publish(msg)',
+      ''
+    ].join('\n'), 'utf8');
+    const scRes = runAnalysis({ sourcePath: sameChanPy, staticOnly: true, lutPaths: [lutPath] });
+    const scPaths = scRes.report.lineagePaths || [];
+    assert.ok(scPaths.some(p => p.channel === 'shm_bus' && p.summaryLine === '[direct_write]' && !p.hasAvoidableCopy),
+      `Same-channel direct_write overload must be emitted distinctly; got ${JSON.stringify(scPaths)}`);
+    assert.ok(scPaths.some(p => p.channel === 'shm_bus' && p.summaryLine === '[alloc_copy]' && p.hasAvoidableCopy),
+      `Same-channel alloc_copy overload must be emitted distinctly; got ${JSON.stringify(scPaths)}`);
+
+    // (b) 4-hop chain: [alloc_copy] -> [handle_share] -> [zero_copy_view] -> [sink_copy (protected)]
+    const fourHopPy = path.join(dir, 'four_hop.py');
+    fs.writeFileSync(fourHopPy, [
+      'def pipeline(frame):',
+      '    raw = encode_copy(frame)',
+      '    hdl = ipc_share(raw)',
+      '    view = wrap_view(hdl)',
+      '    ui_img = overlay_copy(view)',
+      '    return ui_img',
+      ''
+    ].join('\n'), 'utf8');
+    const htmlOut = path.join(dir, 'lineage.html');
+    const fhRes = runAnalysis({ sourcePath: fourHopPy, staticOnly: true, lutPaths: [lutPath], exportHtmlPath: htmlOut });
+    const fhPath = (fhRes.report.lineagePaths || []).find(p => p.func === 'pipeline');
+    assert.ok(fhPath, `Must emit 4-hop lineage path; got ${JSON.stringify(fhRes.report.lineagePaths)}`);
+    assert.equal(fhPath.summaryLine, '[alloc_copy] -> [handle_share] -> [zero_copy_view] -> [sink_copy (protected)]');
+    assert.equal(fhPath.avoidableCopies.length, 1, 'Only the compute-spine alloc_copy must be flagged as avoidable');
+    assert.equal(fhPath.avoidableCopies[0].callee, 'encode_copy');
+    assert.equal(fhPath.zeroCopyHops.length, 2, 'handle_share and zero_copy_view must stay clean zero-copy hops');
+    assert.equal(fhPath.protectedSinks.length, 1, 'sink_copy must be marked protected');
+    assert.equal(fhPath.protectedSinks[0].callee, 'overlay_copy');
+    assert.equal(fhRes.report.opChains.some(c => c.pattern === 'CHAIN_REDUNDANT_COPY'), false,
+      'Protected sink_copy must NOT combine with 1 alloc_copy into false CHAIN_REDUNDANT_COPY');
+    assert.ok(fhRes.markdown.includes('[alloc_copy] -> [handle_share] -> [zero_copy_view] -> [sink_copy (protected)]'),
+      'Markdown report must render the 1-line typed 5-hop lineage chain');
+    const htmlText = fs.readFileSync(htmlOut, 'utf8');
+    assert.ok(htmlText.includes('[alloc_copy] -&gt; [handle_share] -&gt; [zero_copy_view] -&gt; [sink_copy (protected)]'),
+      'HTML export must render the 1-line typed 5-hop lineage chain');
+
+    // (c) Strict guard: 0 third-party library names & 0 kwarg-name whitelists (`out|dst|to|inplace`) in core files
+    const thirdPartyRe = /\b(?:wandb|spdlog|torch|numpy|pandas|cupy)\b/i;
+    const kwWhitelistRe = /(?:['"`])(?:out|dst|to|inplace)(?:['"`])\s*(?:,|\)|\]|:)/;
+    const coreFiles = [
+      path.join(ROOT, 'src', 'adapters', 'python', 'py_ast_scan.py'),
+      path.join(ROOT, 'src', 'analyzer', 'python-chain.mjs'),
+      path.join(ROOT, 'src', 'analyzer', 'host-cuda-scan.mjs'),
+      path.join(ROOT, 'include', 'mousetrap_probe.py')
+    ];
+    for (const fp of coreFiles) {
+      const content = fs.readFileSync(fp, 'utf8');
+      const mLib = content.match(thirdPartyRe);
+      assert.equal(mLib, null, `Core file ${path.basename(fp)} must contain ZERO third-party library names, found: ${mLib?.[0]}`);
+      const mKw = content.match(kwWhitelistRe);
+      assert.equal(mKw, null, `Core file ${path.basename(fp)} must contain ZERO kwarg-name whitelists (out/dst/to/inplace), found: ${mKw?.[0]}`);
+    }
+
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    assert.equal(pkg.version, '0.8.0');
+  });
+
   console.log(`\nSummary: ${passed}/${total} passed.`);
 } finally {
   fs.rmSync(TMP_BUILD, { recursive: true, force: true });
