@@ -14,8 +14,10 @@
  *
  * Performs Static In-place / Fast-Route Safety Pre-Check (rejects provably unsafe rewrites):
  *   - BLOCK_SHARED_BOUNDARY_ESCAPE : Variable (or alias) is sent across an async/thread channel (`channelRole: "send"`) — in-place mutation causes data race
+ *   - BLOCK_LOOP_SLOT_CLOBBER      : Non-indexed pre-loop buffer is mutated in-loop (directly or via intra-module callee / LUT override) and escapes across iterations
  *   - BLOCK_SIDE_EFFECT            : Intermediate step writes external state (`self.*`, subscript, global)
  *   - BLOCK_LIVE_OUT_ALIAS         : Source or bypassed intermediate variable (or its alias) is read later or escapes
+ *   - WARN_OPAQUE_LOOP_BUFFER_REUSE: Non-indexed pre-loop buffer is passed to an opaque external call inside a loop and escapes across iterations (verify with `--profile-cpu`)
  *   - WARN_PARAM_ALIAS             : Root input is a function parameter (caller may retain a live reference)
  *   - PASS_LOCAL_ONLY              : Strictly local, dead after chain (still requires runtime Equivalence Gate)
  */
@@ -45,7 +47,7 @@ function matchesCallSpec(spec, callObj, wildcards) {
 
 function tagCallWithRules(callObj, rules, wildcards) {
   for (const r of rules) {
-    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole) continue;
+    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole && !r.hopKind && r.mutatesArg == null && r.returnsAliasOf == null) continue;
     const m = r.match || {};
     if (m.nodeType && m.nodeType !== 'call' && !(Array.isArray(m.nodeType) && m.nodeType.includes('call'))) {
       continue;
@@ -57,6 +59,9 @@ function tagCallWithRules(callObj, rules, wildcards) {
         effect: r.effect || null,
         domainTransition: r.domainTransition || null,
         channelRole: r.channelRole || null,
+        hopKind: r.hopKind || null,
+        mutatesArg: r.mutatesArg ?? null,
+        returnsAliasOf: r.returnsAliasOf ?? null,
         fixPattern: r.fixPattern || null
       };
     }
@@ -88,9 +93,11 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars, bounda
   const severityRank = {
     PASS_LOCAL_ONLY: 0,
     WARN_PARAM_ALIAS: 1,
-    BLOCK_LIVE_OUT_ALIAS: 2,
-    BLOCK_SIDE_EFFECT: 3,
-    BLOCK_SHARED_BOUNDARY_ESCAPE: 4
+    WARN_OPAQUE_LOOP_BUFFER_REUSE: 2,
+    BLOCK_LIVE_OUT_ALIAS: 3,
+    BLOCK_SIDE_EFFECT: 4,
+    BLOCK_LOOP_SLOT_CLOBBER: 5,
+    BLOCK_SHARED_BOUNDARY_ESCAPE: 5
   };
   const escalate = (next) => {
     if ((severityRank[next] ?? 0) > (severityRank[level] ?? 0)) level = next;
@@ -103,6 +110,18 @@ export function evaluateStaticChainSafety(dataflow, chainNodes, rootVars, bounda
   const involvedVars = new Set(rootVars);
   for (const n of chainNodes) {
     if (n.targetVar) involvedVars.add(n.targetVar);
+  }
+  // 0B. Check pre-loop buffer reuse / slot-clobber events involving chain variables
+  for (const ev of (dataflow?.loopBufferEvents || [])) {
+    if (involvedVars.has(ev.varName) || (ev.aliasVar && involvedVars.has(ev.aliasVar))) {
+      if (ev.caseKind === 'direct_mutation_escape' || ev.caseKind === 'callee_mutation_escape') {
+        escalate('BLOCK_LOOP_SLOT_CLOBBER');
+        reasons.push(`Pre-loop buffer \`${ev.varName}\` is mutated inside loop (L${ev.callLine}) and escapes across iterations (L${ev.escapeLine}) — removing a snapshot copy or writing in-place will clobber retained slots.`);
+      } else if (ev.caseKind === 'opaque_arg_reuse') {
+        escalate('WARN_OPAQUE_LOOP_BUFFER_REUSE');
+        reasons.push(`Pre-loop buffer \`${ev.varName}\` is passed to opaque call \`${ev.callee}\` inside loop (L${ev.callLine}) and escapes (L${ev.escapeLine}) — verify with \`--profile-cpu\` before removing copies.`);
+      }
+    }
   }
   for (const vn of involvedVars) {
     const esc = boundaryEscapes.get(vn);
@@ -316,7 +335,7 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
   const classBases = new Set(scanResult?.classBases || []);
 
   const chainRules = rules.filter(r => {
-    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole) return false;
+    if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole && !r.hopKind && r.mutatesArg == null && r.returnsAliasOf == null) return false;
     const hasLibReq = (r.requireLibs || []).length > 0;
     const hasBaseReq = (r.requireClassBases || []).length > 0;
     if (!hasLibReq && !hasBaseReq) return true;
@@ -325,11 +344,119 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
       (hasBaseReq && r.requireClassBases.some(b => classBases.has(b)));
   });
 
-  if (chainRules.length === 0) return [];
-
   const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
   const findings = [];
   const seenChainKey = new Set();
+
+  // Pass 0 (LUT-independent): Name-agnostic static loop-buffer reuse & slot-clobber gate
+  for (const fn of functions) {
+    const df = fn.dataflow;
+    const loopEvents = Array.isArray(df?.loopBufferEvents) ? df.loopBufferEvents : [];
+    for (const ev of loopEvents) {
+      // Check if an external LUT rule marks the escape wrapper as a snapshot copy (e.g. alloc_copy / sink_copy)
+      let copiedOnEscape = Boolean(ev.copiedOnEscape);
+      if (!copiedOnEscape && ev.escapeCallCallee && chainRules.length > 0) {
+        const escTag = tagCallWithRules(
+          { rawCallee: ev.escapeCallCallee, resolvedCallee: ev.escapeCallCallee, attr: ev.escapeCallAttr || '' },
+          chainRules,
+          wildcards
+        );
+        if (escTag && (escTag.effect === 'alloc_copy' || escTag.hopKind === 'alloc_copy' || escTag.hopKind === 'sink_copy')) {
+          copiedOnEscape = true;
+        }
+      }
+      if (copiedOnEscape) continue;
+
+      // Check optional user LUT override (`mutatesArg` + `returnsAliasOf`) for opaque external calls
+      let effectiveCaseKind = ev.caseKind;
+      let lutMutationRuleId = null;
+      if (effectiveCaseKind === 'opaque_arg_reuse' && ev.callee && chainRules.length > 0) {
+        const calleeTag = tagCallWithRules(
+          { rawCallee: ev.callee, resolvedCallee: ev.callee, attr: ev.callee.includes('.') ? ev.callee.split('.').pop() : '' },
+          chainRules,
+          wildcards
+        );
+        if (calleeTag && calleeTag.mutatesArg != null) {
+          const argMatches = ev.argIndex == null || calleeTag.mutatesArg === ev.argIndex;
+          if (argMatches) {
+            effectiveCaseKind = 'callee_mutation_escape';
+            lutMutationRuleId = calleeTag.ruleId;
+          }
+        }
+      }
+
+      const isConfirmedClobber = effectiveCaseKind === 'direct_mutation_escape' || effectiveCaseKind === 'callee_mutation_escape';
+      const pattern = isConfirmedClobber ? 'LOOP_SLOT_CLOBBER' : 'OPAQUE_LOOP_BUFFER_REUSE';
+      const staticSafety = isConfirmedClobber ? 'BLOCK_LOOP_SLOT_CLOBBER' : 'WARN_OPAQUE_LOOP_BUFFER_REUSE';
+      const startLine = Math.min(ev.callLine || ev.loopLine || 0, ev.escapeLine || ev.callLine || 0);
+      const endLine = Math.max(ev.callLine || ev.loopLine || 0, ev.escapeLine || ev.callLine || 0);
+      const key = `loopbuf::${fn.qualname}::${pattern}::${ev.varName}::${startLine}-${endLine}`;
+      if (seenChainKey.has(key)) continue;
+      seenChainKey.add(key);
+
+      const argDesc = ev.kwName != null
+        ? `keyword \`${ev.kwName}=\``
+        : (ev.argIndex != null ? `arg #${ev.argIndex}` : 'argument');
+      const aliasNote = ev.aliasVar ? ` (via alias \`${ev.aliasVar}\`)` : '';
+      const explanation = effectiveCaseKind === 'direct_mutation_escape'
+        ? `Pre-loop non-indexed buffer \`${ev.varName}\` is mutated in-loop at L${ev.callLine} (\`${ev.mutCode || ''}\`) and escapes across iterations at L${ev.escapeLine}${aliasNote} without a snapshot copy or ring-slot index.`
+        : effectiveCaseKind === 'callee_mutation_escape'
+          ? `Pre-loop non-indexed buffer \`${ev.varName}\` is passed as ${argDesc} to \`${ev.callee}\` at L${ev.callLine} (confirmed to mutate that parameter${lutMutationRuleId ? ` via LUT \`${lutMutationRuleId}\`` : ' via intra-module summary'}) and escapes across iterations at L${ev.escapeLine}${aliasNote}.`
+          : `Pre-loop non-indexed variable \`${ev.varName}\` is passed as ${argDesc} to opaque external call \`${ev.callee}\` inside a loop at L${ev.callLine} and escapes across iterations at L${ev.escapeLine}${aliasNote}; runtime verification is required to confirm whether the callee writes into or aliases \`${ev.varName}\`.`;
+      const action = isConfirmedClobber
+        ? `Keep a snapshot copy on escape (e.g. \`.copy()\`), allocate per-iteration, or index a pre-allocated ring buffer (\`bufs[i % N]\`) so subsequent iterations do not clobber retained slots.`
+        : `Run \`--profile-cpu\` to verify whether \`${ev.callee}\` returns an alias of \`${ev.varName}\` (\`ret_ptr == arg_ptr\`) before removing any copy or assuming cross-iteration slot isolation.`;
+
+      findings.push({
+        pattern,
+        func: fn.qualname,
+        target: `${baseName}:${startLine}-${endLine} (${fn.qualname})`,
+        startLine,
+        endLine,
+        dataflowRole: 'compute-spine',
+        loopDepth: 1,
+        caseKind: effectiveCaseKind,
+        varName: ev.varName,
+        aliasVar: ev.aliasVar || null,
+        callee: ev.callee || null,
+        argIndex: ev.argIndex ?? null,
+        kwName: ev.kwName ?? null,
+        callLine: ev.callLine,
+        escapeLine: ev.escapeLine,
+        ...(ev.opaqueLoopArgReuse ? { opaqueLoopArgReuse: ev.opaqueLoopArgReuse } : {}),
+        steps: [
+          {
+            line: ev.callLine,
+            callee: ev.callee || `${ev.varName}[...]=`,
+            ruleId: lutMutationRuleId || `ast.${effectiveCaseKind}`,
+            domain: null,
+            effect: isConfirmedClobber ? 'inplace_mutate' : 'opaque_call',
+            hopKind: isConfirmedClobber ? 'direct_write' : null,
+            domainTransition: null
+          },
+          {
+            line: ev.escapeLine,
+            callee: ev.escapeKind || 'escape',
+            ruleId: 'ast.loop_escape',
+            domain: null,
+            effect: 'escape',
+            hopKind: null,
+            domainTransition: null
+          }
+        ],
+        domains: [],
+        transitions: [],
+        staticSafety,
+        safeForInplace: false,
+        requiresEquivalenceGate: true,
+        safetyReasons: [explanation],
+        explanation,
+        action
+      });
+    }
+  }
+
+  if (chainRules.length === 0) return findings;
 
   // Cross-function channel maps: channelName -> producers[] / consumers[]
   const producersByChannel = new Map();

@@ -33,6 +33,52 @@ GUARD_FLAG_RE = re.compile(
     re.I,
 )
 COLLECTOR_CALL_NAMES = {"list", "dict", "set", "deque", "collections.deque", "defaultdict", "collections.defaultdict"}
+STDLIB_COPY_METHODS = {"copy", "deepcopy", "tolist"}
+STDLIB_COPY_BUILTINS = {"bytes", "bytearray", "list", "tuple", "dict", "set", "copy.copy", "copy.deepcopy"}
+NON_OPAQUE_BUILTINS = {
+    "len", "range", "enumerate", "zip", "min", "max", "sum", "abs", "int", "float", "str", "bool",
+    "type", "isinstance", "issubclass", "id", "hash", "repr", "print", "bytes", "bytearray",
+    "list", "tuple", "dict", "set", "memoryview", "sorted", "reversed", "any", "all", "iter",
+    "next", "map", "filter", "round", "format", "getattr", "hasattr", "callable", "open",
+    "super", "object", "slice", "chr", "ord", "divmod", "pow", "hex", "bin", "oct",
+    "copy.copy", "copy.deepcopy",
+}
+
+
+def is_scalar_const_expr(node):
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant):
+        return True
+    return False
+
+
+def is_stdlib_copy_call(node, imports):
+    if isinstance(node, ast.Await):
+        node = node.value
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Attribute) and node.func.attr in STDLIB_COPY_METHODS:
+        return True
+    raw = dotted_name(node.func) or ""
+    resolved = resolve_callee(raw, imports) if raw else ""
+    return raw in STDLIB_COPY_BUILTINS or resolved in STDLIB_COPY_BUILTINS
+
+
+def extract_arg_var_info(expr):
+    """Return (var_name, is_indexed) for an expression passed as a call arg or escaped value."""
+    if isinstance(expr, ast.Name):
+        return (expr.id, False)
+    if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name):
+        sl = expr.slice
+        is_whole_slice = (
+            isinstance(sl, ast.Slice)
+            and sl.lower is None
+            and sl.upper is None
+            and sl.step is None
+        )
+        return (expr.value.id, not is_whole_slice)
+    return (None, False)
 
 
 def is_observability_call(raw_callee, resolved_callee, owner="", attr="", is_void_expr=False):
@@ -262,12 +308,28 @@ def extract_ordered_calls(expr, imports):
             if isinstance(node.func, ast.Attribute):
                 walk(node.func.value, awaited=False)
             arg_vars = []
-            for a in node.args:
+            call_args = []
+            for idx, a in enumerate(node.args):
                 walk(a, awaited=False)
                 arg_vars.extend(collect_load_names(a))
+                vn, is_idx = extract_arg_var_info(a)
+                call_args.append({
+                    "index": idx,
+                    "kwName": None,
+                    "varName": vn,
+                    "isIndexed": is_idx,
+                })
             for kw in node.keywords:
                 walk(kw.value, awaited=False)
                 arg_vars.extend(collect_load_names(kw.value))
+                if kw.arg is not None:
+                    vn, is_idx = extract_arg_var_info(kw.value)
+                    call_args.append({
+                        "index": None,
+                        "kwName": kw.arg,
+                        "varName": vn,
+                        "isIndexed": is_idx,
+                    })
             raw = dotted_name(node.func) or ""
             attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
             owner = dotted_name(node.func.value) if isinstance(node.func, ast.Attribute) else (raw if not attr else "")
@@ -278,6 +340,8 @@ def extract_ordered_calls(expr, imports):
                 "owner": owner or "",
                 "attr": attr,
                 "argVars": sorted(set(arg_vars)),
+                "callArgs": call_args,
+                "isCopyCall": is_stdlib_copy_call(node, imports),
                 "isAwaited": bool(awaited),
                 "line": node.lineno,
             })
@@ -602,6 +666,487 @@ def extract_func_dataflow(fn_node, imports, lines):
     }
 
 
+def build_func_param_summary(fn_node, params):
+    """Name-agnostic intra-module summary: which param indices are subscript-mutated and/or returned."""
+    alias_to_idx = {p: idx for idx, p in enumerate(params)}
+    mutated = set()
+    returned = set()
+    intra_calls = []
+
+    def walk_body(stmts):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, ast.Assign):
+                src_idx = None
+                if isinstance(st.value, ast.Name) and st.value.id in alias_to_idx:
+                    src_idx = alias_to_idx[st.value.id]
+                elif isinstance(st.value, ast.Call):
+                    fn_raw = dotted_name(st.value.func) or ""
+                    if fn_raw == "memoryview" and st.value.args and isinstance(st.value.args[0], ast.Name):
+                        src_idx = alias_to_idx.get(st.value.args[0].id)
+                for tgt in st.targets:
+                    if isinstance(tgt, ast.Name) and src_idx is not None:
+                        alias_to_idx[tgt.id] = src_idx
+                    elif isinstance(tgt, ast.Subscript):
+                        rname = root_var_name(tgt)
+                        if rname in alias_to_idx:
+                            mutated.add(alias_to_idx[rname])
+                if isinstance(st.value, ast.Call):
+                    intra_calls.append((st.value, [t.id for t in st.targets if isinstance(t, ast.Name)]))
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                if isinstance(st.target, ast.Name) and isinstance(st.value, ast.Name) and st.value.id in alias_to_idx:
+                    alias_to_idx[st.target.id] = alias_to_idx[st.value.id]
+                elif isinstance(st.target, ast.Subscript):
+                    rname = root_var_name(st.target)
+                    if rname in alias_to_idx:
+                        mutated.add(alias_to_idx[rname])
+                if isinstance(st.value, ast.Call):
+                    intra_calls.append((st.value, [st.target.id] if isinstance(st.target, ast.Name) else []))
+            elif isinstance(st, ast.AugAssign):
+                if isinstance(st.target, ast.Subscript):
+                    rname = root_var_name(st.target)
+                    if rname in alias_to_idx:
+                        mutated.add(alias_to_idx[rname])
+            elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+                intra_calls.append((st.value, []))
+            elif isinstance(st, ast.Return) and st.value is not None:
+                if isinstance(st.value, ast.Name) and st.value.id in alias_to_idx:
+                    returned.add(alias_to_idx[st.value.id])
+                elif isinstance(st.value, (ast.Tuple, ast.List)):
+                    for elt in st.value.elts:
+                        if isinstance(elt, ast.Name) and elt.id in alias_to_idx:
+                            returned.add(alias_to_idx[elt.id])
+                elif isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name):
+                    vn, is_idx = extract_arg_var_info(st.value)
+                    if vn in alias_to_idx and not is_idx:
+                        returned.add(alias_to_idx[vn])
+            elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                walk_body(st.body)
+                walk_body(st.orelse)
+            elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                walk_body(st.body)
+                if hasattr(st, "orelse"):
+                    walk_body(st.orelse)
+            elif isinstance(st, ast.Try):
+                walk_body(st.body)
+                for h in st.handlers:
+                    walk_body(h.body)
+                walk_body(st.orelse)
+                walk_body(st.finalbody)
+
+    walk_body(fn_node.body)
+    return {
+        "paramNames": list(params),
+        "mutatedParamIndices": sorted(mutated),
+        "returnedParamIndices": sorted(returned),
+    }
+
+
+def _resolve_call_summary(call_node, imports, module_summaries, current_class=None):
+    """Look up an intra-module function/method summary for a call AST node."""
+    raw = dotted_name(call_node.func) or ""
+    if not raw:
+        return None
+    if raw in module_summaries:
+        return module_summaries[raw]
+    if isinstance(call_node.func, ast.Attribute):
+        owner = dotted_name(call_node.func.value) or ""
+        attr = call_node.func.attr
+        if current_class and owner in {"self", "cls"}:
+            q = f"{current_class}.{attr}"
+            if q in module_summaries:
+                return module_summaries[q]
+    resolved = resolve_callee(raw, imports)
+    if resolved in module_summaries:
+        return module_summaries[resolved]
+    return None
+
+
+def _match_call_arg_index(summary, idx, kw_name):
+    if idx is not None:
+        return idx if 0 <= idx < len(summary["paramNames"]) else None
+    if kw_name is not None and kw_name in summary["paramNames"]:
+        return summary["paramNames"].index(kw_name)
+    return None
+
+
+def _is_non_opaque_builtin_call(call_node, imports):
+    raw = dotted_name(call_node.func) or ""
+    resolved = resolve_callee(raw, imports) if raw else ""
+    if raw in NON_OPAQUE_BUILTINS or resolved in NON_OPAQUE_BUILTINS:
+        return True
+    if is_stdlib_copy_call(call_node, imports):
+        return True
+    attr = call_node.func.attr if isinstance(call_node.func, ast.Attribute) else ""
+    owner = dotted_name(call_node.func.value) if isinstance(call_node.func, ast.Attribute) else ""
+    if is_observability_call(raw, resolved, owner, attr, is_void_expr=False):
+        return True
+    if attr in RETENTION_METHODS:
+        return True
+    return False
+
+
+def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, lines):
+    """Detect name-agnostic pre-loop non-indexed buffer reuse & slot-clobber events inside loops."""
+    df = fn_info.get("dataflow") or {}
+    params = list(df.get("params") or [])
+    pre_loop_collectors = set(df.get("preLoopCollectors") or [])
+    current_class = fn_info.get("className")
+
+    def code_at(ln):
+        return lines[ln - 1].strip() if 1 <= ln <= len(lines) else ""
+
+    # Collect variables defined at loop_depth == 0 (excluding empty collectors and scalar constants)
+    pre_loop_vars = set(params)
+    pre_loop_var_def_line = {p: fn_node.lineno for p in params}
+
+    def collect_pre_loop_defs(stmts):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.For, ast.AsyncFor, ast.While)):
+                continue
+            if isinstance(st, ast.Assign):
+                if not is_empty_collector_expr(st.value) and not is_scalar_const_expr(st.value):
+                    for tgt in st.targets:
+                        if isinstance(tgt, ast.Name) and tgt.id not in pre_loop_collectors:
+                            pre_loop_vars.add(tgt.id)
+                            pre_loop_var_def_line.setdefault(tgt.id, st.lineno)
+            elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                if not is_empty_collector_expr(st.value) and not is_scalar_const_expr(st.value):
+                    if isinstance(st.target, ast.Name) and st.target.id not in pre_loop_collectors:
+                        pre_loop_vars.add(st.target.id)
+                        pre_loop_var_def_line.setdefault(st.target.id, st.lineno)
+            elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                collect_pre_loop_defs(st.body)
+                if hasattr(st, "orelse"):
+                    collect_pre_loop_defs(st.orelse)
+            elif isinstance(st, ast.Try):
+                collect_pre_loop_defs(st.body)
+                for h in st.handlers:
+                    collect_pre_loop_defs(h.body)
+                collect_pre_loop_defs(st.orelse)
+                collect_pre_loop_defs(st.finalbody)
+
+    collect_pre_loop_defs(fn_node.body)
+    if not pre_loop_vars:
+        return []
+
+    events = []
+
+    def inspect_loop(loop_node):
+        direct_mutated = {}       # varName -> { mutLine, mutCode }
+        callee_mutated = {}       # varName -> list of recs
+        opaque_passed = {}        # varName -> list of recs
+        alias_to_root = {}        # localVar -> (rootVar, sourceKind, rec)
+        uncopied_escapes = {}     # rootVar -> list of escape recs
+        copied_escapes = {}       # rootVar -> list of escape recs
+
+        def resolve_non_indexed_root(expr):
+            vn, is_idx = extract_arg_var_info(expr)
+            if not vn or is_idx:
+                return (None, None)
+            if vn in pre_loop_vars:
+                return (vn, None)
+            if vn in alias_to_root:
+                return (alias_to_root[vn][0], vn)
+            return (None, None)
+
+        def inspect_call_for_reuse(call_node, target_var=None):
+            """Classify a call inside a loop for Case 2 (intra-module summary) or Case 3 (opaque)."""
+            if isinstance(call_node, ast.Await):
+                call_node = call_node.value
+            if not isinstance(call_node, ast.Call):
+                return []
+            if _is_non_opaque_builtin_call(call_node, imports):
+                return []
+            raw = dotted_name(call_node.func) or ""
+            resolved = resolve_callee(raw, imports) if raw else ""
+            callee_label = resolved or raw or "<call>"
+            summary = _resolve_call_summary(call_node, imports, module_summaries, current_class=current_class)
+            matched_returns = []
+
+            arg_entries = []
+            for idx, a in enumerate(call_node.args):
+                arg_entries.append((idx, None, a))
+            for kw in call_node.keywords:
+                if kw.arg is not None:
+                    arg_entries.append((None, kw.arg, kw.value))
+
+            for idx, kw_name, a_expr in arg_entries:
+                root_v, alias_v = resolve_non_indexed_root(a_expr)
+                if not root_v:
+                    continue
+                if summary is not None:
+                    pidx = _match_call_arg_index(summary, idx, kw_name)
+                    if pidx is None:
+                        continue
+                    is_mut = pidx in summary["mutatedParamIndices"]
+                    is_ret = pidx in summary["returnedParamIndices"]
+                    if is_mut or is_ret:
+                        rec = {
+                            "varName": root_v,
+                            "callee": callee_label,
+                            "argIndex": pidx,
+                            "kwName": kw_name,
+                            "callLine": call_node.lineno,
+                            "inLoopMutatedArg": is_mut,
+                            "returnsArgAlias": is_ret,
+                        }
+                        if is_mut:
+                            callee_mutated.setdefault(root_v, []).append(rec)
+                        if is_ret:
+                            matched_returns.append(("callee_return", rec))
+                            if target_var:
+                                alias_to_root[target_var] = (root_v, "callee_return", rec)
+                else:
+                    rec = {
+                        "varName": root_v,
+                        "callee": callee_label,
+                        "argIndex": idx,
+                        "kwName": kw_name,
+                        "callLine": call_node.lineno,
+                        "inLoopMutatedArg": False,
+                        "returnsArgAlias": False,
+                    }
+                    opaque_passed.setdefault(root_v, []).append(rec)
+                    matched_returns.append(("opaque_return", rec))
+                    if target_var:
+                        alias_to_root[target_var] = (root_v, "opaque_return", rec)
+            return matched_returns
+
+        def record_escape_expr(expr, line_no, escape_kind):
+            if isinstance(expr, ast.Await):
+                expr = expr.value
+            if is_stdlib_copy_call(expr, imports):
+                # Snapshot copy guards the escape; record under copied_escapes
+                sub_exprs = []
+                if isinstance(expr.func, ast.Attribute):
+                    sub_exprs.append(expr.func.value)
+                sub_exprs.extend(expr.args)
+                for se in sub_exprs:
+                    rv, av = resolve_non_indexed_root(se)
+                    if rv:
+                        copied_escapes.setdefault(rv, []).append({
+                            "aliasVar": av,
+                            "escapeLine": line_no,
+                            "escapeKind": escape_kind,
+                            "escapeCode": code_at(line_no),
+                            "escapeCallCallee": dotted_name(expr.func) or "",
+                        })
+                return
+            if isinstance(expr, ast.Call):
+                # Check inline call whose return value directly escapes (e.g. frames.append(fill(s, buf)))
+                inline_rets = inspect_call_for_reuse(expr, target_var=None)
+                if inline_rets:
+                    for _, rec in inline_rets:
+                        uncopied_escapes.setdefault(rec["varName"], []).append({
+                            "aliasVar": None,
+                            "escapeLine": line_no,
+                            "escapeKind": escape_kind,
+                            "escapeCode": code_at(line_no),
+                            "escapeCallCallee": None,
+                        })
+                    return
+                # Non-stdlib method call on a pre-loop var (e.g. frames.append(buf.clone()))
+                # Record escapeCallCallee so JS analyzer can check external LUT for alloc_copy/sink_copy
+                if isinstance(expr.func, ast.Attribute):
+                    rv, av = resolve_non_indexed_root(expr.func.value)
+                    if rv:
+                        raw_c = dotted_name(expr.func) or ""
+                        res_c = resolve_callee(raw_c, imports) if raw_c else ""
+                        uncopied_escapes.setdefault(rv, []).append({
+                            "aliasVar": av,
+                            "escapeLine": line_no,
+                            "escapeKind": escape_kind,
+                            "escapeCode": code_at(line_no),
+                            "escapeCallCallee": res_c or raw_c or f".{expr.func.attr}",
+                            "escapeCallAttr": expr.func.attr,
+                        })
+                return
+            if isinstance(expr, (ast.Tuple, ast.List)):
+                for elt in expr.elts:
+                    record_escape_expr(elt, line_no, escape_kind)
+                return
+            rv, av = resolve_non_indexed_root(expr)
+            if rv:
+                uncopied_escapes.setdefault(rv, []).append({
+                    "aliasVar": av,
+                    "escapeLine": line_no,
+                    "escapeKind": escape_kind,
+                    "escapeCode": code_at(line_no),
+                    "escapeCallCallee": None,
+                })
+
+        def walk_loop_stmts(stmts):
+            for st in stmts:
+                if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                if isinstance(st, ast.Assign):
+                    target_name = st.targets[0].id if len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) else None
+                    # Direct subscript mutation on a pre-loop var (e.g. buf[:] = src, buf[0] = v)
+                    for tgt in st.targets:
+                        if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                            troot = tgt.value.id
+                            if troot in pre_loop_vars:
+                                direct_mutated.setdefault(troot, {"mutLine": st.lineno, "mutCode": code_at(st.lineno)})
+                            elif troot in alias_to_root:
+                                rv = alias_to_root[troot][0]
+                                direct_mutated.setdefault(rv, {"mutLine": st.lineno, "mutCode": code_at(st.lineno)})
+                        elif isinstance(tgt, ast.Name) and isinstance(st.value, ast.Name):
+                            rv, _ = resolve_non_indexed_root(st.value)
+                            if rv:
+                                alias_to_root[tgt.id] = (rv, "alias", None)
+                        # Retention/external store target (e.g. self.last = buf, saved[i] = buf)
+                        # Exclude slice byte-copies (`buf[:] = src`) so source is not treated as reference-stored
+                        if isinstance(tgt, ast.Attribute) or (isinstance(tgt, ast.Subscript) and not isinstance(tgt.slice, ast.Slice)):
+                            record_escape_expr(st.value, st.lineno, "store")
+                    if isinstance(st.value, ast.Call):
+                        inspect_call_for_reuse(st.value, target_var=target_name)
+                elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                    target_name = st.target.id if isinstance(st.target, ast.Name) else None
+                    if isinstance(st.target, ast.Subscript) and isinstance(st.target.value, ast.Name):
+                        troot = st.target.value.id
+                        if troot in pre_loop_vars:
+                            direct_mutated.setdefault(troot, {"mutLine": st.lineno, "mutCode": code_at(st.lineno)})
+                    elif isinstance(st.target, ast.Name) and isinstance(st.value, ast.Name):
+                        rv, _ = resolve_non_indexed_root(st.value)
+                        if rv:
+                            alias_to_root[st.target.id] = (rv, "alias", None)
+                    if isinstance(st.value, ast.Call):
+                        inspect_call_for_reuse(st.value, target_var=target_name)
+                elif isinstance(st, ast.AugAssign):
+                    if isinstance(st.target, ast.Subscript) and isinstance(st.target.value, ast.Name):
+                        troot = st.target.value.id
+                        if troot in pre_loop_vars:
+                            direct_mutated.setdefault(troot, {"mutLine": st.lineno, "mutCode": code_at(st.lineno)})
+                elif isinstance(st, ast.Expr):
+                    val = st.value.value if isinstance(st.value, ast.Await) else st.value
+                    if isinstance(val, (ast.Yield, ast.YieldFrom)) and val.value is not None:
+                        record_escape_expr(val.value, st.lineno, "yield")
+                    elif isinstance(val, ast.Call):
+                        if is_retention_call_expr(val, pre_loop_collectors) or (
+                            isinstance(val.func, ast.Attribute) and val.func.attr in RETENTION_METHODS
+                        ):
+                            for a in val.args:
+                                record_escape_expr(a, st.lineno, val.func.attr)
+                        else:
+                            inspect_call_for_reuse(val, target_var=None)
+                elif isinstance(st, ast.Return) and st.value is not None:
+                    record_escape_expr(st.value, st.lineno, "return")
+                elif isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                    walk_loop_stmts(st.body)
+                    walk_loop_stmts(st.orelse)
+                elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                    walk_loop_stmts(st.body)
+                    if hasattr(st, "orelse"):
+                        walk_loop_stmts(st.orelse)
+                elif isinstance(st, ast.Try):
+                    walk_loop_stmts(st.body)
+                    for h in st.handlers:
+                        walk_loop_stmts(h.body)
+                    walk_loop_stmts(st.orelse)
+                    walk_loop_stmts(st.finalbody)
+
+        walk_loop_stmts(loop_node.body)
+
+        candidate_vars = set(direct_mutated.keys()) | set(callee_mutated.keys()) | set(opaque_passed.keys())
+        for vn in sorted(candidate_vars):
+            un_list = uncopied_escapes.get(vn, [])
+            cp_list = copied_escapes.get(vn, [])
+            if not un_list and not cp_list:
+                continue
+            copied_on_escape = len(un_list) == 0 and len(cp_list) > 0
+            esc = un_list[0] if un_list else cp_list[0]
+
+            if vn in direct_mutated:
+                dm = direct_mutated[vn]
+                events.append({
+                    "caseKind": "direct_mutation_escape",
+                    "varName": vn,
+                    "aliasVar": esc["aliasVar"],
+                    "callee": None,
+                    "argIndex": None,
+                    "kwName": None,
+                    "callLine": dm["mutLine"],
+                    "mutCode": dm["mutCode"],
+                    "inLoopMutatedArg": True,
+                    "returnsArgAlias": False,
+                    "escapeLine": esc["escapeLine"],
+                    "escapeKind": esc["escapeKind"],
+                    "escapeCode": esc["escapeCode"],
+                    "escapeCallCallee": esc.get("escapeCallCallee"),
+                    "escapeCallAttr": esc.get("escapeCallAttr"),
+                    "copiedOnEscape": copied_on_escape,
+                    "loopLine": loop_node.lineno,
+                })
+            elif vn in callee_mutated:
+                cm = callee_mutated[vn][0]
+                events.append({
+                    "caseKind": "callee_mutation_escape",
+                    "varName": vn,
+                    "aliasVar": esc["aliasVar"],
+                    "callee": cm["callee"],
+                    "argIndex": cm["argIndex"],
+                    "kwName": cm["kwName"],
+                    "callLine": cm["callLine"],
+                    "inLoopMutatedArg": True,
+                    "returnsArgAlias": cm["returnsArgAlias"],
+                    "escapeLine": esc["escapeLine"],
+                    "escapeKind": esc["escapeKind"],
+                    "escapeCode": esc["escapeCode"],
+                    "escapeCallCallee": esc.get("escapeCallCallee"),
+                    "escapeCallAttr": esc.get("escapeCallAttr"),
+                    "copiedOnEscape": copied_on_escape,
+                    "loopLine": loop_node.lineno,
+                })
+            elif vn in opaque_passed:
+                op = opaque_passed[vn][0]
+                events.append({
+                    "caseKind": "opaque_arg_reuse",
+                    "varName": vn,
+                    "aliasVar": esc["aliasVar"],
+                    "callee": op["callee"],
+                    "argIndex": op["argIndex"],
+                    "kwName": op["kwName"],
+                    "callLine": op["callLine"],
+                    "inLoopMutatedArg": False,
+                    "returnsArgAlias": False,
+                    "opaqueLoopArgReuse": {
+                        "varName": vn,
+                        "argIndex": op["argIndex"],
+                        "kwName": op["kwName"],
+                        "callLine": op["callLine"],
+                    },
+                    "escapeLine": esc["escapeLine"],
+                    "escapeKind": esc["escapeKind"],
+                    "escapeCode": esc["escapeCode"],
+                    "escapeCallCallee": esc.get("escapeCallCallee"),
+                    "escapeCallAttr": esc.get("escapeCallAttr"),
+                    "copiedOnEscape": copied_on_escape,
+                    "loopLine": loop_node.lineno,
+                })
+
+    def find_top_loops(stmts):
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(st, (ast.For, ast.AsyncFor, ast.While)):
+                inspect_loop(st)
+            elif isinstance(st, (ast.If, ast.With, ast.AsyncWith)):
+                find_top_loops(st.body)
+                if hasattr(st, "orelse"):
+                    find_top_loops(st.orelse)
+            elif isinstance(st, ast.Try):
+                find_top_loops(st.body)
+                for h in st.handlers:
+                    find_top_loops(h.body)
+                find_top_loops(st.orelse)
+                find_top_loops(st.finalbody)
+
+    find_top_loops(fn_node.body)
+    return events
+
+
 class Scanner(ast.NodeVisitor):
     def __init__(self, lines):
         self.lines = lines
@@ -610,6 +1155,7 @@ class Scanner(ast.NodeVisitor):
         self.wildcard_libs = set()
         self.class_bases_all = set()
         self.functions = []
+        self._func_nodes = []
         self.sites = []
         self.class_stack = []
         self.fn_stack = []
@@ -726,13 +1272,31 @@ class Scanner(ast.NodeVisitor):
             "resolvedDecorators": [d for d in resolved_decs if d],
             "receiverMethods": receiver_methods,
             "dataflow": dataflow,
+            "paramSummary": build_func_param_summary(node, dataflow.get("params", [])),
             "startLine": node.lineno,
             "endLine": getattr(node, "end_lineno", node.lineno),
         }
         self.functions.append(fn_info)
+        self._func_nodes.append((node, fn_info))
         self.fn_stack.append(fn_info)
         self.generic_visit(node)
         self.fn_stack.pop()
+
+    def finalize_module_analysis(self):
+        module_summaries = {}
+        for _, fn_info in self._func_nodes:
+            ps = fn_info.get("paramSummary")
+            if not ps:
+                continue
+            module_summaries[fn_info["qualname"]] = ps
+            if fn_info["name"] not in module_summaries:
+                module_summaries[fn_info["name"]] = ps
+        for fn_node, fn_info in self._func_nodes:
+            df = fn_info.get("dataflow")
+            if df is not None:
+                df["loopBufferEvents"] = analyze_loop_buffer_events(
+                    fn_node, fn_info, module_summaries, self.imports, self.lines
+                )
 
     def visit_FunctionDef(self, node):
         self._visit_func(node, is_async=False)
@@ -1038,6 +1602,7 @@ def main():
         sys.exit(0)
     scanner = Scanner(lines)
     scanner.visit(tree)
+    scanner.finalize_module_analysis()
     print(json.dumps({
         "ok": True,
         "parser": "python-ast",
