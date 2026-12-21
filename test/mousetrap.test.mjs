@@ -25,7 +25,7 @@ import { parseScaleneJson, parseSpeedscopeJson, parseCProfileJson } from '../src
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { buildDomainCeilings, resolveGpuPreset } from '../src/analyzer/roofline.mjs';
 import { parseFunctions, parseVecReport, extractFunctionFacts, scanIncludedStructs } from '../src/analyzer/compiler-facts.mjs';
-import { analyzeRun } from '../src/analyzer/critical-path.mjs';
+import { analyzeRun, diffRuns } from '../src/analyzer/critical-path.mjs';
 import { scanHostCudaSource } from '../src/analyzer/host-cuda-scan.mjs';
 import { classifySubscriptStride, analyzeSourceAffineStrides } from '../src/analyzer/affine-stride.mjs';
 import { formatHostFindingsMarkdown } from '../src/report/markdown.mjs';
@@ -3949,7 +3949,7 @@ try {
     }
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '0.8.1');
+    assert.equal(pkg.version, '0.8.2');
   });
 
   // 51. v0.8.1 Adversarial Audit Fixes + Zero-Probe Runtime Pointer-Stability Violation + Check Gate Exit 1
@@ -4097,14 +4097,205 @@ try {
     assert.equal(cliCheck.status, 1,
       `CLI mousetrap check --profile-cpu must exit 1 on RUNTIME_LOOP_SLOT_CLOBBER; got status=${cliCheck.status}, stdout=${cliCheck.stdout}`);
 
-    // CLI `--help` prints exact `v0.8.1`
+    // CLI `--help` prints exact `v0.8.2`
     const cliHelp = spawnSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), '--help'], {
       cwd: ROOT,
       encoding: 'utf8'
     });
     assert.equal(cliHelp.status, 0);
-    assert.ok(cliHelp.stdout.includes('MouseTrap v0.8.1'),
-      `CLI usage must print exact MouseTrap v0.8.1; got: ${cliHelp.stdout.split('\n')[0]}`);
+    assert.ok(cliHelp.stdout.includes('MouseTrap v0.8.2'),
+      `CLI usage must print exact MouseTrap v0.8.2; got: ${cliHelp.stdout.split('\n')[0]}`);
+  });
+
+  // 52. v0.8.2 Inline Read-Only Fix, Object-Attribute Pointer Rebind, and diffRuns SILENT_FUSION_REGRESSION
+  test('52. v0.8.2 inline read-only fix, attr pointer rebind (stable vs partial vs normal), and SILENT_FUSION_REGRESSION', () => {
+    const py = resolvePythonInterpreter();
+    if (!py) return;
+    const dir = path.join(TMP_BUILD, 'v082_fixes');
+    fs.mkdirSync(dir, { recursive: true });
+
+    // 1. Inline read-only `weights = [1.0, 2.0, 3.0]; outputs.append(compute(x, weights))` -> 0 WARN_OPAQUE_LOOP_BUFFER_REUSE,
+    //    while `buf = bytearray(64); frames.append(ext_fill(s, slot_xyz=buf))` still triggers!
+    const inlinePy = path.join(dir, 'inline_readonly.py');
+    fs.writeFileSync(inlinePy, [
+      'from ext_ops import compute, ext_fill',
+      'def run_readonly_inline(xs):',
+      '    weights = [1.0, 2.0, 3.0]',
+      '    outputs = []',
+      '    for x in xs:',
+      '        outputs.append(compute(x, weights))',
+      '    return outputs',
+      '',
+      'def run_buf_inline(scenes):',
+      '    buf = bytearray(64)',
+      '    frames = []',
+      '    for s in scenes:',
+      '        frames.append(ext_fill(s, slot_xyz=buf))',
+      '    return frames',
+      ''
+    ].join('\n'), 'utf8');
+    const inRes = runAnalysis({ sourcePath: inlinePy, staticOnly: true });
+    assert.equal(
+      inRes.report.opChains.filter(c => c.func === 'run_readonly_inline' && c.staticSafety === 'WARN_OPAQUE_LOOP_BUFFER_REUSE').length,
+      0,
+      `Inline read-only compute(x, weights) must produce 0 WARN_OPAQUE_LOOP_BUFFER_REUSE; got ${JSON.stringify(inRes.report.opChains)}`
+    );
+    assert.ok(
+      inRes.report.opChains.some(c => c.func === 'run_buf_inline' && c.staticSafety === 'WARN_OPAQUE_LOOP_BUFFER_REUSE'),
+      `Inline bytearray ext_fill(s, slot_xyz=buf) must still emit WARN_OPAQUE_LOOP_BUFFER_REUSE; got ${JSON.stringify(inRes.report.opChains)}`
+    );
+
+    // 2A. Persistent-attribute rebind after 2+ stable forward calls -> RUNTIME_PTR_STABILITY_VIOLATION & check exit 1
+    const attrRebindPy = path.join(dir, 'attr_rebind_stable.py');
+    fs.writeFileSync(attrRebindPy, [
+      'class Layer:',
+      '    def __init__(self):',
+      '        self.weight = bytearray(32)',
+      '        self.scale = bytearray(16)',
+      '    def forward(self, x):',
+      '        return self.weight[0] + self.scale[0] + x',
+      '    def update(self, new_bytes):',
+      '        self.scale = bytearray(new_bytes)',
+      '',
+      'def main():',
+      '    layer = Layer()',
+      '    layer.forward(1)',
+      '    layer.forward(2)',
+      '    layer.update(b"1234567890abcdef")',
+      '    return layer.forward(3)',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = main()',
+      ''
+    ].join('\n'), 'utf8');
+    const rbRes = runAnalysis({ sourcePath: attrRebindPy, profileCpu: true });
+    assert.equal(rbRes.report.verdict, 'RUNTIME_PTR_STABILITY_VIOLATION',
+      `Persistent attr rebind after 2+ stable calls must emit RUNTIME_PTR_STABILITY_VIOLATION; got ${rbRes.report.verdict}`);
+    const rbMove = rbRes.report.runtimePtrMoves.find(m => m.kind === 'attr_ptr_rebind_after_stable' && m.attrName === 'scale');
+    assert.ok(rbMove, `Must record kind: attr_ptr_rebind_after_stable on scale; got ${JSON.stringify(rbRes.report.runtimePtrMoves)}`);
+    const chkRb = runCheck({ sourcePath: attrRebindPy, profileCpu: true });
+    assert.equal(chkRb.pass, false);
+    assert.equal(chkRb.exitCode, 1);
+
+    // 2B. In-place attribute copy (`self.scale[:] = new_bytes`) -> 0 violations, check exits 0
+    const attrInplacePy = path.join(dir, 'attr_inplace_ok.py');
+    fs.writeFileSync(attrInplacePy, [
+      'class Layer:',
+      '    def __init__(self):',
+      '        self.weight = bytearray(32)',
+      '        self.scale = bytearray(16)',
+      '    def forward(self, x):',
+      '        return self.weight[0] + self.scale[0] + x',
+      '    def update(self, new_bytes):',
+      '        self.scale[:] = new_bytes',
+      '',
+      'def main():',
+      '    layer = Layer()',
+      '    layer.forward(1)',
+      '    layer.forward(2)',
+      '    layer.update(b"1234567890abcdef")',
+      '    return layer.forward(3)',
+      '',
+      'if __name__ == "__main__":',
+      '    _ = main()',
+      ''
+    ].join('\n'), 'utf8');
+    const chkInplace = runCheck({ sourcePath: attrInplacePy, profileCpu: true });
+    assert.equal(chkInplace.pass, true);
+    assert.equal(chkInplace.exitCode, 0);
+    assert.equal(chkInplace.report.runtimePtrMoves.length, 0);
+    assert.equal(chkInplace.report.runtimeAttrRebindWarnings.length, 0);
+
+    // 2C. Normal per-step stateful output (`self.last_out = bytearray(16)` every step) -> 0 warnings & 0 violations
+    const normalStatePy = path.join(dir, 'normal_stateful.py');
+    fs.writeFileSync(normalStatePy, [
+      'class StepRunner:',
+      '    def __init__(self):',
+      '        self.last_out = bytearray(16)',
+      '    def step(self, i):',
+      '        self.last_out = bytearray(16)',
+      '        self.last_out[0] = i & 0xFF',
+      '        return self.last_out',
+      '',
+      'def main():',
+      '    r = StepRunner()',
+      '    for i in range(4):',
+      '        r.step(i)',
+      '',
+      'if __name__ == "__main__":',
+      '    main()',
+      ''
+    ].join('\n'), 'utf8');
+    const normRes = runAnalysis({ sourcePath: normalStatePy, profileCpu: true });
+    assert.equal(normRes.report.runtimePtrMoves.length, 0,
+      `Normal per-step self.last_out rebind must produce 0 runtimePtrMoves; got ${JSON.stringify(normRes.report.runtimePtrMoves)}`);
+    assert.equal(normRes.report.runtimeAttrRebindWarnings.length, 0,
+      `Normal per-step self.last_out rebind must produce 0 runtimeAttrRebindWarnings; got ${JSON.stringify(normRes.report.runtimeAttrRebindWarnings)}`);
+
+    // 3. Single-call partial sibling rebind (`self.weight[:]` pinned, `self.scale = bytearray(...)` rebounds) -> WARN_ATTR_PTR_REBIND, check exit 0
+    const partialPy = path.join(dir, 'partial_sibling.py');
+    fs.writeFileSync(partialPy, [
+      'class Layer:',
+      '    def __init__(self):',
+      '        self.weight = bytearray(32)',
+      '        self.scale = bytearray(16)',
+      '    def apply_patch(self, w, s):',
+      '        self.weight[:] = w',
+      '        self.scale = bytearray(s)',
+      '',
+      'def main():',
+      '    layer = Layer()',
+      '    layer.apply_patch(b"a" * 32, b"b" * 16)',
+      '',
+      'if __name__ == "__main__":',
+      '    main()',
+      ''
+    ].join('\n'), 'utf8');
+    const partRes = runCheck({ sourcePath: partialPy, profileCpu: true });
+    assert.equal(partRes.pass, true, 'Advisory WARN_ATTR_PTR_REBIND must NOT fail check on single-call scripts');
+    assert.equal(partRes.exitCode, 0);
+    assert.ok(
+      partRes.report.priorities.some(p => p.verdict === 'WARN_ATTR_PTR_REBIND' && p.kind === 'partial_sibling_attr_rebind'),
+      `Single-call partial sibling rebind must emit WARN_ATTR_PTR_REBIND; got ${JSON.stringify(partRes.report.priorities)}`
+    );
+
+    // 4. `diffRuns()` SILENT_FUSION_REGRESSION when GPU kernel launches jump 20 -> 60 (+200%) with 1000 -> 1120 us
+    const baseRun = {
+      id: 'Before',
+      wallUs: 1000,
+      workItems: 1024,
+      stages: [{
+        id: 'decode_step',
+        role: 'Decode',
+        us: 1000,
+        gpuLaunches: 20,
+        diagnosis: { verdict: 'COMPUTE_BOUND' }
+      }],
+      priorities: [{ target: 'decode_step', verdict: 'COMPUTE_BOUND' }]
+    };
+    const headRun = {
+      id: 'After',
+      wallUs: 1120,
+      workItems: 1024,
+      stages: [{
+        id: 'decode_step',
+        role: 'Decode',
+        us: 1120,
+        gpuLaunches: 60,
+        diagnosis: { verdict: 'COMPUTE_BOUND' }
+      }],
+      priorities: [{ target: 'decode_step', verdict: 'COMPUTE_BOUND' }]
+    };
+    const dRes = diffRuns(baseRun, headRun);
+    assert.ok(
+      dRes.regressions.some(r => r.includes('SILENT_FUSION_REGRESSION in decode_step') && r.includes('20 -> 60') && r.includes('+200%')),
+      `diffRuns must detect SILENT_FUSION_REGRESSION; got ${JSON.stringify(dRes.regressions)}`
+    );
+
+    // Guard: confirm 0 method-name whitelists (`reload`/`load`) in mousetrap_probe.py
+    const probeText = fs.readFileSync(path.join(ROOT, 'include', 'mousetrap_probe.py'), 'utf8');
+    assert.equal(/(?:['"`])(?:reload|load_weights|reload_weights)(?:['"`])/.test(probeText), false,
+      'mousetrap_probe.py must contain ZERO hardcoded method names like reload/load_weights');
   });
 
   console.log(`\nSummary: ${passed}/${total} passed.`);

@@ -486,10 +486,30 @@ export function parseCProfileJson(rawJsonOrObj) {
       basename: file ? path.posix.basename(file) : '',
       line: Number(pm.line || 0) || 0,
       callee: String(pm.callee || '<unknown>'),
+      kind: pm.kind ? String(pm.kind) : 'arg_inplace_realloc',
       argPosition: Number(pm.argPosition ?? 0),
       argName: pm.argName ? String(pm.argName) : null,
+      ...(pm.attrName ? { attrName: String(pm.attrName) } : {}),
+      ...(pm.stableHits != null ? { stableHits: Number(pm.stableHits) } : {}),
       entryPtr: pm.entryPtr ? String(pm.entryPtr) : null,
       exitPtr: pm.exitPtr ? String(pm.exitPtr) : null
+    };
+  });
+
+  const runtimeAttrRebindWarnings = (Array.isArray(data.runtimeAttrRebindWarnings) ? data.runtimeAttrRebindWarnings : []).map(rw => {
+    const file = normalizePyFilePath(rw.file || '');
+    return {
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(rw.line || 0) || 0,
+      callee: String(rw.callee || '<unknown>'),
+      kind: rw.kind ? String(rw.kind) : 'partial_sibling_attr_rebind',
+      argPosition: Number(rw.argPosition ?? 0),
+      argName: rw.argName ? String(rw.argName) : null,
+      attrName: rw.attrName ? String(rw.attrName) : null,
+      pinnedSiblings: Array.isArray(rw.pinnedSiblings) ? rw.pinnedSiblings.map(String) : [],
+      entryPtr: rw.entryPtr ? String(rw.entryPtr) : null,
+      exitPtr: rw.exitPtr ? String(rw.exitPtr) : null
     };
   });
 
@@ -508,14 +528,16 @@ export function parseCProfileJson(rawJsonOrObj) {
       tensorLayoutCount: tensorLayouts.length,
       returnAliasCount: returnAliases.length,
       runtimeSlotClobberCount: runtimeSlotClobbers.length,
-      runtimePtrMoveCount: runtimePtrMoves.length
+      runtimePtrMoveCount: runtimePtrMoves.length,
+      runtimeAttrRebindWarningCount: runtimeAttrRebindWarnings.length
     },
     hotLocations,
     topNativeFrames: topNativeFrames.slice(0, 8),
     tensorLayouts,
     returnAliases,
     runtimeSlotClobbers,
-    runtimePtrMoves
+    runtimePtrMoves,
+    runtimeAttrRebindWarnings
   };
 }
 

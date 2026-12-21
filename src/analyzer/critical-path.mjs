@@ -117,6 +117,8 @@ export function analyzeRun({
       pctOfCompute: totalComputeUs > 0 ? +((Number(st.us || 0) / totalComputeUs) * 100).toFixed(1) : 0,
       waitUs: st.waitUs != null ? +Number(st.waitUs).toFixed(2) : null,
       bytesPerIter: st.bytesPerIter != null ? Number(st.bytesPerIter) : null,
+      ...(st.gpuLaunches != null ? { gpuLaunches: Number(st.gpuLaunches) } : {}),
+      ...(st.launchCount != null ? { launchCount: Number(st.launchCount) } : {}),
       channelOut: st.channelOut || null,
       isCriticalThread: isCrit,
       facts,
@@ -177,6 +179,8 @@ export function analyzeRun({
     pass: run.pass !== false,
     warmupIters: run.warmupIters ?? null,
     measureIters: run.measureIters ?? null,
+    ...(run.gpuLaunches != null ? { gpuLaunches: Number(run.gpuLaunches) } : {}),
+    ...(run.launchCount != null ? { launchCount: Number(run.launchCount) } : {}),
     wallUs: +wallUs.toFixed(2),
     fpsCeiling: wallUs > 0 ? Math.round(1e6 / wallUs) : null,
     totalComputeUs,
@@ -208,6 +212,12 @@ export function diffRuns(baseRun, headRun) {
   const improvements = [];
   const stageDiffs = [];
 
+  const baseWi = Number(baseRun.workItems || 0);
+  const headWi = Number(headRun.workItems || 0);
+  const comparableWorkItems = (baseWi === 0 && headWi === 0) ||
+    (baseWi > 0 && headWi > 0 && Math.abs(headWi - baseWi) / Math.max(baseWi, headWi) <= 0.05);
+  let stageFlaggedFusionRegression = false;
+
   for (let i = 0; i < headRun.stages.length; i++) {
     const hs = headRun.stages[i];
     const bs = baseById.get(hs.id) || baseByRole.get(hs.role) || baseRun.stages[i];
@@ -224,6 +234,23 @@ export function diffRuns(baseRun, headRun) {
       improvements.push(`Vectorization unlocked in ${hs.id}: ${vecShift} (${bs.us} -> ${hs.us} us, ${ratio}x)`);
     }
 
+    if (comparableWorkItems) {
+      const baseLaunches = Number(bs.gpuLaunches ?? bs.launchCount ?? 0);
+      const headLaunches = Number(hs.gpuLaunches ?? hs.launchCount ?? 0);
+      if (
+        baseLaunches > 0 &&
+        headLaunches >= baseLaunches * 1.5 &&
+        (headLaunches - baseLaunches) >= 10 &&
+        Number(hs.us || 0) > Number(bs.us || 0) * 1.03
+      ) {
+        const pct = Math.round(((headLaunches - baseLaunches) / baseLaunches) * 100);
+        regressions.push(
+          `SILENT_FUSION_REGRESSION in ${hs.id}: GPU kernel launches increased ${baseLaunches} -> ${headLaunches} (+${pct}%) with ${bs.us} -> ${hs.us} us — check for allocator/view byte-range overlap or fusion-guard bailout.`
+        );
+        stageFlaggedFusionRegression = true;
+      }
+    }
+
     stageDiffs.push({
       role: hs.role,
       baseId: bs.id,
@@ -237,6 +264,22 @@ export function diffRuns(baseRun, headRun) {
       vecShift,
       verdictShift
     });
+  }
+
+  if (comparableWorkItems && !stageFlaggedFusionRegression) {
+    const baseRunLaunches = Number(baseRun.gpuLaunches ?? baseRun.launchCount ?? 0);
+    const headRunLaunches = Number(headRun.gpuLaunches ?? headRun.launchCount ?? 0);
+    if (
+      baseRunLaunches > 0 &&
+      headRunLaunches >= baseRunLaunches * 1.5 &&
+      (headRunLaunches - baseRunLaunches) >= 10 &&
+      Number(headRun.wallUs || 0) > Number(baseRun.wallUs || 0) * 1.03
+    ) {
+      const pct = Math.round(((headRunLaunches - baseRunLaunches) / baseRunLaunches) * 100);
+      regressions.push(
+        `SILENT_FUSION_REGRESSION in ${headRun.id || 'run'}: GPU kernel launches increased ${baseRunLaunches} -> ${headRunLaunches} (+${pct}%) with ${baseRun.wallUs} -> ${headRun.wallUs} us — check for allocator/view byte-range overlap or fusion-guard bailout.`
+      );
+    }
   }
 
   const baseTop = (baseRun.priorities || [])[0];

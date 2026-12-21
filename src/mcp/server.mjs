@@ -11,7 +11,7 @@ import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
 export { runAnalysis, runDiffFiles, runCheck };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let SERVER_VERSION = '0.8.1';
+let SERVER_VERSION = '0.8.2';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
   if (pkg?.version) SERVER_VERSION = pkg.version;

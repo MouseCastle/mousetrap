@@ -689,6 +689,7 @@ export function diagnosePython({
     const returnAliases = Array.isArray(cpuProf.returnAliases) ? cpuProf.returnAliases : [];
     const runtimeSlotClobbers = Array.isArray(cpuProf.runtimeSlotClobbers) ? cpuProf.runtimeSlotClobbers : [];
     const runtimePtrMoves = Array.isArray(cpuProf.runtimePtrMoves) ? cpuProf.runtimePtrMoves : [];
+    const runtimeAttrRebindWarnings = Array.isArray(cpuProf.runtimeAttrRebindWarnings) ? cpuProf.runtimeAttrRebindWarnings : [];
     const aliasByCallee = new Map();
     for (const ra of returnAliases) {
       if (ra.isInPlaceAlias) {
@@ -808,15 +809,19 @@ export function diagnosePython({
       });
     }
 
-    // Emit RUNTIME_PTR_STABILITY_VIOLATION whenever backing storage moves in-place (`entryPtr -> exitPtr`)
+    // Emit RUNTIME_PTR_STABILITY_VIOLATION whenever backing storage moves in-place or persistent attr rebinds (`entryPtr -> exitPtr`)
     for (const pm of runtimePtrMoves) {
       const sameFile = !sourcePath || sameSourceFile(pm.file, pm.basename, sourcePath);
       if (!sameFile) continue;
-      const argLabel = pm.argName ? `\`${pm.argName}\` (arg #${pm.argPosition})` : `arg #${pm.argPosition}`;
+      const isAttrRebind = pm.kind === 'attr_ptr_rebind_after_stable';
+      const argLabel = isAttrRebind
+        ? `persistent attribute \`${pm.argName}\` (stable for ${pm.stableHits ?? 2}+ calls)`
+        : (pm.argName ? `\`${pm.argName}\` (arg #${pm.argPosition})` : `arg #${pm.argPosition}`);
       priorities.push({
         verdict: 'RUNTIME_PTR_STABILITY_VIOLATION',
         severity: 'high',
         safetyBlock: 'BLOCK',
+        kind: pm.kind || 'arg_inplace_realloc',
         confidence: 'profiler-confirmed',
         source: cpuProf.profiler,
         dataflowRole: 'compute-spine',
@@ -827,10 +832,44 @@ export function diagnosePython({
         wallSharePct: null,
         argPosition: pm.argPosition,
         argName: pm.argName,
+        ...(pm.attrName ? { attrName: pm.attrName } : {}),
+        ...(pm.stableHits != null ? { stableHits: pm.stableHits } : {}),
         entryPtr: pm.entryPtr,
         exitPtr: pm.exitPtr,
-        evidence: `Zero-probe runtime sniffer detected backing-storage relocation inside \`${pm.callee}\` on ${argLabel}: physical address moved in-place (${pm.entryPtr} -> ${pm.exitPtr}), invalidating any captured CUDA Graph or borrowed zero-copy view.`,
-        action: 'Pre-allocate fixed-capacity buffers outside the hot path (never `.resize_()`/`.extend()` backing storage in-place during steady-state or CUDA Graph replay), or re-capture/re-bind views after reallocation.'
+        evidence: isAttrRebind
+          ? `Zero-probe runtime sniffer detected persistent-attribute pointer rebind inside \`${pm.callee}\` on ${argLabel}: backing address moved (${pm.entryPtr} -> ${pm.exitPtr}), invalidating captured CUDA Graphs or borrowed zero-copy views.`
+          : `Zero-probe runtime sniffer detected backing-storage relocation inside \`${pm.callee}\` on ${argLabel}: physical address moved in-place (${pm.entryPtr} -> ${pm.exitPtr}), invalidating any captured CUDA Graph or borrowed zero-copy view.`,
+        action: isAttrRebind
+          ? `Copy data in-place into the existing buffer (\`${pm.argName}[:] = ...\` / \`.copy_(...)\`) instead of rebinding \`${pm.argName}\` to a newly allocated buffer, or re-capture/re-bind downstream views.`
+          : 'Pre-allocate fixed-capacity buffers outside the hot path (never `.resize_()`/`.extend()` backing storage in-place during steady-state or CUDA Graph replay), or re-capture/re-bind views after reallocation.'
+      });
+    }
+
+    // Emit advisory WARN_ATTR_PTR_REBIND when a single call rebinds one buffer attribute while sibling buffer(s) stay pinned
+    for (const rw of runtimeAttrRebindWarnings) {
+      const sameFile = !sourcePath || sameSourceFile(rw.file, rw.basename, sourcePath);
+      if (!sameFile) continue;
+      const sibNote = rw.pinnedSiblings?.length ? ` while sibling buffer(s) [${rw.pinnedSiblings.join(', ')}] remained pinned` : '';
+      priorities.push({
+        verdict: 'WARN_ATTR_PTR_REBIND',
+        severity: 'medium',
+        kind: rw.kind || 'partial_sibling_attr_rebind',
+        confidence: 'profiler-confirmed',
+        source: cpuProf.profiler,
+        dataflowRole: 'compute-spine',
+        target: `${rw.basename || path.basename(sourcePath || 'source.py')}:${rw.line} (${rw.callee})`,
+        file: rw.file,
+        line: rw.line,
+        func: rw.callee,
+        wallSharePct: null,
+        argPosition: rw.argPosition,
+        argName: rw.argName,
+        attrName: rw.attrName,
+        pinnedSiblings: rw.pinnedSiblings,
+        entryPtr: rw.entryPtr,
+        exitPtr: rw.exitPtr,
+        evidence: `Zero-probe runtime sniffer detected partial sibling attribute rebind inside \`${rw.callee}\`: \`${rw.argName}\` moved (${rw.entryPtr} -> ${rw.exitPtr})${sibNote}.`,
+        action: `Verify whether \`${rw.argName}\` should be updated in-place (\`${rw.argName}[:] = ...\` / \`.copy_(...)\`) to preserve pointer stability alongside pinned sibling buffers.`
       });
     }
 
@@ -948,7 +987,9 @@ export function diagnosePython({
   }
   if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {
     const layoutIdx = priorities.findIndex(p =>
-      p.verdict === 'PY_RUNTIME_NON_CONTIGUOUS_VIEW' || p.verdict === 'PY_TENSORCORE_MISALIGNED_SHAPE'
+      p.verdict === 'PY_RUNTIME_NON_CONTIGUOUS_VIEW' ||
+      p.verdict === 'PY_TENSORCORE_MISALIGNED_SHAPE' ||
+      p.verdict === 'WARN_ATTR_PTR_REBIND'
     );
     if (layoutIdx > 0) {
       const [layoutItem] = priorities.splice(layoutIdx, 1);
@@ -1038,6 +1079,7 @@ export function diagnosePython({
     returnAliases: cpuProf?.returnAliases || [],
     runtimeSlotClobbers: cpuProf?.runtimeSlotClobbers || [],
     runtimePtrMoves: cpuProf?.runtimePtrMoves || [],
+    runtimeAttrRebindWarnings: cpuProf?.runtimeAttrRebindWarnings || [],
     uncertainty
   };
 }

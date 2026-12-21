@@ -408,7 +408,9 @@ class _TensorLayoutSniffer:
         self._records: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
         self._return_aliases: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {}
         self._slot_clobbers: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
-        self._ptr_moves: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {}
+        self._ptr_moves: Dict[Tuple[str, int, str, Any], Dict[str, Any]] = {}
+        self._attr_rebind_warnings: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+        self._attr_stability: Dict[Tuple[int, str], Dict[str, int]] = {}
         self._callsite_ret_ptrs: Dict[Tuple[str, int, str], Dict[int, int]] = {}
         self._ptr_to_alias_callees: Dict[int, set] = {}
         self._probe_file = os.path.normcase(os.path.abspath(__file__))
@@ -758,13 +760,51 @@ class _TensorLayoutSniffer:
                                 prev["innerStride"] = meta["innerStride"]
                             prev["samples"] = int(prev.get("samples", 1)) + 1
 
-        # 2. Capture entry argument buffer pointers for return-to-arg aliasing & pointer-stability checks (calls #1-#6)
+        # 2. Capture entry argument buffer pointers AND object-attribute buffer pointers (calls #1-#6)
         arg_ptrs: List[Tuple[int, str, int, int, Any]] = []
+        owner_attr_snaps: List[Tuple[int, str, int, Any, Dict[str, Tuple[int, int, int]]]] = []
+        seen_owner_ids = set()
+
+        def _snapshot_owner_attrs(arg_pos: int, arg_label: str, obj: Any) -> None:
+            if obj is None or isinstance(
+                obj,
+                (int, float, bool, str, bytes, bytearray, memoryview, list, dict, tuple, set,
+                 types.FunctionType, types.MethodType, types.ModuleType, type),
+            ):
+                return
+            oid = id(obj)
+            if oid in seen_owner_ids:
+                return
+            try:
+                odict = getattr(obj, "__dict__", None)
+            except Exception:
+                return
+            if not isinstance(odict, dict) or not odict:
+                return
+            seen_owner_ids.add(oid)
+            snap: Dict[str, Tuple[int, int, int]] = {}
+            for ak, av in list(odict.items())[:24]:
+                if not isinstance(ak, str) or ak.startswith("__"):
+                    continue
+                try:
+                    aptr = self._extract_data_ptr(av)
+                except Exception:
+                    aptr = 0
+                if aptr > 0:
+                    with self._lock:
+                        st = self._attr_stability.get((oid, ak))
+                        pre_hits = st["stableHits"] if (st is not None and st["lastPtr"] == aptr) else 0
+                    snap[ak] = (id(av), aptr, pre_hits)
+            if snap:
+                owner_attr_snaps.append((arg_pos, arg_label, oid, obj, snap))
+
         try:
             n_params = int(getattr(code, "co_argcount", 0)) + int(getattr(code, "co_kwonlyargcount", 0))
             varnames = getattr(code, "co_varnames", ()) or ()
             param_names = list(varnames[:n_params])
             offset = 1 if (param_names and param_names[0] in ("self", "cls")) else 0
+            if offset == 1 and param_names[0] in f_locals:
+                _snapshot_owner_attrs(-1, param_names[0], f_locals[param_names[0]])
             for raw_idx, pname in enumerate(param_names[offset:]):
                 if pname in f_locals:
                     arg_val = f_locals[pname]
@@ -774,6 +814,8 @@ class _TensorLayoutSniffer:
                         ptr = 0
                     if ptr > 0:
                         arg_ptrs.append((raw_idx, pname, id(arg_val), ptr, arg_val))
+                    else:
+                        _snapshot_owner_attrs(raw_idx, pname, arg_val)
             # Also inspect *args / **kwargs if present
             flags = int(getattr(code, "co_flags", 0))
             extra_idx = n_params
@@ -790,6 +832,8 @@ class _TensorLayoutSniffer:
                             ptr = 0
                         if ptr > 0:
                             arg_ptrs.append((base_pos + i, f"*{va_name}[{i}]", id(elem), ptr, elem))
+                        else:
+                            _snapshot_owner_attrs(base_pos + i, f"*{va_name}[{i}]", elem)
             if flags & 0x08 and extra_idx < len(varnames):
                 kw_name = varnames[extra_idx]
                 kw_val = f_locals.get(kw_name)
@@ -802,8 +846,11 @@ class _TensorLayoutSniffer:
                             ptr = 0
                         if ptr > 0:
                             arg_ptrs.append((base_pos + i, str(k), id(elem), ptr, elem))
+                        else:
+                            _snapshot_owner_attrs(base_pos + i, str(k), elem)
         except Exception:
             arg_ptrs = []
+            owner_attr_snaps = []
 
         pm = self._pending_map()
         if len(pm) < 128:
@@ -812,6 +859,7 @@ class _TensorLayoutSniffer:
                 "line": lineno,
                 "func": funcname,
                 "arg_ptrs": arg_ptrs,
+                "owner_attr_snaps": owner_attr_snaps,
             }
         return True
 
@@ -888,11 +936,79 @@ class _TensorLayoutSniffer:
                             "file": fn_str,
                             "line": lineno,
                             "callee": funcname,
+                            "kind": "arg_inplace_realloc",
                             "argPosition": pos_idx,
                             "argName": param_name,
                             "entryPtr": hex(entry_ptr),
                             "exitPtr": hex(exit_ptr),
                         }
+
+        # 1B. Object-Attribute Pointer Rebind check (`self.<attr>` / `obj.<attr>`)
+        for arg_pos, arg_label, oid, owner_obj, entry_snap in entry.get("owner_attr_snaps") or ():
+            try:
+                exit_dict = getattr(owner_obj, "__dict__", None)
+            except Exception:
+                exit_dict = None
+            if not isinstance(exit_dict, dict):
+                continue
+            pinned_siblings: List[str] = []
+            changed_attrs: List[Tuple[str, int, int, int]] = []
+            for ak, (_entry_vid, entry_ptr, pre_hits) in entry_snap.items():
+                if ak not in exit_dict:
+                    continue
+                try:
+                    exit_ptr = self._extract_data_ptr(exit_dict[ak])
+                except Exception:
+                    exit_ptr = 0
+                if exit_ptr <= 0:
+                    continue
+                if exit_ptr == entry_ptr:
+                    pinned_siblings.append(ak)
+                    with self._lock:
+                        prev_st = self._attr_stability.get((oid, ak))
+                        if prev_st is not None and prev_st["lastPtr"] == entry_ptr:
+                            prev_st["stableHits"] += 1
+                        else:
+                            self._attr_stability[(oid, ak)] = {"lastPtr": entry_ptr, "stableHits": 1}
+                else:
+                    changed_attrs.append((ak, entry_ptr, exit_ptr, pre_hits))
+                    with self._lock:
+                        self._attr_stability[(oid, ak)] = {"lastPtr": exit_ptr, "stableHits": 0}
+
+            for ak, entry_ptr, exit_ptr, pre_hits in changed_attrs:
+                attr_full = f"{arg_label}.{ak}"
+                if pre_hits >= 2:
+                    with self._lock:
+                        mkey = (fn_str, lineno, funcname, attr_full)
+                        if mkey not in self._ptr_moves:
+                            self._ptr_moves[mkey] = {
+                                "file": fn_str,
+                                "line": lineno,
+                                "callee": funcname,
+                                "kind": "attr_ptr_rebind_after_stable",
+                                "argPosition": arg_pos,
+                                "argName": attr_full,
+                                "attrName": ak,
+                                "stableHits": pre_hits,
+                                "entryPtr": hex(entry_ptr),
+                                "exitPtr": hex(exit_ptr),
+                            }
+                elif pinned_siblings:
+                    with self._lock:
+                        wkey = (fn_str, lineno, funcname, attr_full)
+                        if wkey not in self._attr_rebind_warnings:
+                            self._attr_rebind_warnings[wkey] = {
+                                "file": fn_str,
+                                "line": lineno,
+                                "callee": funcname,
+                                "kind": "partial_sibling_attr_rebind",
+                                "argPosition": arg_pos,
+                                "argName": attr_full,
+                                "attrName": ak,
+                                "pinnedSiblings": sorted(pinned_siblings)[:6],
+                                "entryPtr": hex(entry_ptr),
+                                "exitPtr": hex(exit_ptr),
+                            }
 
         # 2. Return-to-Arg Address Aliasing (`ret_ptr == arg_ptr`)
         try:
@@ -965,7 +1081,13 @@ class _TensorLayoutSniffer:
     def ptr_moves(self) -> List[Dict[str, Any]]:
         with self._lock:
             items = list(self._ptr_moves.values())
-        items.sort(key=lambda r: (r["file"], r["line"], r["callee"], r["argPosition"]))
+        items.sort(key=lambda r: (r["file"], r["line"], r["callee"], str(r.get("argName") or r.get("argPosition"))))
+        return items
+
+    def attr_rebind_warnings(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._attr_rebind_warnings.values())
+        items.sort(key=lambda r: (r["file"], r["line"], r["callee"], str(r.get("argName") or "")))
         return items
 
 
@@ -1210,6 +1332,7 @@ class _PerThreadProfileRecorder:
             "returnAliases": self._sniffer.return_aliases() if self._sniffer is not None else [],
             "runtimeSlotClobbers": self._sniffer.slot_clobbers() if self._sniffer is not None else [],
             "runtimePtrMoves": self._sniffer.ptr_moves() if self._sniffer is not None else [],
+            "runtimeAttrRebindWarnings": self._sniffer.attr_rebind_warnings() if self._sniffer is not None else [],
         }
 
 
@@ -1376,6 +1499,7 @@ def cprofile_capture(
             payload["returnAliases"] = sniffer.return_aliases()
             payload["runtimeSlotClobbers"] = sniffer.slot_clobbers()
             payload["runtimePtrMoves"] = sniffer.ptr_moves()
+            payload["runtimeAttrRebindWarnings"] = sniffer.attr_rebind_warnings()
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

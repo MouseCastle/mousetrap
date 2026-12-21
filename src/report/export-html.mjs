@@ -25,7 +25,8 @@ function badgeClass(verdict) {
     case 'PY_LAUNCH_OVERHEAD':
     case 'PY_PAGEABLE_OR_HIDDEN_COPY':
     case 'PY_CPU_STARVATION':
-    case 'PY_INTERPRETER_LOOP_BOUND': return 'b-high';
+    case 'PY_INTERPRETER_LOOP_BOUND':
+    case 'WARN_ATTR_PTR_REBIND': return 'b-high';
     case 'SYNC_OVERHEAD':
     case 'COMPUTE_BOUND':
     case 'PY_NATIVE_KERNEL_HANDOFF':

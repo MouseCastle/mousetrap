@@ -1001,6 +1001,8 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                     for _, rec in inline_rets:
                         uncopied_escapes.setdefault(rec["varName"], []).append({
                             "aliasVar": None,
+                            "isDirectVar": False,
+                            "isInlineCallReturn": True,
                             "escapeLine": line_no,
                             "escapeKind": escape_kind,
                             "escapeCode": code_at(line_no),
@@ -1016,6 +1018,8 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                         res_c = resolve_callee(raw_c, imports) if raw_c else ""
                         uncopied_escapes.setdefault(rv, []).append({
                             "aliasVar": av,
+                            "isDirectVar": False,
+                            "isInlineCallReturn": True,
                             "escapeLine": line_no,
                             "escapeKind": escape_kind,
                             "escapeCode": code_at(line_no),
@@ -1031,6 +1035,8 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
             if rv:
                 uncopied_escapes.setdefault(rv, []).append({
                     "aliasVar": av,
+                    "isDirectVar": av is None,
+                    "isInlineCallReturn": False,
                     "escapeLine": line_no,
                     "escapeKind": escape_kind,
                     "escapeCode": code_at(line_no),
@@ -1164,7 +1170,7 @@ def analyze_loop_buffer_events(fn_node, fn_info, module_summaries, imports, line
                 loop_end_line = getattr(loop_node, "end_lineno", loop_node.lineno)
                 v_read_lines = (var_uses.get(vn) or {}).get("readLines") or []
                 live_out_after_loop = any(ln > loop_end_line for ln in v_read_lines)
-                self_escapes_in_loop = any(e.get("aliasVar") is None for e in un_list)
+                self_escapes_in_loop = any(e.get("isDirectVar") for e in un_list)
                 has_copy_guard = len(cp_list) > 0
                 is_mutable_buf = vn in pre_loop_mutable_buf_vars
                 init_callee = pre_loop_init_callee.get(vn)
