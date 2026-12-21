@@ -1,7 +1,7 @@
 """
 mousetrap_probe.py — Zero-Dependency, Cross-Platform (Windows/Linux/macOS) Python Stage Probe
 Emits the exact `===MOUSETRAP_METRICS_BEGIN===` JSON schema consumed by `mousetrap` and `mousetrap diff`,
-plus an optional `torch.profiler` Kineto trace helper (`kineto_capture`).
+plus an optional Kineto trace helper (`kineto_capture`) and zero-probe CPU/layout/alias profiler.
 
 Usage:
     import mousetrap_probe as mt
@@ -25,8 +25,10 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import copy
+import ctypes
 import hashlib
 import json
 import math
@@ -267,17 +269,40 @@ def reset_session() -> None:
 
 
 @contextlib.contextmanager
-def kineto_capture(trace_path: str, with_stack: bool = True, profile_memory: bool = True):
+def kineto_capture(
+    trace_path: str,
+    with_stack: bool = True,
+    profile_memory: bool = True,
+    profiler_mod: Any = None,
+):
     """
-    Optional PyTorch Kineto trace helper (requires `torch` only when invoked).
+    Optional Kineto Chrome-trace helper (zero hardcoded framework imports).
+    Uses `profiler_mod` if passed, or discovers an already-loaded module exposing
+    `.profiler.profile` and `.profiler.ProfilerActivity` in `sys.modules`.
     Exports Chrome Trace JSON ready for: `node src/cli.mjs analyze model.py --kineto <trace_path>`.
     """
-    import torch  # noqa: PLC0415
+    prof_api = profiler_mod
+    cuda_mod = None
+    if prof_api is None:
+        for mod in list(sys.modules.values()):
+            if mod is None:
+                continue
+            cand = getattr(mod, "profiler", None)
+            if cand is not None and callable(getattr(cand, "profile", None)) and hasattr(cand, "ProfilerActivity"):
+                prof_api = cand
+                cuda_mod = getattr(mod, "cuda", None)
+                break
+    if prof_api is None:
+        raise RuntimeError(
+            "kineto_capture requires an active profiler module exposing `.profiler.profile` "
+            "(import your ML framework first or pass `profiler_mod=...`)."
+        )
 
-    activities = [torch.profiler.ProfilerActivity.CPU]
-    if torch.cuda.is_available():
-        activities.append(torch.profiler.ProfilerActivity.CUDA)
-    with torch.profiler.profile(
+    activities = [prof_api.ProfilerActivity.CPU]
+    if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+        if hasattr(prof_api.ProfilerActivity, "CUDA"):
+            activities.append(prof_api.ProfilerActivity.CUDA)
+    with prof_api.profile(
         activities=activities,
         with_stack=with_stack,
         profile_memory=profile_memory,
@@ -354,20 +379,37 @@ class _ThreadStackState:
         self.in_cb: bool = False
 
 
+class _PyBufferHead(ctypes.Structure):
+    """ABI-safe head of CPython `Py_buffer` (`void *buf` is always field 0)."""
+    _fields_ = [
+        ("buf", ctypes.c_void_p),
+        ("_pad", ctypes.c_char * 128),
+    ]
+
+
 class _TensorLayoutSniffer:
     """
-    Zero-touch 1-shot runtime tensor/ndarray layout sniffer (zero third-party imports).
-    Inspects `frame.f_locals` ONLY on calls #1 and #2 per user code object (capped at 64
-    unique user functions), then fast-skips so hot-loop runtime overhead stays ~0%.
+    Zero-touch runtime tensor/ndarray layout, pointer-alias & slot-clobber sniffer
+    (strictly zero third-party imports or names; uses only Buffer Protocol, `__array_interface__`,
+    `memoryview`, and duck-typed `.data_ptr()` / `.stride()`).
+    Inspects layout metadata on calls #1-#2 and return-to-arg pointer aliasing / container
+    slot collisions on calls #1-#6 per user code object (max 64 unique user functions),
+    then fast-skips so hot-loop runtime overhead stays ~0%.
     Never copies, syncs, or calls `.item()` / `.cpu()` on GPU tensors.
     """
 
     def __init__(self, target_files: Optional[Iterable[str]] = None, max_funcs: int = 64) -> None:
         self._max_funcs = max_funcs
+        self._max_calls_per_code = 6
         self._seen_counts: Dict[Any, int] = {}
         self._allowed_cache: Dict[Any, bool] = {}
         self._lock = threading.Lock()
+        self._tls = threading.local()
         self._records: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+        self._return_aliases: Dict[Tuple[str, int, str, int], Dict[str, Any]] = {}
+        self._slot_clobbers: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
+        self._callsite_ret_ptrs: Dict[Tuple[str, int, str], Dict[int, int]] = {}
+        self._ptr_to_alias_callees: Dict[int, set] = {}
         self._probe_file = os.path.normcase(os.path.abspath(__file__))
         self._target_files = set()
         self._target_dirs = set()
@@ -378,6 +420,17 @@ class _TensorLayoutSniffer:
                 norm = os.path.normcase(os.path.abspath(str(tf)))
                 self._target_files.add(norm)
                 self._target_dirs.add(os.path.dirname(norm))
+
+    def _pending_map(self) -> Dict[int, Dict[str, Any]]:
+        pm = getattr(self._tls, "pending", None)
+        if pm is None:
+            pm = {}
+            self._tls.pending = pm
+        return pm
+
+    def has_pending(self) -> bool:
+        pm = getattr(self._tls, "pending", None)
+        return bool(pm)
 
     def _is_user_code(self, code: Any) -> bool:
         cached = self._allowed_cache.get(code)
@@ -406,11 +459,63 @@ class _TensorLayoutSniffer:
 
     def should_inspect(self, code: Any) -> bool:
         cnt = self._seen_counts.get(code, 0)
-        if cnt >= 2:
+        if cnt >= self._max_calls_per_code:
             return False
         if cnt == 0 and len(self._seen_counts) >= self._max_funcs:
             return False
         return self._is_user_code(code)
+
+    @staticmethod
+    def _extract_data_ptr(v: Any) -> int:
+        """Extract raw physical buffer/data address with zero copy and zero third-party imports."""
+        if v is None or isinstance(v, (int, float, bool, str, bytes, list, dict, tuple, set, types.FunctionType, types.MethodType, types.ModuleType)):
+            return 0
+        # 1. Duck-typed tensor `.data_ptr()` (never syncs or copies)
+        try:
+            dp = getattr(v, "data_ptr", None)
+            if callable(dp):
+                ptr = int(dp())
+                return ptr if ptr > 0 else 0
+        except Exception:
+            pass
+        # 2. Array interface `__array_interface__['data'][0]`
+        try:
+            iface = getattr(v, "__array_interface__", None)
+            if isinstance(iface, dict):
+                data_field = iface.get("data")
+                if isinstance(data_field, tuple) and data_field:
+                    ptr = int(data_field[0])
+                    return ptr if ptr > 0 else 0
+        except Exception:
+            pass
+        # 3. Python PEP 3118 Buffer Protocol (`bytearray`, `memoryview`, `array.array`, `mmap`, etc.)
+        mv = None
+        try:
+            mv = v if isinstance(v, memoryview) else memoryview(v)
+        except Exception:
+            return 0
+        try:
+            if mv.nbytes <= 0:
+                return 0
+            if not mv.readonly:
+                return int(ctypes.addressof(ctypes.c_char.from_buffer(mv)))
+            # Read-only buffer: read `Py_buffer.buf` directly without copying
+            pbuf = _PyBufferHead()
+            rc = ctypes.pythonapi.PyObject_GetBuffer(ctypes.py_object(mv), ctypes.byref(pbuf), 0)
+            if rc == 0:
+                try:
+                    return int(pbuf.buf or 0)
+                finally:
+                    ctypes.pythonapi.PyBuffer_Release(ctypes.byref(pbuf))
+        except Exception:
+            return 0
+        finally:
+            if mv is not None and mv is not v:
+                try:
+                    mv.release()
+                except Exception:
+                    pass
+        return 0
 
     @staticmethod
     def _c_contiguous_strides(shape: List[int]) -> List[int]:
@@ -514,8 +619,15 @@ class _TensorLayoutSniffer:
                     elem_strides = [int(s) // div for s in raw_st]
             elif has_strides_attr:
                 raw_st = [int(s) for s in v.strides]
-                mod_name = getattr(type(v), "__module__", "") or ""
-                if mod_name.startswith(("numpy", "cupy")) or isinstance(v, memoryview):
+                is_buf_proto = isinstance(v, memoryview)
+                if not is_buf_proto:
+                    try:
+                        _mv = memoryview(v)
+                        _mv.release()
+                        is_buf_proto = True
+                    except Exception:
+                        is_buf_proto = False
+                if is_buf_proto:
                     div = itemsize if itemsize > 0 else 1
                     elem_strides = [s // div for s in raw_st]
                 else:
@@ -591,63 +703,237 @@ class _TensorLayoutSniffer:
             "dtype": dtype_str,
         }
 
-    def sniff_frame(self, code: Any, frame: Any) -> None:
+    def sniff_frame(self, code: Any, frame: Any) -> bool:
+        """Inspect frame entry (layout on calls #1-#2, arg pointers on calls #1-#6). Returns True if return hook needed."""
         if not self.should_inspect(code):
-            return
+            return False
         cnt = self._seen_counts.get(code, 0) + 1
         self._seen_counts[code] = cnt
         try:
             f_locals = frame.f_locals
         except Exception:
-            return
-        if not f_locals:
-            return
+            return False
+        if f_locals is None:
+            return False
 
         fn_str = str(getattr(code, "co_filename", "") or "")
         lineno = int(getattr(code, "co_firstlineno", 0) or 0)
         funcname = str(getattr(code, "co_name", "<unknown>") or "<unknown>")
 
-        found_items = []
-        for arg_name, val in list(f_locals.items())[:16]:
-            if arg_name.startswith("__"):
-                continue
-            try:
-                meta = self._extract_layout(val)
-            except Exception:
-                continue
-            if meta is not None:
-                found_items.append((arg_name, meta))
+        # 1. Tensor/ndarray layout sniffing (calls #1-#2 only)
+        if cnt <= 2 and f_locals:
+            found_items = []
+            for arg_name, val in list(f_locals.items())[:16]:
+                if arg_name.startswith("__"):
+                    continue
+                try:
+                    meta = self._extract_layout(val)
+                except Exception:
+                    continue
+                if meta is not None:
+                    found_items.append((arg_name, meta))
 
-        if not found_items:
+            if found_items:
+                with self._lock:
+                    for arg_name, meta in found_items:
+                        rec_key = (fn_str, lineno, funcname, arg_name)
+                        prev = self._records.get(rec_key)
+                        if prev is None:
+                            self._records[rec_key] = {
+                                "file": fn_str,
+                                "line": lineno,
+                                "func": funcname,
+                                "argName": arg_name,
+                                **meta,
+                                "dynamic_shape": False,
+                                "samples": 1,
+                            }
+                        else:
+                            if prev["shape"] != meta["shape"] or prev["strides"] != meta["strides"]:
+                                prev["dynamic_shape"] = True
+                            if not meta["is_contiguous"] and prev["is_contiguous"]:
+                                prev["is_contiguous"] = False
+                                prev["strides"] = meta["strides"]
+                                prev["innerStride"] = meta["innerStride"]
+                            prev["samples"] = int(prev.get("samples", 1)) + 1
+
+        # 2. Capture entry argument buffer pointers for return-to-arg aliasing (calls #1-#6)
+        arg_ptrs: List[Tuple[int, str, int]] = []
+        try:
+            n_params = int(getattr(code, "co_argcount", 0)) + int(getattr(code, "co_kwonlyargcount", 0))
+            varnames = getattr(code, "co_varnames", ()) or ()
+            param_names = list(varnames[:n_params])
+            offset = 1 if (param_names and param_names[0] in ("self", "cls")) else 0
+            for raw_idx, pname in enumerate(param_names[offset:]):
+                if pname in f_locals:
+                    try:
+                        ptr = self._extract_data_ptr(f_locals[pname])
+                    except Exception:
+                        ptr = 0
+                    if ptr > 0:
+                        arg_ptrs.append((raw_idx, pname, ptr))
+            # Also inspect *args / **kwargs if present
+            flags = int(getattr(code, "co_flags", 0))
+            extra_idx = n_params
+            if flags & 0x04 and extra_idx < len(varnames):
+                va_name = varnames[extra_idx]
+                extra_idx += 1
+                va_val = f_locals.get(va_name)
+                if isinstance(va_val, tuple):
+                    base_pos = max(0, n_params - offset)
+                    for i, elem in enumerate(va_val[:8]):
+                        try:
+                            ptr = self._extract_data_ptr(elem)
+                        except Exception:
+                            ptr = 0
+                        if ptr > 0:
+                            arg_ptrs.append((base_pos + i, f"*{va_name}[{i}]", ptr))
+            if flags & 0x08 and extra_idx < len(varnames):
+                kw_name = varnames[extra_idx]
+                kw_val = f_locals.get(kw_name)
+                if isinstance(kw_val, dict):
+                    base_pos = max(0, n_params - offset)
+                    for i, (k, elem) in enumerate(list(kw_val.items())[:8]):
+                        try:
+                            ptr = self._extract_data_ptr(elem)
+                        except Exception:
+                            ptr = 0
+                        if ptr > 0:
+                            arg_ptrs.append((base_pos + i, str(k), ptr))
+        except Exception:
+            arg_ptrs = []
+
+        pm = self._pending_map()
+        if len(pm) < 128:
+            pm[id(frame)] = {
+                "file": fn_str,
+                "line": lineno,
+                "func": funcname,
+                "arg_ptrs": arg_ptrs,
+            }
+        return True
+
+    def _check_container_collisions(
+        self,
+        fn_str: str,
+        lineno: int,
+        funcname: str,
+        container_name: str,
+        seq: Any,
+    ) -> None:
+        try:
+            n = len(seq)
+        except Exception:
             return
+        if n < 2:
+            return
+        seen_ptr_idx: Dict[int, int] = {}
+        limit = min(n, 32)
+        for idx in range(limit):
+            try:
+                elem = seq[idx]
+            except Exception:
+                break
+            try:
+                ptr = self._extract_data_ptr(elem)
+            except Exception:
+                ptr = 0
+            if ptr <= 0:
+                continue
+            prev_idx = seen_ptr_idx.get(ptr)
+            if prev_idx is not None:
+                with self._lock:
+                    callees = sorted(self._ptr_to_alias_callees.get(ptr, set()))
+                    ckey = (fn_str, lineno, funcname, container_name)
+                    if ckey not in self._slot_clobbers:
+                        self._slot_clobbers[ckey] = {
+                            "file": fn_str,
+                            "line": lineno,
+                            "func": funcname,
+                            "container": container_name,
+                            "dataPtr": hex(ptr),
+                            "collidingIndices": [prev_idx, idx],
+                            "sampledLen": n,
+                            "repeatedReturnCallees": callees,
+                        }
+                    elif callees:
+                        existing = set(self._slot_clobbers[ckey].get("repeatedReturnCallees") or [])
+                        existing.update(callees)
+                        self._slot_clobbers[ckey]["repeatedReturnCallees"] = sorted(existing)
+                return
+            seen_ptr_idx[ptr] = idx
 
-        with self._lock:
-            for arg_name, meta in found_items:
-                rec_key = (fn_str, lineno, funcname, arg_name)
-                prev = self._records.get(rec_key)
-                if prev is None:
-                    self._records[rec_key] = {
-                        "file": fn_str,
-                        "line": lineno,
-                        "func": funcname,
-                        "argName": arg_name,
-                        **meta,
-                        "dynamic_shape": False,
-                        "samples": 1,
-                    }
-                else:
-                    if prev["shape"] != meta["shape"] or prev["strides"] != meta["strides"]:
-                        prev["dynamic_shape"] = True
-                    if not meta["is_contiguous"] and prev["is_contiguous"]:
-                        prev["is_contiguous"] = False
-                        prev["strides"] = meta["strides"]
-                        prev["innerStride"] = meta["innerStride"]
-                    prev["samples"] = int(prev.get("samples", 1)) + 1
+    def sniff_return(self, code: Any, frame: Any, retval: Any) -> None:
+        pm = self._pending_map()
+        entry = pm.pop(id(frame), None)
+        if entry is None:
+            return
+        fn_str = entry["file"]
+        lineno = entry["line"]
+        funcname = entry["func"]
+
+        # 1. Return-to-Arg Address Aliasing (`ret_ptr == arg_ptr`)
+        try:
+            ret_ptr = self._extract_data_ptr(retval)
+        except Exception:
+            ret_ptr = 0
+        if ret_ptr > 0:
+            for pos_idx, param_name, arg_ptr in entry["arg_ptrs"]:
+                if ret_ptr == arg_ptr:
+                    with self._lock:
+                        rkey = (fn_str, lineno, funcname, pos_idx)
+                        if rkey not in self._return_aliases:
+                            self._return_aliases[rkey] = {
+                                "file": fn_str,
+                                "line": lineno,
+                                "callee": funcname,
+                                "matchedArgPosition": pos_idx,
+                                "matchedArgName": param_name,
+                                "dataPtr": hex(ret_ptr),
+                                "isInPlaceAlias": True,
+                            }
+                        self._ptr_to_alias_callees.setdefault(ret_ptr, set()).add(funcname)
+                    break
+            with self._lock:
+                cs_key = (fn_str, lineno, funcname)
+                ptr_counts = self._callsite_ret_ptrs.setdefault(cs_key, {})
+                ptr_counts[ret_ptr] = ptr_counts.get(ret_ptr, 0) + 1
+
+        # 2. Cross-Iteration Address Collision inside retained sequences (`list`, `deque`, `tuple`)
+        if isinstance(retval, (list, tuple, collections.deque)):
+            self._check_container_collisions(fn_str, lineno, funcname, "<return>", retval)
+        try:
+            f_locals = frame.f_locals
+        except Exception:
+            f_locals = None
+        if f_locals:
+            for var_name, val in list(f_locals.items())[:24]:
+                if var_name.startswith("__"):
+                    continue
+                if isinstance(val, (list, collections.deque)):
+                    self._check_container_collisions(fn_str, lineno, funcname, var_name, val)
+
+    def drop_frame(self, frame: Any) -> None:
+        pm = getattr(self._tls, "pending", None)
+        if pm is not None:
+            pm.pop(id(frame), None)
 
     def to_list(self) -> List[Dict[str, Any]]:
         with self._lock:
             items = list(self._records.values())
         items.sort(key=lambda r: (r["is_contiguous"], -r["innerStride"], r["file"], r["line"], r["argName"]))
+        return items
+
+    def return_aliases(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._return_aliases.values())
+        items.sort(key=lambda r: (r["file"], r["line"], r["callee"], r["matchedArgPosition"]))
+        return items
+
+    def slot_clobbers(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            items = list(self._slot_clobbers.values())
+        items.sort(key=lambda r: (r["file"], r["line"], r["func"], r["container"]))
         return items
 
 
@@ -775,12 +1061,36 @@ class _PerThreadProfileRecorder:
         self._py_enter(code, True)
 
     def on_py_return(self, code: Any, instruction_offset: int, retval: Any) -> None:
+        if self._sniffer is not None and self._sniffer.has_pending():
+            st = self._get_state()
+            if not st.in_cb:
+                st.in_cb = True
+                try:
+                    fr = sys._getframe(1)
+                    if fr.f_code is code:
+                        self._sniffer.sniff_return(code, fr, retval)
+                except Exception:
+                    pass
+                finally:
+                    st.in_cb = False
         self._py_exit(code)
 
     def on_py_yield(self, code: Any, instruction_offset: int, retval: Any) -> None:
         self._py_exit(code)
 
     def on_py_unwind(self, code: Any, instruction_offset: int, exception: BaseException) -> None:
+        if self._sniffer is not None and self._sniffer.has_pending():
+            st = self._get_state()
+            if not st.in_cb:
+                st.in_cb = True
+                try:
+                    fr = sys._getframe(1)
+                    if fr.f_code is code:
+                        self._sniffer.drop_frame(fr)
+                except Exception:
+                    pass
+                finally:
+                    st.in_cb = False
         self._py_exit(code)
 
     def on_call(self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any) -> None:
@@ -865,6 +1175,8 @@ class _PerThreadProfileRecorder:
             "totalWallUs": round(total_self_us, 3),
             "entries": entries,
             "tensorLayouts": self._sniffer.to_list() if self._sniffer is not None else [],
+            "returnAliases": self._sniffer.return_aliases() if self._sniffer is not None else [],
+            "runtimeSlotClobbers": self._sniffer.slot_clobbers() if self._sniffer is not None else [],
         }
 
 
@@ -951,10 +1263,24 @@ def cprofile_capture(
 
     prev_trace = sys.gettrace() if sniffer is not None else None
 
+    def _return_only_trace(frame, event, arg):
+        if event == "return" and sniffer is not None:
+            try:
+                sniffer.sniff_return(frame.f_code, frame, arg)
+            except Exception:
+                pass
+        return None
+
     def _call_only_trace(frame, event, arg):
         if event == "call" and sniffer is not None:
             try:
-                sniffer.sniff_frame(frame.f_code, frame)
+                want_ret = sniffer.sniff_frame(frame.f_code, frame)
+                if want_ret:
+                    try:
+                        frame.f_trace_lines = False
+                    except Exception:
+                        pass
+                    return _return_only_trace
             except Exception:
                 pass
         return None  # Disable per-line tracing -> 0% loop body overhead
@@ -1014,6 +1340,8 @@ def cprofile_capture(
         payload = cprofile_merge_to_dict(all_profs, extra_threads=extra_t)
         if sniffer is not None:
             payload["tensorLayouts"] = sniffer.to_list()
+            payload["returnAliases"] = sniffer.return_aliases()
+            payload["runtimeSlotClobbers"] = sniffer.slot_clobbers()
         with open(out_path, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
 

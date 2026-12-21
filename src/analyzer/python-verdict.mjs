@@ -682,6 +682,78 @@ export function diagnosePython({
       });
     }
 
+    // 2C-bis. Zero-probe runtime pointer-alias (`ret_ptr == arg_ptr`) & slot-clobber fusion
+    const returnAliases = Array.isArray(cpuProf.returnAliases) ? cpuProf.returnAliases : [];
+    const runtimeSlotClobbers = Array.isArray(cpuProf.runtimeSlotClobbers) ? cpuProf.runtimeSlotClobbers : [];
+    const aliasByCallee = new Map();
+    for (const ra of returnAliases) {
+      if (ra.isInPlaceAlias) {
+        aliasByCallee.set(ra.callee, ra);
+      }
+    }
+
+    // Automatically tag matching opChains with runtime-confirmed `direct_write` + `returns_arg_alias`
+    for (const ch of opChains) {
+      if (Array.isArray(ch.steps)) {
+        for (const st of ch.steps) {
+          const leaf = String(st.callee || '').split('.').pop();
+          const matchedAlias = aliasByCallee.get(st.callee) || aliasByCallee.get(leaf);
+          if (matchedAlias) {
+            st.hopKind = 'direct_write';
+            st.returnsArgAlias = true;
+            st.matchedArgPosition = matchedAlias.matchedArgPosition;
+            st.isInPlaceAlias = true;
+          }
+        }
+      }
+    }
+
+    // Upgrade matching WARN_OPAQUE_LOOP_BUFFER_REUSE / LOOP_SLOT_CLOBBER to hard RUNTIME_LOOP_SLOT_CLOBBER
+    for (const sc of runtimeSlotClobbers) {
+      const sameFile = !sourcePath || sameSourceFile(sc.file, sc.basename, sourcePath);
+      if (!sameFile) continue;
+      for (const ch of opChains) {
+        const fnMatches = ch.func === sc.func || ch.func.endsWith(`.${sc.func}`) ||
+          (sc.repeatedReturnCallees || []).includes(ch.callee);
+        if (fnMatches && (ch.pattern === 'OPAQUE_LOOP_BUFFER_REUSE' || ch.pattern === 'LOOP_SLOT_CLOBBER')) {
+          ch.pattern = 'RUNTIME_LOOP_SLOT_CLOBBER';
+          ch.staticSafety = 'BLOCK_LOOP_SLOT_CLOBBER';
+          ch.safetyBlock = 'BLOCK';
+          ch.severity = 'high';
+          ch.runtimeConfirmed = true;
+          ch.clobberEvidence = {
+            container: sc.container,
+            dataPtr: sc.dataPtr,
+            collidingIndices: sc.collidingIndices,
+            repeatedReturnCallees: sc.repeatedReturnCallees
+          };
+          ch.explanation = `Runtime physical address collision confirmed in \`${sc.func}\`: container \`${sc.container}\` elements [${sc.collidingIndices.join(', ')}] share identical buffer address ${sc.dataPtr}${sc.repeatedReturnCallees.length ? ` (aliased via ${sc.repeatedReturnCallees.join(', ')})` : ''}.`;
+        }
+      }
+      const calleeNote = sc.repeatedReturnCallees.length > 0
+        ? ` (ret_ptr == arg_ptr confirmed on \`${sc.repeatedReturnCallees.join('`, `')}\`)`
+        : '';
+      priorities.push({
+        verdict: 'RUNTIME_LOOP_SLOT_CLOBBER',
+        severity: 'high',
+        safetyBlock: 'BLOCK',
+        confidence: 'profiler-confirmed',
+        source: cpuProf.profiler,
+        dataflowRole: 'compute-spine',
+        target: `${sc.basename || path.basename(sourcePath || 'source.py')}:${sc.line} (${sc.func})`,
+        file: sc.file,
+        line: sc.line,
+        func: sc.func,
+        wallSharePct: null,
+        container: sc.container,
+        dataPtr: sc.dataPtr,
+        collidingIndices: sc.collidingIndices,
+        repeatedReturnCallees: sc.repeatedReturnCallees,
+        evidence: `Zero-probe runtime sniffer detected physical buffer-slot clobber in \`${sc.func}\`: retained sequence \`${sc.container}\` indices [${sc.collidingIndices.join(', ')}] share identical non-zero address ${sc.dataPtr}${calleeNote}.`,
+        action: 'Do NOT remove snapshot copies; copy each retained slot (`.copy()` / `bytearray(...)`) or double-buffer with per-slot isolation (`bufs[i % N]` sized >= retention window) and verify via `verify_equivalence`.'
+      });
+    }
+
     // If py-spy / scalene shows >=80% global native self-time and no Python hot line took ownership, emit handoff
     if (priorities.length === 0 && cs.nativeShareOfCpuPct >= 80) {
       const topNat = cpuProf.topNativeFrames?.[0]?.name || 'native C/C++/CUDA library';
@@ -782,10 +854,16 @@ export function diagnosePython({
     }
   }
 
-  // Prefer concrete callee data-layout verdicts (`PY_RUNTIME_NON_CONTIGUOUS_VIEW`,
-  // `PY_TENSORCORE_MISALIGNED_SHAPE`) over an enclosing `<module>`/driver loop's generic
-  // `PY_INTERPRETER_LOOP_BOUND`, and prefer actionable GPU launch-geometry cliffs over generic
-  // `PY_NATIVE_KERNEL_HANDOFF`.
+  // Prioritize hard runtime safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`) first, then concrete
+  // callee data-layout verdicts over generic `PY_INTERPRETER_LOOP_BOUND`, and launch-geometry
+  // cliffs over generic `PY_NATIVE_KERNEL_HANDOFF`.
+  if (priorities.length > 1 && priorities[0]?.verdict !== 'RUNTIME_LOOP_SLOT_CLOBBER') {
+    const clobIdx = priorities.findIndex(p => p.verdict === 'RUNTIME_LOOP_SLOT_CLOBBER');
+    if (clobIdx > 0) {
+      const [clobItem] = priorities.splice(clobIdx, 1);
+      priorities.unshift(clobItem);
+    }
+  }
   if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {
     const layoutIdx = priorities.findIndex(p =>
       p.verdict === 'PY_RUNTIME_NON_CONTIGUOUS_VIEW' || p.verdict === 'PY_TENSORCORE_MISALIGNED_SHAPE'
@@ -873,6 +951,8 @@ export function diagnosePython({
     topKernels: kineto?.topKernels || [],
     topNativeFrames: cpuProf?.topNativeFrames || [],
     tensorLayouts: cpuProf?.tensorLayouts || [],
+    returnAliases: cpuProf?.returnAliases || [],
+    runtimeSlotClobbers: cpuProf?.runtimeSlotClobbers || [],
     uncertainty
   };
 }

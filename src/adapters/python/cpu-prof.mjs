@@ -450,6 +450,35 @@ export function parseCProfileJson(rawJsonOrObj) {
     };
   });
 
+  const returnAliases = (Array.isArray(data.returnAliases) ? data.returnAliases : []).map(ra => {
+    const file = normalizePyFilePath(ra.file || '');
+    return {
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(ra.line || 0) || 0,
+      callee: String(ra.callee || '<unknown>'),
+      matchedArgPosition: Number(ra.matchedArgPosition ?? 0),
+      matchedArgName: ra.matchedArgName ? String(ra.matchedArgName) : null,
+      dataPtr: ra.dataPtr ? String(ra.dataPtr) : null,
+      isInPlaceAlias: Boolean(ra.isInPlaceAlias ?? true)
+    };
+  });
+
+  const runtimeSlotClobbers = (Array.isArray(data.runtimeSlotClobbers) ? data.runtimeSlotClobbers : []).map(sc => {
+    const file = normalizePyFilePath(sc.file || '');
+    return {
+      file,
+      basename: file ? path.posix.basename(file) : '',
+      line: Number(sc.line || 0) || 0,
+      func: String(sc.func || '<unknown>'),
+      container: String(sc.container || '<return>'),
+      dataPtr: sc.dataPtr ? String(sc.dataPtr) : null,
+      collidingIndices: Array.isArray(sc.collidingIndices) ? sc.collidingIndices.map(Number) : [],
+      sampledLen: Number(sc.sampledLen || 0) || 0,
+      repeatedReturnCallees: Array.isArray(sc.repeatedReturnCallees) ? sc.repeatedReturnCallees.map(String) : []
+    };
+  });
+
   return {
     ok: true,
     profiler: 'cprofile',
@@ -462,11 +491,15 @@ export function parseCProfileJson(rawJsonOrObj) {
       pythonShareOfCpuPct,
       nativeShareOfCpuPct,
       maxCopyMbS: 0,
-      tensorLayoutCount: tensorLayouts.length
+      tensorLayoutCount: tensorLayouts.length,
+      returnAliasCount: returnAliases.length,
+      runtimeSlotClobberCount: runtimeSlotClobbers.length
     },
     hotLocations,
     topNativeFrames: topNativeFrames.slice(0, 8),
-    tensorLayouts
+    tensorLayouts,
+    returnAliases,
+    runtimeSlotClobbers
   };
 }
 
