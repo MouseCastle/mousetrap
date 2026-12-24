@@ -32,6 +32,7 @@ import { buildAgentPlan, evaluateCheckGate } from '../src/analyzer/agent-plan.mj
 import { parseCProfileJson, parseScaleneJson } from '../src/adapters/python/cpu-prof.mjs';
 import { scanPythonFile } from '../src/adapters/python/ast-scan.mjs';
 import { runAnalysis } from '../src/core/engine.mjs';
+import { compileMsvc } from '../src/adapters/native/msvc.mjs';
 import { formatFullReportMarkdown } from '../src/report/markdown.mjs';
 import { renderExportHtml } from '../src/report/export-html.mjs';
 
@@ -47,9 +48,90 @@ function withTmpDir(prefix, fn) {
   }
 }
 
-function makeFakeNvccShim(dir, scriptBody) {
+function makeCrossPlatformFakeNvcc(dir) {
+  if (process.platform === 'win32') {
+    const cppPath = path.join(dir, 'fake_nvcc.cpp');
+    fs.writeFileSync(cppPath, [
+      '#include <fstream>',
+      '#include <iostream>',
+      '#include <string>',
+      'int main(int argc, char** argv) {',
+      '  std::string mode, fake_case, out_path;',
+      '  for (int i = 1; i < argc; ++i) {',
+      '    std::string a = argv[i];',
+      '    if (a == "-cubin") mode = "cubin";',
+      '    else if (a == "-ptx") mode = "ptx";',
+      '    else if (a == "-o" && i + 1 < argc) out_path = argv[++i];',
+      '    else if (a.rfind("--mt-fake=", 0) == 0) fake_case = a.substr(10);',
+      '  }',
+      '  if (fake_case == "fail") {',
+      '    if (mode == "cubin") return 0;',
+      '    std::cerr << "ptx generation failed\\n";',
+      '    return 1;',
+      '  }',
+      '  if (fake_case == "cubin_only") {',
+      '    if (mode == "cubin") {',
+      '      std::cerr << "ptxas info    : Compiling entry function \'new_kernel\' for \'sm_86\'\\n";',
+      '      std::cerr << "ptxas info    : Used 32 registers, 0 bytes smem\\n";',
+      '      return 0;',
+      '    }',
+      '    std::cerr << "simulated ptx error\\n";',
+      '    return 1;',
+      '  }',
+      '  if (fake_case == "malformed") {',
+      '    if (mode == "cubin") return 0;',
+      '    std::ofstream ofs(out_path);',
+      '    ofs << "NOT VALID PTX GARBAGE\\n";',
+      '    return 0;',
+      '  }',
+      '  return 0;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+    const built = compileMsvc({
+      sourcePath: cppPath,
+      buildDir: path.join(dir, 'fake_nvcc_build'),
+      linkExe: true
+    });
+    assert.equal(built.ok, true, `Failed to build fake_nvcc.exe on Windows: ${built.error || ''}`);
+    return built.exePath;
+  }
+
   const shimPath = path.join(dir, 'fake-nvcc.sh');
-  fs.writeFileSync(shimPath, `#!/usr/bin/env bash\nset -euo pipefail\n${scriptBody}\n`, { mode: 0o755 });
+  fs.writeFileSync(shimPath, [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    'mode=""',
+    'fake_case=""',
+    'out=""',
+    'prev=""',
+    'for arg in "$@"; do',
+    '  if [[ "$prev" == "-o" ]]; then out="$arg"; fi',
+    '  if [[ "$arg" == "-cubin" ]]; then mode="cubin"; fi',
+    '  if [[ "$arg" == "-ptx" ]]; then mode="ptx"; fi',
+    '  if [[ "$arg" == --mt-fake=* ]]; then fake_case="${arg#--mt-fake=}"; fi',
+    '  prev="$arg"',
+    'done',
+    'if [[ "$fake_case" == "fail" ]]; then',
+    '  if [[ "$mode" == "cubin" ]]; then exit 0; fi',
+    '  echo "ptx generation failed" >&2',
+    '  exit 1',
+    'elif [[ "$fake_case" == "cubin_only" ]]; then',
+    '  if [[ "$mode" == "cubin" ]]; then',
+    '    echo "ptxas info    : Compiling entry function \'new_kernel\' for \'sm_86\'" >&2',
+    '    echo "ptxas info    : Used 32 registers, 0 bytes smem" >&2',
+    '    exit 0',
+    '  fi',
+    '  echo "simulated ptx error" >&2',
+    '  exit 1',
+    'elif [[ "$fake_case" == "malformed" ]]; then',
+    '  if [[ "$mode" == "cubin" ]]; then exit 0; fi',
+    '  echo "NOT VALID PTX GARBAGE" > "$out"',
+    '  exit 0',
+    'fi',
+    'exit 0',
+    ''
+  ].join('\n'), { mode: 0o755 });
   return shimPath;
 }
 
@@ -69,19 +151,12 @@ test('1. compileCuda: never parses pre-existing stale PTX when -ptx fails and pr
     fs.writeFileSync(stalePtx, '.version 8.0\n.target sm_86\n.visible .entry old_kernel() { ret; }\n', 'utf8');
     fs.writeFileSync(unrelatedObj, 'KEEP_ME', 'utf8');
 
+    const fakeNvcc = makeCrossPlatformFakeNvcc(tmp);
+
     // Case A: -cubin succeeds with ZERO ptxas output, -ptx exits 1 -> must fail (never return stale old_kernel!)
-    const shimNoFacts = makeFakeNvccShim(tmp, `
-      mode=""
-      out=""
-      for arg in "$@"; do
-        if [[ "$arg" == "-cubin" ]]; then mode="cubin"; fi
-        if [[ "$arg" == "-ptx" ]]; then mode="ptx"; fi
-      done
-      if [[ "$mode" == "cubin" ]]; then exit 0; fi
-      echo "ptx generation failed" >&2
-      exit 1
-    `);
-    const resFail = compileCuda({ sourcePath: srcCu, buildDir, compilerPath: shimNoFacts, arch: 'sm_86' });
+    const resFail = compileCuda({
+      sourcePath: srcCu, buildDir, compilerPath: fakeNvcc, arch: 'sm_86', nvccFlags: ['--mt-fake=fail']
+    });
     assert.equal(resFail.ok, false);
     assert.equal(resFail.ptxStatus, 'failed');
     assert.equal(resFail.kernels.length, 0);
@@ -90,21 +165,9 @@ test('1. compileCuda: never parses pre-existing stale PTX when -ptx fails and pr
     assert.ok(fs.existsSync(stalePtx), 'Unrelated pre-existing buildDir files must not be erased');
 
     // Case B: -cubin emits fresh ptxas facts for new_kernel, -ptx exits 1 -> cubin-only partial facts, NEVER old_kernel
-    const shimCubinOnly = makeFakeNvccShim(tmp, `
-      mode=""
-      for arg in "$@"; do
-        if [[ "$arg" == "-cubin" ]]; then mode="cubin"; fi
-        if [[ "$arg" == "-ptx" ]]; then mode="ptx"; fi
-      done
-      if [[ "$mode" == "cubin" ]]; then
-        echo "ptxas info    : Compiling entry function 'new_kernel' for 'sm_86'" >&2
-        echo "ptxas info    : Used 32 registers, 0 bytes smem" >&2
-        exit 0
-      fi
-      echo "simulated ptx error" >&2
-      exit 1
-    `);
-    const resPartial = compileCuda({ sourcePath: srcCu, buildDir, compilerPath: shimCubinOnly, arch: 'sm_86' });
+    const resPartial = compileCuda({
+      sourcePath: srcCu, buildDir, compilerPath: fakeNvcc, arch: 'sm_86', nvccFlags: ['--mt-fake=cubin_only']
+    });
     assert.equal(resPartial.ok, true);
     assert.equal(resPartial.partial, true);
     assert.equal(resPartial.ptxStatus, 'failed');
@@ -116,21 +179,9 @@ test('1. compileCuda: never parses pre-existing stale PTX when -ptx fails and pr
     assert.ok(resPartial.kernels[0].uncertainty.some(u => /PTX emission failed/i.test(u)));
 
     // Case C: -ptx emits malformed garbage -> rejected as malformed
-    const shimMalformed = makeFakeNvccShim(tmp, `
-      mode=""
-      out=""
-      prev=""
-      for arg in "$@"; do
-        if [[ "$prev" == "-o" ]]; then out="$arg"; fi
-        if [[ "$arg" == "-cubin" ]]; then mode="cubin"; fi
-        if [[ "$arg" == "-ptx" ]]; then mode="ptx"; fi
-        prev="$arg"
-      done
-      if [[ "$mode" == "cubin" ]]; then exit 0; fi
-      echo "NOT VALID PTX GARBAGE" > "$out"
-      exit 0
-    `);
-    const resMal = compileCuda({ sourcePath: srcCu, buildDir, compilerPath: shimMalformed, arch: 'sm_86' });
+    const resMal = compileCuda({
+      sourcePath: srcCu, buildDir, compilerPath: fakeNvcc, arch: 'sm_86', nvccFlags: ['--mt-fake=malformed']
+    });
     assert.equal(resMal.ok, false);
     assert.equal(resMal.ptxStatus, 'malformed');
 
@@ -577,6 +628,49 @@ test('6. Python cause gate: vectorized no-loop, hot loop, comprehension, driver 
     });
     const otherDiag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: otherProf });
     assert.equal(otherDiag.verdict, 'PY_HOT_FUNCTION');
+
+    // 6G. Windows-on-Windows relocated offline trace (`D:\a\mousetrap\...\filters.py` vs `D:\work\filters.py`) -> matches AST loop!
+    const winRelocatedProf = parseScaleneJson({
+      elapsed_time_sec: 1.0,
+      files: {
+        'D:\\work\\filters.py': {
+          lines: [
+            { lineno: 8, line: 'for y in range(len(img)):', n_cpu_percent_python: 75, n_cpu_percent_c: 5, n_sys_percent: 0, n_gpu_percent: 0, n_copy_mb_s: 0 }
+          ]
+        }
+      }
+    });
+    const winRelocDiag = diagnosePython({
+      sourcePath: 'D:\\a\\mousetrap\\mousetrap\\build_test\\filters.py',
+      scanResult,
+      cpuProf: winRelocatedProf
+    });
+    assert.equal(winRelocDiag.verdict, 'PY_INTERPRETER_LOOP_BOUND');
+
+    // 6H. Windows nested subdir & site-packages collisions -> rejected (does NOT inherit AST loop)
+    const winNestedProf = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: 'C:\\Users\\runner\\Temp\\mt-1\\other_pkg\\filters.py', line: 6, func: 'hot_pixel_loop', calls: 5, selfUs: 90000, cumUs: 92000, isNative: false }
+      ]
+    });
+    const winNestedDiag = diagnosePython({
+      sourcePath: 'C:\\Users\\runner\\Temp\\mt-1\\filters.py',
+      scanResult,
+      cpuProf: winNestedProf
+    });
+    assert.equal(winNestedDiag.verdict, 'PY_HOT_FUNCTION');
+
+    const sitePkgProf = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: '/usr/lib/python3.12/site-packages/thirdparty/filters.py', line: 6, func: 'hot_pixel_loop', calls: 5, selfUs: 90000, cumUs: 92000, isNative: false }
+      ]
+    });
+    const sitePkgDiag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: sitePkgProf });
+    assert.equal(sitePkgDiag.verdict, 'PY_HOT_FUNCTION');
   });
 });
 

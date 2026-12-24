@@ -16,6 +16,7 @@
  *   - PY_INTERPRETER_LOOP_BOUND  (pure-Python row/element loop dominating CPU time)
  *   - PY_NATIVE_KERNEL_HANDOFF   (>=80% time in native GPU/C++ kernel — hand off to .cu/.ptx/ncu analysis)
  */
+import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePyFilePath } from '../adapters/python/kineto.mjs';
 import { analyzeOpChains, formatLineageSummary } from './python-chain.mjs';
@@ -51,6 +52,29 @@ function isWinAbs(p) {
   return /^[a-z]:\//i.test(p);
 }
 
+const GENERIC_ROOT_DIRS = new Set([
+  'home', 'users', 'tmp', 'temp', 'var', 'opt', 'srv', 'mnt', 'media',
+  'workspace', 'workspaces', 'work', 'a', 'runner', 'private', 'volumes'
+]);
+
+function splitNormalizedDir(normPath) {
+  const dir = path.posix.dirname(normPath);
+  if (isWinAbs(normPath)) {
+    const root = normPath.slice(0, 2);
+    const rest = dir.slice(2).replace(/^\/+/, '');
+    return { root, segments: rest ? rest.split('/').filter(Boolean) : [] };
+  }
+  if (isPosixAbs(normPath)) {
+    const rest = dir.replace(/^\/+/, '');
+    return { root: '/', segments: rest ? rest.split('/').filter(Boolean) : [] };
+  }
+  return { root: '', segments: dir === '.' ? [] : dir.split('/').filter(Boolean) };
+}
+
+function isExternalPyPackagePath(normPath) {
+  return /(?:^|\/)(?:site-packages|dist-packages|lib\/python\d|python\d+\/lib)(?:\/|$)/i.test(normPath);
+}
+
 function sameSourceFile(locFile, locBase, targetPath) {
   if (!targetPath) return true;
   const normTarget = normalizePyFilePath(targetPath).toLowerCase();
@@ -62,17 +86,54 @@ function sameSourceFile(locFile, locBase, targetPath) {
   if (normLoc === normTarget) return true;
   const locFileBase = path.posix.basename(normLoc);
   if (locFileBase !== targetBase) return false;
-  // Same OS absolute paths: allow relocated checkout traces that share `parent/basename`
-  // (e.g. `/home/dev/examples/app.py` vs `/workspace/examples/app.py`), while rejecting
-  // distinct subdirectories (`other_pkg/app.py` vs `app.py`).
-  if ((isPosixAbs(normTarget) && isPosixAbs(normLoc)) || (isWinAbs(normTarget) && isWinAbs(normLoc))) {
-    const tParent = path.posix.basename(path.posix.dirname(normTarget));
-    const lParent = path.posix.basename(path.posix.dirname(normLoc));
-    return Boolean(tParent && lParent && tParent === lParent);
-  }
-  // Cross-OS offline trace fixture (e.g. Windows trace replayed on Linux) or relative path matching suffix
+  // Never alias a site-packages / stdlib file to a user target file (or vice versa)
+  if (isExternalPyPackagePath(normLoc) !== isExternalPyPackagePath(normTarget)) return false;
+
+  // Relative path suffix match (e.g. `examples/app.py` vs `/repo/examples/app.py`) or bare basename
   if (normTarget.endsWith(`/${normLoc}`) || normLoc.endsWith(`/${normTarget}`)) return true;
-  if (!normLoc.includes('/') || (isPosixAbs(normTarget) && isWinAbs(normLoc)) || (isWinAbs(normTarget) && isPosixAbs(normLoc))) {
+  if (!normLoc.includes('/')) return true;
+
+  // Same-OS absolute paths: distinguish same-workspace distinct files from relocated offline traces
+  if ((isPosixAbs(normTarget) && isPosixAbs(normLoc)) || (isWinAbs(normTarget) && isWinAbs(normLoc))) {
+    const targetDir = path.posix.dirname(normTarget);
+    const locDir = path.posix.dirname(normLoc);
+    // Strict ancestor/descendant (e.g. `<tmp>/filters.py` vs `<tmp>/other_pkg/filters.py`) -> distinct file
+    if (locDir.startsWith(`${targetDir}/`) || targetDir.startsWith(`${locDir}/`)) return false;
+
+    // If locFile actually exists locally at a different path from targetPath, it is provably another file
+    if (locFile && fs.existsSync(locFile) && fs.existsSync(targetPath)) {
+      if (path.resolve(locFile).toLowerCase() !== path.resolve(targetPath).toLowerCase()) return false;
+    }
+
+    const tParts = splitNormalizedDir(normTarget);
+    const lParts = splitNormalizedDir(normLoc);
+    const tParent = tParts.segments[tParts.segments.length - 1] || '';
+    const lParent = lParts.segments[lParts.segments.length - 1] || '';
+
+    // Same root + shared non-generic project/workspace prefix with differing parent dirs -> distinct sibling package
+    if (tParts.root === lParts.root && tParent !== lParent) {
+      let commonLen = 0;
+      while (
+        commonLen < tParts.segments.length &&
+        commonLen < lParts.segments.length &&
+        tParts.segments[commonLen] === lParts.segments[commonLen]
+      ) {
+        commonLen++;
+      }
+      if (commonLen > 0) {
+        const deepestCommon = tParts.segments[commonLen - 1];
+        const isJustUserHome = commonLen === 2 && (tParts.segments[0] === 'home' || tParts.segments[0] === 'users');
+        if (!GENERIC_ROOT_DIRS.has(deepestCommon) && !isJustUserHome) {
+          return false;
+        }
+      }
+    }
+    // Relocated offline trace from another directory/machine/drive (e.g. `D:\work\etl_job.py` vs `D:\a\mousetrap\...\etl_job.py`)
+    return true;
+  }
+
+  // Cross-OS offline trace fixture (e.g. Windows trace replayed on Linux or vice versa)
+  if ((isPosixAbs(normTarget) && isWinAbs(normLoc)) || (isWinAbs(normTarget) && isPosixAbs(normLoc))) {
     return true;
   }
   return false;
