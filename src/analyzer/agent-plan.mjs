@@ -55,9 +55,15 @@ function collectDoNotTouch(report) {
   const raw = [];
 
   // Runtime runs: wastedEffortWarnings + cold (<5% compute) stages
+  // Suppress doNotTouch when measurements are incompatible or multi-thread topology is unverified
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
-  if (activeRun) {
+  const runTopologyTrusted = !activeRun || (
+    activeRun.measurementValid !== false &&
+    activeRun.topologyStatus !== 'uncertain' &&
+    activeRun.topologyStatus !== 'incompatible'
+  );
+  if (activeRun && runTopologyTrusted) {
     for (const w of (activeRun.wastedEffortWarnings || [])) {
       raw.push({
         target: w.target,
@@ -166,7 +172,7 @@ function selectPrimaryTarget(report) {
   // 2. Runtime critical-path stage bottleneck
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
-  if (activeRun && report.language !== 'python') {
+  if (activeRun && activeRun.measurementValid !== false && report.language !== 'python') {
     const stageById = new Map((activeRun.stages || []).map(s => [s.id, s]));
     for (const p of (activeRun.priorities || [])) {
       if (CLEAN_VERDICTS.has(p.verdict)) continue;
@@ -174,13 +180,15 @@ function selectPrimaryTarget(report) {
       const matchedStage = (activeRun.stages || []).find(s => `${s.role} (${s.id})` === p.target) || stageById.get(p.target);
       if (matchedStage && isStageWithinRooflineCeiling(matchedStage)) continue;
       const rc = matchedStage?.facts?.rootCause;
+      const topologyUncertain = activeRun.topologyStatus === 'uncertain';
       return {
         kind: 'runtime-stage',
         target: p.target,
         file: matchedStage?.facts?.sourceFile || report.sourceFile || null,
         line: rc?.line || matchedStage?.facts?.lines?.[0] || null,
         verdict: p.verdict,
-        expectedMaxWallGainPct: p.maxWallSavingIfHalvedPct ?? null,
+        causeConfirmed: !topologyUncertain,
+        expectedMaxWallGainPct: topologyUncertain ? null : (p.maxWallSavingIfHalvedPct ?? null),
         action: p.action,
         requiredContractChecks: [
           'Preserve bit/tolerance equivalence via mousetrap::verify_equivalence() and keep inputs immutable.',
@@ -230,17 +238,19 @@ function selectPrimaryTarget(report) {
 
   const nsysObj = report?.nsys || (report?.mode === 'nsys' ? report : null);
   if (nsysObj && nsysObj.verdict && !CLEAN_VERDICTS.has(nsysObj.verdict)) {
+    const unresolvedNsys = nsysObj.verdict === 'GPU_VERIFY_OVERLAP' || nsysObj.causeConfirmed === false;
     return {
       kind: 'kernel',
       target: report.sourceFile || 'nsys-timeline',
       file: report.sourceFile || null,
       line: null,
       verdict: nsysObj.verdict,
+      causeConfirmed: !unresolvedNsys,
       expectedMaxWallGainPct: null,
       action: nsysObj.action,
-      requiredContractChecks: [
-        'Verify async stream ordering via cudaStreamWaitEvent and re-capture nsys timeline.'
-      ]
+      requiredContractChecks: unresolvedNsys
+        ? ['Capture stream-level timeline events (`nsys stats --report cuda_gpu_trace`) to verify overlap before rewriting synchronization.']
+        : ['Verify async stream ordering via cudaStreamWaitEvent and re-capture nsys timeline.']
     };
   }
 
@@ -275,20 +285,26 @@ function selectPrimaryTarget(report) {
     const actionablePy = pyObj.priorities.filter(x =>
       x.verdict && !CLEAN_VERDICTS.has(x.verdict) && x.dataflowRole !== 'observability-guarded'
     );
-    const p = actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine') || actionablePy[0];
+    // Prefer confirmed compute-spine causes over unresolved PY_HOT_FUNCTION
+    const p = actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine' && x.verdict !== 'PY_HOT_FUNCTION' && x.causeConfirmed !== false)
+      || actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine')
+      || actionablePy[0];
     if (p) {
+      const unresolvedCause = p.verdict === 'PY_HOT_FUNCTION' || p.causeConfirmed === false;
       return {
         kind: 'python-hotspot',
         target: p.target || `${report.sourceFile}:L${p.line || 0} (${p.func || '<unknown>'})`,
         file: p.file || report.sourceFile || null,
         line: p.line || null,
         verdict: p.verdict,
+        causeConfirmed: !unresolvedCause,
         dataflowRole: p.dataflowRole || 'compute-spine',
-        expectedMaxWallGainPct: p.wallSharePct != null ? +(p.wallSharePct * 0.5).toFixed(1) : null,
+        expectedMaxWallGainPct: (!unresolvedCause && p.wallSharePct != null) ? +(p.wallSharePct * 0.5).toFixed(1) : null,
+        ...(p.nextProbe ? { nextProbe: p.nextProbe } : {}),
         action: p.action,
-        requiredContractChecks: [
-          'Gate rewrite with mousetrap_probe.verify_equivalence() (output contract, numeric rtol/atol, input immutability).'
-        ]
+        requiredContractChecks: unresolvedCause
+          ? ['Do NOT edit code yet; run the single clarifying probe first to confirm root cause.']
+          : ['Gate rewrite with mousetrap_probe.verify_equivalence() (output contract, numeric rtol/atol, input immutability).']
       };
     }
   }
@@ -407,6 +423,11 @@ function computeCacheResidentScaleWarning(report) {
 
 /**
  * Compute deterministic `agentPlan` for any MouseTrap IR report.
+ * Status values:
+ *   - ACTION_REQUIRED : Confirmed bottleneck with actionable edit target
+ *   - VERIFY_CAUSE    : Hot location / uncertainty detected, but root cause or topology is unresolved (do NOT auto-edit)
+ *   - VERIFY_SCHEMA   : Missing/unrecognized profiler metrics
+ *   - TARGET_MET      : Confirmed clean within roofline ceilings
  */
 export function buildAgentPlan(report) {
   const doNotTouch = collectDoNotTouch(report);
@@ -424,8 +445,74 @@ export function buildAgentPlan(report) {
     };
   }
 
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+  if (activeRun && activeRun.measurementValid === false) {
+    return {
+      status: 'VERIFY_CAUSE',
+      stopReason: null,
+      primaryTarget: null,
+      doNotTouch,
+      verificationSteps: [
+        ...(activeRun.measurementWarnings || []),
+        'Fix incompatible nested/overlapping stage timers or stage dependsOn contract before acting on critical-path estimates.'
+      ]
+    };
+  }
+
   const primaryTarget = selectPrimaryTarget(report);
+  if (primaryTarget && (primaryTarget.verdict === 'PY_HOT_FUNCTION' || primaryTarget.verdict === 'GPU_VERIFY_OVERLAP' || primaryTarget.causeConfirmed === false)) {
+    const singleProbe = primaryTarget.nextProbe || primaryTarget.action;
+    return {
+      status: 'VERIFY_CAUSE',
+      stopReason: null,
+      primaryTarget: {
+        ...primaryTarget,
+        expectedMaxWallGainPct: null
+      },
+      doNotTouch,
+      verificationSteps: [singleProbe]
+    };
+  }
+
   if (!primaryTarget) {
+    // Do NOT emit a false TARGET_MET when coalescing width or multi-thread topology remains unverified
+    const ncuKernels = report?.ncu?.kernels || (report?.mode === 'ncu' ? report.kernels : []) || [];
+    const verifyCoalescingKernel = ncuKernels.find(k => k.coalescing?.status === 'verify-coalescing');
+    if (verifyCoalescingKernel) {
+      return {
+        status: 'VERIFY_CAUSE',
+        stopReason: null,
+        primaryTarget: {
+          kind: 'kernel',
+          target: verifyCoalescingKernel.shortName || verifyCoalescingKernel.kernelName,
+          file: report.sourceFile || null,
+          line: null,
+          verdict: 'NCU_VERIFY_COALESCING',
+          causeConfirmed: false,
+          expectedMaxWallGainPct: null,
+          action: 'Collect `derived__memory_l2_theoretical_sectors_global_excessive` (or attach PTX / `ncu --page source`) to verify whether L1 sectors/request reflect wide 64b/128b accesses or uncoalesced traffic.',
+          requiredContractChecks: ['Do NOT rewrite kernel memory layout until measured L2 excessive sectors confirm uncoalesced traffic.']
+        },
+        doNotTouch,
+        verificationSteps: [
+          'Re-capture with `ncu --csv --metrics derived__memory_l2_theoretical_sectors_global_excessive,memory_l2_theoretical_sectors_global` (or `--page source`) to resolve coalescing efficiency.'
+        ]
+      };
+    }
+
+    if (activeRun && activeRun.topologyStatus === 'uncertain') {
+      return {
+        status: 'VERIFY_CAUSE',
+        stopReason: null,
+        primaryTarget: null,
+        doNotTouch,
+        verificationSteps: [
+          'Declare explicit run topology (`run.set_topology("serial" | "pipelined")` or `stage.depends_on(...)`) so critical-path ownership and overlap can be established.'
+        ]
+      };
+    }
+
     const scaleWarning = computeCacheResidentScaleWarning(report);
     return {
       status: 'TARGET_MET',
@@ -457,7 +544,7 @@ export function buildAgentPlan(report) {
 /**
  * Evaluate deterministic `mousetrap check` exit codes:
  *   0 = clean pass
- *   1 = Python memory/pointer safety block (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`, `BLOCK_LOOP_SLOT_CLOBBER`)
+ *   1 = Python memory/pointer safety block, missing/invalid profiler schema, or incompatible measurements
  *   2 = SEMANTIC_DRIFT or baseline regression (wall-time / vectorization)
  *   3 = High-severity architectural defect budget exceeded (or critical GPU_REG_SPILL)
  */
@@ -483,6 +570,29 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
     return {
       pass: false,
       exitCode: 2,
+      reasons,
+      highArchDefectCount: activeHostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
+      criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,
+      agentPlan
+    };
+  }
+
+  // Check 1A: Missing/invalid profiler schema or incompatible measurements must not yield a clean pass -> exit 1
+  const incompatibleRun = runs.find(r => r?.measurementValid === false);
+  if ((report?.schemaHealth && report.schemaHealth.status !== 'ok') || incompatibleRun) {
+    if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
+      reasons.push(
+        `INCOMPLETE_EVIDENCE: profiler \`${report.schemaHealth.profiler || 'unknown'}\` reported schemaHealth=${report.schemaHealth.status} (missing: ${(report.schemaHealth.missingCoreFields || []).join(', ') || 'core metrics'}).`
+      );
+    }
+    if (incompatibleRun) {
+      reasons.push(
+        `INCOMPATIBLE_MEASUREMENT: run \`${incompatibleRun.id}\` failed timer/dependency consistency check.`
+      );
+    }
+    return {
+      pass: false,
+      exitCode: 1,
       reasons,
       highArchDefectCount: activeHostFindings.filter(f => f.severity === 'high' || HIGH_ARCH_VERDICTS.has(f.verdict)).length,
       criticalKernelDefectCount: (report?.kernels || []).filter(k => CRITICAL_KERNEL_VERDICTS.has(k.verdict)).length,

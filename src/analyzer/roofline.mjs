@@ -60,6 +60,7 @@ export function classifyStage({
   stage,
   facts,
   isCriticalThread,
+  allowNonCriticalIdle = true,
   threadComputeUs,
   threadWaitUs,
   criticalThreadComputeUs,
@@ -122,9 +123,9 @@ export function classifyStage({
   const vectorized = Boolean(facts?.vectorized);
   const vecTag = facts?.vecRemark?.tag || (vectorized ? simdLabel : 'scalar');
 
-  // 1. NON_CRITICAL_IDLE
+  // 1. NON_CRITICAL_IDLE (only when topology proves parallel overlap and stage is genuinely off critical path)
   const threadSlackUs = Math.max(0, criticalThreadComputeUs - threadComputeUs);
-  const isClearlyNonCritical = !isCriticalThread && (
+  const isClearlyNonCritical = allowNonCriticalIdle && !isCriticalThread && (
     (threadWaitUs != null && threadWaitUs > 0.25 * threadComputeUs) ||
     threadSlackUs > 0.15 * criticalThreadComputeUs
   );

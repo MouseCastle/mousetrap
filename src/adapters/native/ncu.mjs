@@ -73,12 +73,13 @@ function durationToUs(val, unit = '') {
 }
 
 function bytesFromUnit(val, unit = '') {
-  if (val == null) return 0;
+  if (val == null) return null;
   const u = String(unit || '').trim().toLowerCase();
+  if (!u || /^(?:b|byte|bytes)(?:\/.*)?$/.test(u)) return Math.round(val);
   if (/^(?:g|gi)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024 * 1024 * 1024);
   if (/^(?:m|mi)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024 * 1024);
   if (/^(?:k|ki)b(?:yte)?s?(?:\/.*)?$/.test(u)) return Math.round(val * 1024);
-  return Math.round(val); // default byte / B / byte/block
+  return null; // unrecognized non-byte unit -> do not fabricate byte counts
 }
 
 const METRIC_MAP = [
@@ -91,6 +92,7 @@ const METRIC_MAP = [
   { key: 'globalLdSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld\.ratio$/i },
   { key: 'globalStSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st\.ratio$/i },
   { key: 'excessiveGlobalSectors', re: /^(?:derived__memory_l2_theoretical_sectors_global_excessive|memory_l2_theoretical_sectors_global_excessive|l2 theoretical sectors global excessive)$/i },
+  { key: 'idealGlobalSectors',    re: /^(?:derived__memory_l2_theoretical_sectors_global_ideal|memory_l2_theoretical_sectors_global_ideal|l2 theoretical sectors global ideal)$/i },
   { key: 'totalGlobalSectors',    re: /^(?:memory_l2_theoretical_sectors_global|derived__memory_l2_theoretical_sectors_global|l2 theoretical sectors global)$/i },
   { key: 'l1GlobalLdBytes',       re: /^l1tex__t_bytes_pipe_lsu_mem_global_op_ld\.sum$/i, isBytes: true },
   { key: 'dramBytesRead',         re: /^dram__bytes_read\.sum$/i, isBytes: true },
@@ -134,11 +136,45 @@ function matchMetric(name) {
   return null;
 }
 
+function extractShortKernelName(kernelName) {
+  const raw = String(kernelName || '').trim();
+  if (!raw) return '';
+  if (/^_Z/.test(raw)) return demangleCudaSymbolShort(raw);
+  const beforeArgs = raw.split('(')[0].replace(/^(?:void|__global__\s+void)\s+/, '').trim();
+  // Strip template args while preserving namespace leaf if needed
+  const noTpl = beforeArgs.replace(/<[^>]*>/g, '').trim();
+  const leaf = noTpl.includes('::') ? noTpl.split('::').pop().trim() : noTpl;
+  return leaf || beforeArgs;
+}
+
+function normalizeKernelSignature(name) {
+  let s = String(name || '').trim();
+  if (!s) return '';
+  s = s.replace(/^(?:__global__\s+)?(?:void|int|float|double|bool)\s+/, '');
+  s = s.replace(/\s+/g, ' ');
+  s = s.replace(/\s*([<>(),*&:])\s*/g, '$1');
+  return s;
+}
+
+function normalizeArchCompat(raw) {
+  if (!raw) return null;
+  const s = String(raw).trim().toLowerCase();
+  const mSm = s.match(/(?:sm_|compute_)(\d+)/);
+  if (mSm) return `sm_${mSm[1]}`;
+  const mCc = s.match(/^(\d+)\.(\d+)$/);
+  if (mCc) return `sm_${mCc[1]}${mCc[2]}`;
+  return null;
+}
+
 function emptyRec(kernelName, id) {
   return {
     id,
     kernelName,
-    shortName: demangleCudaSymbolShort(kernelName.split('(')[0].replace(/^void\s+/, '').trim()),
+    shortName: extractShortKernelName(kernelName),
+    device: null,
+    context: null,
+    stream: null,
+    cc: null,
     blockSize: null,
     gridSize: null,
     durationUs: null,
@@ -150,6 +186,7 @@ function emptyRec(kernelName, id) {
     globalLdSectorsPerReq: null,
     globalStSectorsPerReq: null,
     excessiveGlobalSectors: null,
+    idealGlobalSectors: null,
     totalGlobalSectors: null,
     excessiveSectorsPct: null,
     l1GlobalLdBytes: null,
@@ -177,6 +214,36 @@ function emptyRec(kernelName, id) {
   };
 }
 
+/**
+ * Compute ideal L1 sectors/request ONLY for packed, aligned, disjoint contiguous spans:
+ *   ceil(activeLanes * accessBytes / 32)
+ * Returns null if width is unknown/mixed or access pattern is not packed contiguous.
+ */
+export function computeIdealSectorsPerReq({ accessBytes, activeLanes = 32, pattern = 'contiguous' } = {}) {
+  if (accessBytes == null || !Number.isFinite(Number(accessBytes)) || Number(accessBytes) <= 0) return null;
+  const lanes = Number.isFinite(Number(activeLanes)) && Number(activeLanes) > 0
+    ? Math.min(32, Math.max(1, Number(activeLanes)))
+    : 32;
+  if (pattern === 'broadcast') {
+    return Math.max(1, Math.ceil(Number(accessBytes) / 32));
+  }
+  if (pattern !== 'contiguous') return null;
+  return Math.max(1, Math.ceil((lanes * Number(accessBytes)) / 32));
+}
+
+function resolveUniformAccessBytes(explicitBytes, ptxWidths) {
+  if (explicitBytes != null && Number.isFinite(Number(explicitBytes)) && Number(explicitBytes) > 0) {
+    return { widthBytes: Number(explicitBytes), status: 'known-uniform', widths: [Number(explicitBytes)] };
+  }
+  if (Array.isArray(ptxWidths) && ptxWidths.length === 1) {
+    return { widthBytes: ptxWidths[0], status: 'known-uniform', widths: ptxWidths };
+  }
+  if (Array.isArray(ptxWidths) && ptxWidths.length > 1) {
+    return { widthBytes: null, status: 'mixed', widths: ptxWidths };
+  }
+  return { widthBytes: null, status: 'unknown', widths: [] };
+}
+
 export function classifyNcuKernel(rec, opts = {}) {
   const stalls = {
     long_scoreboard: rec.stallLongScoreboard,
@@ -200,41 +267,146 @@ export function classifyNcuKernel(rec, opts = {}) {
   const banks = rec.smemBankConflicts || 0;
   const occ = rec.achievedOccupancyPct;
 
+  const uncertainty = Array.isArray(rec.uncertainty) ? [...rec.uncertainty] : [];
+  if (rec.durationUs != null) {
+    uncertainty.push('NCU durationUs reflects isolated kernel replay under profiler instrumentation; do not use it as the production application wall-time baseline.');
+  }
+
+  // Derive L2 excessive sector percentage from measured hardware counters (preferred over L1 sectors/req guesses)
+  let totalGlobalSectors = rec.totalGlobalSectors;
+  let excessiveGlobalSectors = rec.excessiveGlobalSectors;
+  let excessiveSource = null;
+
+  if (totalGlobalSectors != null && totalGlobalSectors > 0) {
+    if (excessiveGlobalSectors != null) {
+      excessiveSource = 'l2-excessive-counter';
+    } else if (rec.idealGlobalSectors != null && rec.idealGlobalSectors >= 0) {
+      excessiveGlobalSectors = Math.max(0, totalGlobalSectors - rec.idealGlobalSectors);
+      excessiveSource = 'l2-actual-vs-ideal';
+    }
+  }
+  // Fallback to matched `--page source` measured excessive sectors when kernel-level counter is absent
+  if (excessiveSource == null && Array.isArray(rec.uncoalescedLines) && rec.uncoalescedLines.length > 0) {
+    const srcTot = rec.uncoalescedLines.reduce((a, l) => a + (Number(l.sectors) || 0), 0);
+    const srcExc = rec.uncoalescedLines.reduce((a, l) => a + (Number(l.excessiveSectors) || 0), 0);
+    if (srcTot > 0 && srcExc > 0) {
+      totalGlobalSectors = srcTot;
+      excessiveGlobalSectors = srcExc;
+      excessiveSource = 'ncu-source-page';
+    }
+  }
+
   const excessiveSectorsPct = (
-    rec.totalGlobalSectors != null &&
-    rec.totalGlobalSectors > 0 &&
-    rec.excessiveGlobalSectors != null
+    totalGlobalSectors != null &&
+    totalGlobalSectors > 0 &&
+    excessiveGlobalSectors != null
   )
-    ? +((rec.excessiveGlobalSectors / rec.totalGlobalSectors) * 100).toFixed(1)
+    ? +((excessiveGlobalSectors / totalGlobalSectors) * 100).toFixed(1)
     : rec.excessiveSectorsPct ?? null;
 
-  const isNarrowDtype = Boolean(
-    opts.isNarrowDtype ||
-    rec.staticPtx?.memory?.hasNarrowGlobalLoads ||
-    rec.staticPtx?.kernelProfile === 'simt-fp16-bf16' ||
-    rec.staticPtx?.kernelProfile === 'quantized-dequant' ||
-    /(?:fp16|bf16|f16|half|int8|i8|q4|q8)\b/i.test(rec.kernelName || '')
+  // Physics-based L1 sectors/request evaluation:
+  // NEVER infer instruction width from kernel name or tensor dtype.
+  const activeLanes = opts.activeLanes ?? rec.activeThreadsPerWarp ?? 32;
+  const ldWidthInfo = resolveUniformAccessBytes(
+    opts.ldAccessBytes ?? opts.accessBytes ?? null,
+    rec.staticPtx?.memory?.ldGlobalAccessBytes
   );
-  const ldThresh = isNarrowDtype ? 6.0 : 8.0;
-  const stThresh = 8.0;
-  const uncoalescedByExcessive = excessiveSectorsPct != null && excessiveSectorsPct >= 35;
-  const uncoalescedByLd = sec != null && sec >= ldThresh;
-  const uncoalescedBySt = stSec != null && stSec >= stThresh;
+  const stWidthInfo = resolveUniformAccessBytes(
+    opts.stAccessBytes ?? opts.accessBytes ?? null,
+    rec.staticPtx?.memory?.stGlobalAccessBytes
+  );
+  const ldIdeal = ldWidthInfo.widthBytes != null
+    ? computeIdealSectorsPerReq({ accessBytes: ldWidthInfo.widthBytes, activeLanes, pattern: opts.ldPattern || opts.accessPattern || 'contiguous' })
+    : null;
+  const stIdeal = stWidthInfo.widthBytes != null
+    ? computeIdealSectorsPerReq({ accessBytes: stWidthInfo.widthBytes, activeLanes, pattern: opts.stPattern || opts.accessPattern || 'contiguous' })
+    : null;
+
+  const hasMeasuredL2Counter = excessiveSectorsPct != null;
+  const uncoalescedByExcessive = hasMeasuredL2Counter && excessiveSectorsPct >= 35;
+  const l2CounterConfirmsClean = hasMeasuredL2Counter && excessiveSectorsPct < 20;
+
+  // Evaluate L1 load/store sectors per request honestly:
+  //   - If measured L2 counter exists and confirms clean (<20% excessive), do not false-flag L1 sectors/req.
+  //   - If uniform instruction width is known: compare against ceil(activeLanes * widthBytes / 32).
+  //   - If width is unknown or mixed: > 16 sectors/req exceeds even 128-bit full-warp packed contiguous ideal (16);
+  //     values in (4, 16] can be ideal for aligned 64-bit (8) or 128-bit (16) or mixed-width accesses -> emit uncertainty!
+  let uncoalescedByLd = false;
+  let uncoalescedBySt = false;
+  let coalescingEvidence = hasMeasuredL2Counter ? excessiveSource : 'none';
+  let coalescingStatus = 'clean';
+
+  if (sec != null && !l2CounterConfirmsClean) {
+    if (ldIdeal != null) {
+      // Allow small tolerance (e.g. unaligned boundary offset) before flagging severe uncoalescing
+      if (sec >= Math.max(ldIdeal * 1.5, ldIdeal + 2)) {
+        uncoalescedByLd = true;
+        coalescingEvidence = 'l1-uniform-width';
+      }
+    } else if (sec > 16.0) {
+      uncoalescedByLd = true;
+      coalescingEvidence = 'l1-exceeds-128b-max';
+    } else if (sec > 4.0 && !hasMeasuredL2Counter) {
+      coalescingStatus = 'verify-coalescing';
+      const widthNote = ldWidthInfo.status === 'mixed'
+        ? `mixed PTX global load widths [${ldWidthInfo.widths.join(', ')}B]`
+        : 'unknown global load instruction width';
+      uncertainty.push(
+        `L1 global load is ${sec} sectors/req with ${widthNote} (aligned full-warp 64-bit=8, 128-bit=16 sectors/req); collect \`derived__memory_l2_theoretical_sectors_global_excessive\` (or \`ncu --page source\`) to distinguish wide vectorized traffic from uncoalesced accesses.`
+      );
+    }
+  }
+
+  if (stSec != null && !l2CounterConfirmsClean) {
+    if (stIdeal != null) {
+      if (stSec >= Math.max(stIdeal * 1.5, stIdeal + 2)) {
+        uncoalescedBySt = true;
+        coalescingEvidence = 'l1-uniform-width';
+      }
+    } else if (stSec > 16.0) {
+      uncoalescedBySt = true;
+      coalescingEvidence = 'l1-exceeds-128b-max';
+    } else if (stSec > 4.0 && !hasMeasuredL2Counter) {
+      coalescingStatus = 'verify-coalescing';
+      const widthNote = stWidthInfo.status === 'mixed'
+        ? `mixed PTX global store widths [${stWidthInfo.widths.join(', ')}B]`
+        : 'unknown global store instruction width';
+      uncertainty.push(
+        `L1 global store is ${stSec} sectors/req with ${widthNote} (aligned full-warp 64-bit=8, 128-bit=16 sectors/req); collect \`derived__memory_l2_theoretical_sectors_global_excessive\` to verify store coalescing.`
+      );
+    }
+  }
+
   const isUncoalesced = uncoalescedByExcessive || uncoalescedByLd || uncoalescedBySt;
+  if (isUncoalesced) coalescingStatus = 'uncoalesced';
 
   const findings = [];
   if (isUncoalesced) {
     const parts = [];
-    if (uncoalescedByLd) parts.push(`global load ${sec} sectors/req (threshold >= ${ldThresh}${isNarrowDtype ? ' for FP16/BF16/INT8 narrow loads where ideal is 1-2' : ', ideal <= 4 for 128B warp coalescing'})`);
-    if (uncoalescedBySt) parts.push(`global store ${stSec} sectors/req (threshold >= ${stThresh})`);
-    if (uncoalescedByExcessive) parts.push(`excessive L2 global sectors ${excessiveSectorsPct}% (${rec.excessiveGlobalSectors}/${rec.totalGlobalSectors})`);
+    if (uncoalescedByLd) {
+      parts.push(
+        ldIdeal != null
+          ? `L1 global load ${sec} sectors/req (uniform ${ldWidthInfo.widthBytes}B/lane, activeLanes=${activeLanes} -> contiguous ideal ${ldIdeal} sectors/req)`
+          : `L1 global load ${sec} sectors/req (> 16 sectors/req max for packed 128-bit full-warp access)`
+      );
+    }
+    if (uncoalescedBySt) {
+      parts.push(
+        stIdeal != null
+          ? `L1 global store ${stSec} sectors/req (uniform ${stWidthInfo.widthBytes}B/lane, activeLanes=${activeLanes} -> contiguous ideal ${stIdeal} sectors/req)`
+          : `L1 global store ${stSec} sectors/req (> 16 sectors/req max for packed 128-bit full-warp access)`
+      );
+    }
+    if (uncoalescedByExcessive) {
+      parts.push(`L2 excessive global sectors ${excessiveSectorsPct}% (${excessiveGlobalSectors}/${totalGlobalSectors} via ${excessiveSource})`);
+    }
     findings.push(`Uncoalesced global memory traffic: ${parts.join('; ')}.`);
   }
   if (banks > 0 && topStall?.reason === 'short_scoreboard') {
     findings.push(`Shared-memory bank conflicts (${banks.toLocaleString()}) paired with short_scoreboard stalls (${topStall.value}); pad shared tile stride or swizzle.`);
   }
   if (dram != null && dram >= 60 && (sm == null || dram >= sm)) {
-    findings.push(`DRAM/HBM bandwidth saturated at ${dram}% of sustained peak (SM ${sm ?? '?'}%); reduce bytes moved (quantize, fuse passes, improve L2 reuse).`);
+    findings.push(`High DRAM/HBM throughput (${dram}% of sustained peak vs SM ${sm ?? '?'}%); likely memory-bandwidth limited — reduce bytes moved (quantize, fuse passes, improve L2 reuse) and verify whether cache vs DRAM traffic dominates.`);
   }
   if (tc != null && tc >= 55) {
     findings.push(`Tensor Core pipe active at ${tc}% of peak sustained active cycles (prefill compute-bound regime).`);
@@ -249,7 +421,7 @@ export function classifyNcuKernel(rec, opts = {}) {
   const totalBlocks = parseDim3Total(rec.gridSizeMetric ?? rec.gridSize);
   const threadsPerBlock = parseDim3Total(rec.blockSizeMetric ?? rec.blockSize);
   const resolvedNumSms = rec.numSms ?? opts.numSms ?? opts.gpuPreset?.numSms ?? null;
-  const archHint = opts.arch || opts.gpuPreset?.arch || rec.staticPtx?.arch || 'sm_86';
+  const archHint = opts.arch || opts.gpuPreset?.arch || normalizeArchCompat(rec.cc) || rec.staticPtx?.arch || 'sm_86';
   const isHotKernel = (opts.totalDurationUs > 0 && rec.durationUs != null)
     ? ((rec.durationUs / opts.totalDurationUs) >= 0.10)
     : true;
@@ -296,7 +468,7 @@ export function classifyNcuKernel(rec, opts = {}) {
   let action = 'Inspect next hotter kernel on the critical path.';
   if (isUncoalesced) {
     verdict = 'NCU_UNCOALESCED_GLOBAL';
-    action = 'Reorganize global tensor layout/indexing so consecutive warp lanes access contiguous 128B sectors (or use float4/half8 vectorized loads).';
+    action = 'Reorganize global memory layout/indexing so consecutive active lanes access contiguous 32B/128B sectors (verify alignment and avoid strided gathers/scatters).';
   } else if (banks > 0 && topStall?.reason === 'short_scoreboard') {
     verdict = 'NCU_SMEM_BANK_CONFLICT';
     action = 'Apply XOR shared-memory swizzle or +1/+4 element stride padding on shared tiles to eliminate bank conflicts.';
@@ -334,13 +506,23 @@ export function classifyNcuKernel(rec, opts = {}) {
     ...rec,
     totalBlocks,
     threadsPerBlock,
+    excessiveGlobalSectors,
+    totalGlobalSectors,
     excessiveSectorsPct,
-    isNarrowDtype,
+    coalescing: {
+      status: coalescingStatus,
+      evidence: coalescingEvidence,
+      ldIdealSectorsPerReq: ldIdeal,
+      stIdealSectorsPerReq: stIdeal,
+      ldWidthStatus: ldWidthInfo.status,
+      stWidthStatus: stWidthInfo.status
+    },
     ...(launchGeometry ? { launchGeometry } : {}),
     stalls,
     topStall,
     verdict,
     findings,
+    uncertainty: [...new Set(uncertainty)],
     action
   };
 }
@@ -363,6 +545,10 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
   const colIdx = (re) => hdr.findIndex(c => re.test(c));
   const kCol = colIdx(/^kernel name$/i);
   const idCol = colIdx(/^id$/i);
+  const devCol = colIdx(/^device$/i);
+  const ctxCol = colIdx(/^context$/i);
+  const strCol = colIdx(/^stream$/i);
+  const ccCol = colIdx(/^cc$/i);
   const blkCol = colIdx(/^block size$/i);
   const grdCol = colIdx(/^grid size$/i);
   const mNameCol = colIdx(/^metric name$/i);
@@ -373,6 +559,7 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
   const smemTrack = new WeakMap(); // { alloc: number|null, parts: number }
   const matchedFieldsSet = new Set();
   const unrecognizedMetricsSet = new Set();
+  const unitWarnings = [];
 
   const applyMetric = (rec, spec, val, unit) => {
     matchedFieldsSet.add(spec.key);
@@ -380,6 +567,10 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
       rec.durationUs = durationToUs(val, unit);
     } else if (spec.isBytes) {
       const bytes = bytesFromUnit(val, unit);
+      if (bytes == null) {
+        unitWarnings.push(`Ignored metric \`${spec.key}\` with unrecognized byte unit \`${unit}\`.`);
+        return;
+      }
       if (spec.key === 'sharedMemBytes' || spec.additiveSmem) {
         let tr = smemTrack.get(rec);
         if (!tr) { tr = { alloc: null, parts: 0 }; smemTrack.set(rec, tr); }
@@ -403,22 +594,56 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
   const isLongFormat = mNameCol >= 0 && mValCol >= 0;
 
   if (isLongFormat) {
+    // When `ID` column is absent, group contiguous metric rows per (device, context, stream, kernelName)
+    // and open a fresh launch record whenever the same metric repeats.
+    const implicitLaunchCount = new Map();
+    const seenMetricsByKey = new Map();
+
     for (let i = hdrIdx + 1; i < rows.length; i++) {
       const r = rows[i];
       if (isNcuSourceHeaderRow(r)) break; // Stop before trailing `--page source` section
       if (r[0] && /^==PROF==/i.test(r[0])) continue;
       const kName = r[kCol];
       if (!kName) continue;
-      const id = idCol >= 0 ? r[idCol] : String(i);
-      const mapKey = `${id}::${kName}`;
+      const dev = devCol >= 0 ? (r[devCol] || '') : '';
+      const ctx = ctxCol >= 0 ? (r[ctxCol] || '') : '';
+      const str = strCol >= 0 ? (r[strCol] || '') : '';
+      const rawMetricName = String(r[mNameCol] || '').trim();
+
+      let id;
+      let mapKey;
+      if (idCol >= 0 && r[idCol] !== '') {
+        id = r[idCol];
+        mapKey = `${id}::${dev}::${ctx}::${str}::${kName}`;
+      } else {
+        const baseKey = `${dev}::${ctx}::${str}::${kName}`;
+        let idx = implicitLaunchCount.get(baseKey) ?? 0;
+        let candKey = `implicit#${idx}::${baseKey}`;
+        const seen = seenMetricsByKey.get(candKey);
+        if (seen && rawMetricName && seen.has(rawMetricName)) {
+          idx += 1;
+          implicitLaunchCount.set(baseKey, idx);
+          candKey = `implicit#${idx}::${baseKey}`;
+        } else if (!implicitLaunchCount.has(baseKey)) {
+          implicitLaunchCount.set(baseKey, 0);
+        }
+        id = String(idx);
+        mapKey = candKey;
+      }
+
       if (!byKey.has(mapKey)) {
         const rec = emptyRec(kName, id);
+        if (dev) rec.device = dev;
+        if (ctx) rec.context = ctx;
+        if (str) rec.stream = str;
+        if (ccCol >= 0 && r[ccCol]) rec.cc = r[ccCol];
         if (blkCol >= 0 && r[blkCol]) rec.blockSize = r[blkCol];
         if (grdCol >= 0 && r[grdCol]) rec.gridSize = r[grdCol];
         byKey.set(mapKey, rec);
+        seenMetricsByKey.set(mapKey, new Set());
       }
       const rec = byKey.get(mapKey);
-      const rawMetricName = String(r[mNameCol] || '').trim();
+      if (rawMetricName) seenMetricsByKey.get(mapKey).add(rawMetricName);
       const spec = matchMetric(rawMetricName);
       if (!spec) {
         if (rawMetricName && !NCU_META_COL_RE.test(rawMetricName)) {
@@ -454,8 +679,15 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
       if (r[0] && /^==PROF==/i.test(r[0])) continue;
       const kName = r[kCol];
       if (!kName) continue;
-      const id = idCol >= 0 ? r[idCol] : String(i - startRow);
+      const dev = devCol >= 0 ? (r[devCol] || '') : '';
+      const ctx = ctxCol >= 0 ? (r[ctxCol] || '') : '';
+      const str = strCol >= 0 ? (r[strCol] || '') : '';
+      const id = (idCol >= 0 && r[idCol] !== '') ? r[idCol] : String(i - startRow);
       const rec = emptyRec(kName, id);
+      if (dev) rec.device = dev;
+      if (ctx) rec.context = ctx;
+      if (str) rec.stream = str;
+      if (ccCol >= 0 && r[ccCol]) rec.cc = r[ccCol];
       if (blkCol >= 0 && r[blkCol]) rec.blockSize = r[blkCol];
       if (grdCol >= 0 && r[grdCol]) rec.gridSize = r[grdCol];
       for (const { c, spec, unit } of metricCols) {
@@ -463,7 +695,10 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
         if (val == null) continue;
         applyMetric(rec, spec, val, unit);
       }
-      byKey.set(`${id}::${kName}`, rec);
+      // Include row index suffix if duplicate (id, dev, ctx, str, kName) row appears so launches are never silently overwritten
+      let mapKey = `${id}::${dev}::${ctx}::${str}::${kName}`;
+      if (byKey.has(mapKey)) mapKey = `${mapKey}::row${i}`;
+      byKey.set(mapKey, rec);
     }
   }
 
@@ -474,7 +709,7 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
     .sort((a, b) => (b.durationUs || 0) - (a.durationUs || 0));
 
   const missingCoreFields = [];
-  const warnings = [];
+  const warnings = [...new Set(unitWarnings)];
   let status = 'ok';
   const unrecognizedSample = [...unrecognizedMetricsSet].slice(0, 8);
 
@@ -559,7 +794,7 @@ export function parseNcuSourceCsv(csvText) {
     }
   }
 
-  const agg = new Map(); // `${file}:${line}` -> stats
+  const agg = new Map(); // `${kernelName}::${file}:${line}` -> stats
   for (let i = hdrIdx + 1; i < rows.length; i++) {
     const r = rows[i];
     const rawFile = String(r[fileCol] || '').replace(/\\/g, '/').trim();
@@ -572,14 +807,15 @@ export function parseNcuSourceCsv(csvText) {
     for (const c of excessiveCols) excessiveSectors += (toNum(r[c]) || 0);
     if (sectors <= 0 && excessiveSectors <= 0) continue;
 
-    const key = `${rawFile}:${lineNo}`;
+    const kName = kernelCol >= 0 ? (r[kernelCol] || null) : null;
+    const key = `${kName || ''}::${rawFile}:${lineNo}`;
     let rec = agg.get(key);
     if (!rec) {
       rec = {
         file: rawFile,
         basename: rawFile.split('/').pop(),
         line: lineNo,
-        kernelName: kernelCol >= 0 ? (r[kernelCol] || null) : null,
+        kernelName: kName,
         sectors: 0,
         excessiveSectors: 0,
         code: codeCol >= 0 ? String(r[codeCol] || '').trim() : ''
@@ -612,23 +848,134 @@ export function parseNcuSourceCsv(csvText) {
   return { ok: true, profiler: 'ncu-source', uncoalescedLines, schemaHealth };
 }
 
+function addToBucket(map, key, val) {
+  if (!key) return;
+  let arr = map.get(key);
+  if (!arr) { arr = []; map.set(key, arr); }
+  arr.push(val);
+}
+
+function filterCompatiblePtxCandidates(candidates, nk) {
+  if (candidates.length <= 1) return candidates;
+  const nkArch = normalizeArchCompat(nk.cc) || normalizeArchCompat(nk.arch);
+  if (!nkArch) return candidates;
+  const archMatched = candidates.filter(c => {
+    const pkArch = normalizeArchCompat(c.arch || c.occupancy?.arch);
+    return !pkArch || pkArch === nkArch;
+  });
+  return archMatched.length > 0 ? archMatched : candidates;
+}
+
+function summarizePtxCandidate(pk) {
+  return {
+    kernelName: pk.kernelName,
+    shortName: pk.shortName || extractShortKernelName(pk.kernelName),
+    arch: pk.arch || pk.occupancy?.arch || null,
+    registers: pk.registers ?? null
+  };
+}
+
+/**
+ * Deterministic, order-invariant PTX + NCU join:
+ *   1. Unique exact kernelName match (with compatible arch/cc if present)
+ *   2. Unique normalized signature match (preserving namespaces/templates/overloads)
+ *   3. Unique compatible shortName match
+ * Ambiguous candidate sets NEVER fabricate static facts: the runtime NCU row is preserved
+ * with `staticPtxJoin: { status: 'ambiguous', candidates }` and an uncertainty note.
+ */
 export function fusePtxAndNcu(ptxKernels = [], ncuKernels = [], opts = {}) {
+  const byExact = new Map();
+  const bySig = new Map();
   const byShort = new Map();
+
   for (const pk of ptxKernels) {
-    const base = (pk.shortName || pk.kernelName || '').replace(/<.*>$/, '');
-    if (!byShort.has(base)) byShort.set(base, pk);
-    byShort.set(pk.kernelName, pk);
+    const exact = String(pk.kernelName || '').trim();
+    const sig = normalizeKernelSignature(exact);
+    const shortKey = extractShortKernelName(pk.shortName || exact);
+    addToBucket(byExact, exact, pk);
+    addToBucket(bySig, sig, pk);
+    addToBucket(byShort, shortKey, pk);
   }
+
   const totalDurationUs = ncuKernels.reduce((acc, k) => acc + (k.durationUs || 0), 0);
+
   return ncuKernels.map(nk => {
-    const base = (nk.shortName || nk.kernelName || '').replace(/<.*>$/, '');
-    const matched = byShort.get(nk.kernelName) || byShort.get(base) || null;
-    if (!matched) return nk;
+    const exact = String(nk.kernelName || '').trim();
+    const sig = normalizeKernelSignature(exact);
+    const shortKey = extractShortKernelName(nk.shortName || exact);
+
+    let matched = null;
+    let matchTier = null;
+    let ambiguousCandidates = [];
+
+    const exactCands = filterCompatiblePtxCandidates(byExact.get(exact) || [], nk);
+    if (exactCands.length === 1) {
+      matched = exactCands[0];
+      matchTier = 'exact';
+    } else if (exactCands.length > 1) {
+      ambiguousCandidates = exactCands;
+    }
+
+    if (!matched && ambiguousCandidates.length === 0) {
+      const sigCands = filterCompatiblePtxCandidates(bySig.get(sig) || [], nk);
+      if (sigCands.length === 1) {
+        matched = sigCands[0];
+        matchTier = 'signature';
+      } else if (sigCands.length > 1) {
+        ambiguousCandidates = sigCands;
+      }
+    }
+
+    if (!matched && ambiguousCandidates.length === 0) {
+      const shortCands = filterCompatiblePtxCandidates(byShort.get(shortKey) || [], nk);
+      if (shortCands.length === 1) {
+        matched = shortCands[0];
+        matchTier = 'unique_short';
+      } else if (shortCands.length > 1) {
+        ambiguousCandidates = shortCands;
+      }
+    }
+
+    if (ambiguousCandidates.length > 1) {
+      const sortedSummaries = ambiguousCandidates
+        .map(summarizePtxCandidate)
+        .sort((a, b) => String(a.kernelName).localeCompare(String(b.kernelName)));
+      const note = `Ambiguous PTX-to-NCU kernel join for \`${exact}\`: ${sortedSummaries.length} PTX candidates share short name \`${shortKey}\` (${sortedSummaries.map(c => c.kernelName).join(', ')}); omitted static PTX facts instead of guessing.`;
+      const existingUnc = Array.isArray(nk.uncertainty) ? nk.uncertainty : [];
+      return {
+        ...nk,
+        staticPtx: null,
+        staticPtxJoin: {
+          status: 'ambiguous',
+          shortName: shortKey,
+          reason: note,
+          candidates: sortedSummaries
+        },
+        uncertainty: [...new Set([...existingUnc, note])]
+      };
+    }
+
+    if (!matched) {
+      return {
+        ...nk,
+        staticPtxJoin: {
+          status: 'unmatched',
+          candidates: []
+        }
+      };
+    }
+
     const fused = {
       ...nk,
+      staticPtxJoin: {
+        status: 'matched',
+        matchTier,
+        matchedKernel: matched.kernelName
+      },
       staticPtx: {
+        kernelName: matched.kernelName,
         kernelProfile: matched.kernelProfile,
-        arch: matched.arch || null,
+        arch: matched.arch || matched.occupancy?.arch || null,
         registers: matched.registers,
         spillStores: matched.spillStores,
         spillLoads: matched.spillLoads,
@@ -680,15 +1027,34 @@ export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = nu
   const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText, { gpuPreset, arch, numSms });
   let kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed, { gpuPreset, arch, numSms }) : parsed;
   const uncoalescedLines = sourcePage?.uncoalescedLines || [];
+  const totalDurationUs = +kernels.reduce((acc, k) => acc + (k.durationUs || 0), 0).toFixed(2);
+
   if (uncoalescedLines.length > 0 && kernels.length > 0) {
-    kernels = kernels.map((k, idx) => {
-      const matchedLines = uncoalescedLines.filter(l => !l.kernelName || l.kernelName === k.kernelName || l.kernelName === k.shortName);
-      if (matchedLines.length > 0) return { ...k, uncoalescedLines: matchedLines };
-      if (idx === 0) return { ...k, uncoalescedLines };
-      return k;
+    const shortCounts = new Map();
+    for (const k of kernels) {
+      const sk = extractShortKernelName(k.shortName || k.kernelName);
+      shortCounts.set(sk, (shortCounts.get(sk) || 0) + 1);
+    }
+
+    kernels = kernels.map(k => {
+      const kSig = normalizeKernelSignature(k.kernelName);
+      const kShort = extractShortKernelName(k.shortName || k.kernelName);
+      const uniqueShort = (shortCounts.get(kShort) || 0) === 1;
+
+      const matchedLines = uncoalescedLines.filter(l => {
+        if (!l.kernelName) return kernels.length === 1;
+        if (l.kernelName === k.kernelName) return true;
+        if (normalizeKernelSignature(l.kernelName) === kSig) return true;
+        if (uniqueShort && extractShortKernelName(l.kernelName) === kShort) return true;
+        return false;
+      });
+
+      if (matchedLines.length === 0) return k;
+      // Re-classify with matched `--page source` excessive sector evidence attached
+      return classifyNcuKernel({ ...k, uncoalescedLines: matchedLines }, { gpuPreset, arch, numSms, totalDurationUs });
     });
   }
-  const totalDurationUs = +kernels.reduce((acc, k) => acc + (k.durationUs || 0), 0).toFixed(2);
+
   return {
     ok: true,
     profiler: 'ncu',

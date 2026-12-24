@@ -164,16 +164,40 @@ function estimatePtxStaticSmemBytes(body) {
   return total;
 }
 
+function ptxScalarTypeBytes(typeToken) {
+  switch (String(typeToken || '').toLowerCase()) {
+    case 'b8': case 'u8': case 's8': return 1;
+    case 'b16': case 'u16': case 's16': case 'f16': case 'bf16': return 2;
+    case 'b32': case 'u32': case 's32': case 'f32': return 4;
+    case 'b64': case 'u64': case 's64': case 'f64': return 8;
+    case 'b128': return 16;
+    default: return null;
+  }
+}
+
 function countGlobalOps(body, opKind) {
   const re = new RegExp(`\\b${opKind}\\.global(?:\\.[A-Za-z0-9_]+)*\\b`, 'g');
   let scalar = 0;
   let vec = 0;
+  const widthSet = new Set();
   let m;
   while ((m = re.exec(body)) !== null) {
-    if (/\.v[24]\b/.test(m[0])) vec++;
+    const op = m[0];
+    const vecM = op.match(/\.v([24])\b/);
+    const vecMult = vecM ? parseInt(vecM[1], 10) : 1;
+    if (vecM) vec++;
     else scalar++;
+    const tokens = op.split('.');
+    for (let i = tokens.length - 1; i >= 2; i--) {
+      const b = ptxScalarTypeBytes(tokens[i]);
+      if (b != null) {
+        widthSet.add(b * vecMult);
+        break;
+      }
+    }
   }
-  return { scalar, vec };
+  const accessBytes = [...widthSet].sort((a, b) => a - b);
+  return { scalar, vec, accessBytes };
 }
 
 export function demangleCudaSymbolShort(name) {
@@ -218,30 +242,76 @@ function parsePtxOperands(rest) {
     .filter(Boolean);
 }
 
+function extractPtxWriteTargets(stmt) {
+  // Stores/branches/barriers do not write a destination register in operand 0
+  if (/^(?:st|bra|bar|barrier|mbarrier|ret|exit|prefetch|cp\.async|fence|membar)\b/.test(stmt)) return [];
+  const m = stmt.match(/^[A-Za-z][A-Za-z0-9_.]*\s+(.+)$/);
+  if (!m) return [];
+  const firstOp = m[1].trim();
+  // Vector destination `{ %r1, %r2 }`
+  if (firstOp.startsWith('{')) {
+    const closeIdx = firstOp.indexOf('}');
+    if (closeIdx > 0) {
+      return firstOp.slice(1, closeIdx).split(',').map(s => s.trim()).filter(s => /^%[A-Za-z0-9_]+$/.test(s));
+    }
+    return [];
+  }
+  const op0 = firstOp.split(',')[0].trim();
+  // Optional predicate pair `p|q`
+  if (op0.includes('|')) {
+    return op0.split('|').map(s => s.trim()).filter(s => /^%[A-Za-z0-9_]+$/.test(s));
+  }
+  return /^%[A-Za-z0-9_]+$/.test(op0) ? [op0] : [];
+}
+
 /**
  * Forward register-provenance pass inside a PTX `.entry` body:
  * detects `%tid.x` (including global tid `blockIdx.x * blockDim.x + threadIdx.x`)
  * multiplied by a `.param`-loaded runtime register feeding `ld.global` / `st.global`.
+ * Invalidates overwritten destination registers, predicated writes, and ambiguous branch merges.
  */
 export function analyzePtxRuntimeStride(body) {
   const tidRegs = new Set(['%tid.x']);
   const tyRegs = new Set(['%tid.y', '%tid.z']);
   const paramRegs = new Map();   // reg -> paramSymbol
   const stridedRegs = new Map(); // reg -> { kind, paramReg, paramName, mulInst }
+  const modifiedSinceBranch = new Set();
+  let sawConditionalBranch = false;
   const hits = [];
+
+  const killReg = (reg) => {
+    if (!reg || reg === '%tid.x' || reg === '%tid.y' || reg === '%tid.z') return;
+    tidRegs.delete(reg);
+    tyRegs.delete(reg);
+    paramRegs.delete(reg);
+    stridedRegs.delete(reg);
+  };
 
   const clean = String(body || '')
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
     .replace(/\/\/[^\n]*/g, '');
 
   for (const rawStmt of clean.split(/[;\n]/)) {
-    const stmt = rawStmt.replace(/^@!?%p\d+\s+/, '').trim();
-    if (!stmt || stmt.startsWith('.') || stmt.endsWith(':')) continue;
+    const trimmed = rawStmt.trim();
+    if (!trimmed || trimmed.startsWith('.')) continue;
 
-    // 1. Parameter load: `ld.param.u32 %r2, [stride_param]`
-    const ldParamM = stmt.match(/^ld\.param(?:\.[a-z0-9]+)+\s+(%[A-Za-z0-9_]+)\s*,\s*\[([^\]]+)\]/);
-    if (ldParamM) {
-      paramRegs.set(ldParamM[1], ldParamM[2].trim());
+    // Conservative branch-merge invalidation: at a join label following a conditional branch,
+    // any register modified inside the branch arm cannot be proven to hold a single provenance.
+    if (trimmed.endsWith(':')) {
+      if (sawConditionalBranch && modifiedSinceBranch.size > 0) {
+        for (const r of modifiedSinceBranch) killReg(r);
+        modifiedSinceBranch.clear();
+      }
+      continue;
+    }
+
+    const predM = trimmed.match(/^@!?%p\d+\s+(.+)$/);
+    const isPredicated = Boolean(predM);
+    const stmt = predM ? predM[1].trim() : trimmed;
+    if (!stmt || stmt.startsWith('.')) continue;
+
+    if (/^bra\b/.test(stmt)) {
+      if (isPredicated) sawConditionalBranch = true;
       continue;
     }
 
@@ -251,26 +321,58 @@ export function analyzePtxRuntimeStride(body) {
       const addrReg = globMemM[1];
       if (stridedRegs.has(addrReg)) {
         const info = stridedRegs.get(addrReg);
-        hits.push({ ...info, memInst: stmt });
+        hits.push({ ...info, memInst: stmt, predicated: isPredicated });
+      }
+      // If `ld.global` writes destination register(s), invalidate their prior provenance
+      if (stmt.startsWith('ld.global')) {
+        for (const dst of extractPtxWriteTargets(stmt)) {
+          killReg(dst);
+          if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        }
       }
       continue;
     }
 
-    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs
+    // Predicated register writes merge old and new values per-lane -> invalidate destination conservatively
+    if (isPredicated) {
+      for (const dst of extractPtxWriteTargets(stmt)) {
+        killReg(dst);
+        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+      }
+      continue;
+    }
+
+    // 1. Parameter load: `ld.param.u32 %r2, [stride_param]`
+    const ldParamM = stmt.match(/^ld\.param(?:\.[a-z0-9]+)+\s+(%[A-Za-z0-9_]+)\s*,\s*\[([^\]]+)\]/);
+    if (ldParamM) {
+      const dst = ldParamM[1];
+      killReg(dst);
+      paramRegs.set(dst, ldParamM[2].trim());
+      if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+      continue;
+    }
+
+    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs (kill-before-write)
     const movCvtM = stmt.match(/^(?:mov|cvt)(?:\.[a-z0-9]+)+\s+(.+)$/);
     if (movCvtM) {
       const ops = parsePtxOperands(movCvtM[1]);
       if (ops.length >= 2) {
         const [dst, src] = ops;
-        if (tidRegs.has(src)) tidRegs.add(dst);
-        if (tyRegs.has(src)) tyRegs.add(dst);
-        if (paramRegs.has(src)) paramRegs.set(dst, paramRegs.get(src));
-        if (stridedRegs.has(src)) stridedRegs.set(dst, stridedRegs.get(src));
+        const srcTid = tidRegs.has(src);
+        const srcTy = tyRegs.has(src);
+        const srcParam = paramRegs.has(src) ? paramRegs.get(src) : null;
+        const srcStrided = stridedRegs.has(src) ? stridedRegs.get(src) : null;
+        killReg(dst);
+        if (srcTid) tidRegs.add(dst);
+        if (srcTy) tyRegs.add(dst);
+        if (srcParam != null) paramRegs.set(dst, srcParam);
+        if (srcStrided != null) stridedRegs.set(dst, srcStrided);
+        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
 
-    // 4. `mul` / `mad`: detect `tidReg * paramReg` (or propagate `stridedReg * const` element scale)
+    // 4. `mul` / `mad` (including `mul.wide`, `mad.wide`, `mad.lo`): detect `tidReg * paramReg`
     const mulMadM = stmt.match(/^(mul|mad)(?:\.[a-z0-9]+)+\s+(.+)$/);
     if (mulMadM) {
       const op = mulMadM[1];
@@ -281,41 +383,56 @@ export function analyzePtxRuntimeStride(body) {
         const bTid = tidRegs.has(b);
         const aParam = paramRegs.has(a);
         const bParam = paramRegs.has(b);
+        const cTid = Boolean(c && tidRegs.has(c));
+        const cTy = Boolean(c && tyRegs.has(c));
+        const aStrided = stridedRegs.get(a) || null;
+        const bStrided = stridedRegs.get(b) || null;
+        const cStrided = (op === 'mad' && c) ? (stridedRegs.get(c) || null) : null;
+        const pNameA = aParam ? paramRegs.get(a) : null;
+        const pNameB = bParam ? paramRegs.get(b) : null;
 
+        killReg(dst);
         if ((aTid && bParam) || (bTid && aParam)) {
           const pReg = aParam ? a : b;
-          const pName = paramRegs.get(pReg);
-          const hasUnitTy = op === 'mad' && c && tyRegs.has(c);
+          const pName = aParam ? pNameA : pNameB;
+          const hasUnitTy = op === 'mad' && cTy;
           stridedRegs.set(dst, {
             kind: hasUnitTy ? 'definite-uncoalesced' : 'parametric-stride',
             paramReg: pReg,
             paramName: pName,
             mulInst: stmt
           });
-        } else if (op === 'mad' && c && tidRegs.has(c) && !aTid && !bTid) {
+        } else if (op === 'mad' && cTid && !aTid && !bTid && !aStrided && !bStrided) {
           // Standard global thread ID: `mad.lo.s32 %r_gid, %ctaid.x, %ntid.x, %r_tx`
           tidRegs.add(dst);
-        } else if (op === 'mad' && c && tyRegs.has(c) && !tidRegs.has(a) && !tidRegs.has(b)) {
+        } else if (op === 'mad' && cTy && !aTid && !bTid && !aStrided && !bStrided) {
           tyRegs.add(dst);
-        } else if (stridedRegs.has(a) || stridedRegs.has(b)) {
-          const base = stridedRegs.get(a) || stridedRegs.get(b);
-          const upgraded = (op === 'mad' && c && tyRegs.has(c))
+        } else if (aStrided || bStrided || cStrided) {
+          const base = aStrided || bStrided || cStrided;
+          const upgraded = (op === 'mad' && cTy)
             ? { ...base, kind: 'definite-uncoalesced' }
             : base;
           stridedRegs.set(dst, upgraded);
         }
+        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
 
-    // 5. `shl`: propagate stridedRegs (e.g. byte-offset `shl.b64 %rd_off, %rd_idx, 2`)
+    // 5. `shl`: propagate stridedRegs / paramRegs / tidRegs (e.g. byte-offset `shl.b64 %rd_off, %rd_idx, 2`)
     const shlM = stmt.match(/^shl(?:\.[a-z0-9]+)+\s+(.+)$/);
     if (shlM) {
       const ops = parsePtxOperands(shlM[1]);
       if (ops.length >= 3) {
         const [dst, src] = ops;
-        if (stridedRegs.has(src)) stridedRegs.set(dst, stridedRegs.get(src));
-        else if (paramRegs.has(src)) paramRegs.set(dst, paramRegs.get(src));
+        const srcStrided = stridedRegs.get(src) || null;
+        const srcParam = paramRegs.has(src) ? paramRegs.get(src) : null;
+        const srcTid = tidRegs.has(src);
+        killReg(dst);
+        if (srcStrided) stridedRegs.set(dst, srcStrided);
+        else if (srcParam != null) paramRegs.set(dst, srcParam);
+        else if (srcTid) tidRegs.add(dst);
+        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
@@ -326,19 +443,34 @@ export function analyzePtxRuntimeStride(body) {
       const ops = parsePtxOperands(addSubM[1]);
       if (ops.length >= 3) {
         const [dst, a, b] = ops;
-        if (stridedRegs.has(a) || stridedRegs.has(b)) {
-          const base = stridedRegs.get(a) || stridedRegs.get(b);
-          const other = stridedRegs.has(a) ? b : a;
-          const upgraded = tyRegs.has(other)
+        const aStrided = stridedRegs.get(a) || null;
+        const bStrided = stridedRegs.get(b) || null;
+        const aTid = tidRegs.has(a);
+        const bTid = tidRegs.has(b);
+        const aTy = tyRegs.has(a);
+        const bTy = tyRegs.has(b);
+        killReg(dst);
+        if (aStrided || bStrided) {
+          const base = aStrided || bStrided;
+          const otherIsTy = aStrided ? bTy : aTy;
+          const upgraded = otherIsTy
             ? { ...base, kind: 'definite-uncoalesced' }
             : base;
           stridedRegs.set(dst, upgraded);
-        } else if (tidRegs.has(a) || tidRegs.has(b)) {
+        } else if (aTid || bTid) {
           tidRegs.add(dst);
-        } else if (tyRegs.has(a) || tyRegs.has(b)) {
+        } else if (aTy || bTy) {
           tyRegs.add(dst);
         }
+        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
       }
+      continue;
+    }
+
+    // 7. Any other instruction writing a destination register kills its old provenance
+    for (const dst of extractPtxWriteTargets(stmt)) {
+      killReg(dst);
+      if (sawConditionalBranch) modifiedSinceBranch.add(dst);
     }
   }
 
@@ -493,6 +625,8 @@ export function parsePtxEntries(ptxText) {
         ldGlobalVec: ldGlob.vec,
         stGlobalScalar: stGlob.scalar,
         stGlobalVec: stGlob.vec,
+        ldGlobalAccessBytes: ldGlob.accessBytes,
+        stGlobalAccessBytes: stGlob.accessBytes,
         ldShared,
         stShared,
         ldMatrix,
@@ -519,10 +653,46 @@ export function parsePtxEntries(ptxText) {
   return blocks;
 }
 
+function normalizeBlockDimInput(raw) {
+  if (raw == null) return { total: null, dims: null, invalid: false };
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return { total: null, dims: null, invalid: true };
+    const t = Math.trunc(raw);
+    return { total: t, dims: [t, 1, 1], invalid: false };
+  }
+  if (Array.isArray(raw)) {
+    const nums = raw.map(Number);
+    if (nums.length === 0 || nums.some(n => !Number.isFinite(n) || n <= 0)) {
+      return { total: null, dims: null, invalid: true };
+    }
+    const [x, y = 1, z = 1] = nums.map(Math.trunc);
+    return { total: x * y * z, dims: [x, y, z], invalid: false };
+  }
+  if (typeof raw === 'object') {
+    const x = Number(raw.x);
+    const y = raw.y != null ? Number(raw.y) : 1;
+    const z = raw.z != null ? Number(raw.z) : 1;
+    if (!Number.isFinite(x) || x <= 0 || !Number.isFinite(y) || y <= 0 || !Number.isFinite(z) || z <= 0) {
+      return { total: null, dims: null, invalid: true };
+    }
+    const xi = Math.trunc(x), yi = Math.trunc(y), zi = Math.trunc(z);
+    return { total: xi * yi * zi, dims: [xi, yi, zi], invalid: false };
+  }
+  const s = String(raw).trim();
+  if (!s) return { total: null, dims: null, invalid: false };
+  const parts = s.match(/\d+/g);
+  if (!parts || parts.length === 0) return { total: null, dims: null, invalid: true };
+  const nums = parts.map(Number);
+  if (nums.some(n => !Number.isFinite(n) || n <= 0)) return { total: null, dims: null, invalid: true };
+  const [x, y = 1, z = 1] = nums;
+  return { total: x * y * z, dims: [x, y, z], invalid: false };
+}
+
 /**
  * Arch-aware 4-factor theoretical SM occupancy calculator (NVIDIA Occupancy Calculator model).
  * Evaluates all four hardware constraints: registers, shared memory (static + dynamic),
  * blockDim (warps/block), and max resident blocks/SM.
+ * Treats `.reqntid` as an exact launch constraint and `.maxntid` strictly as an upper bound.
  */
 export function estimateSmOccupancy({
   arch = 'sm_86',
@@ -534,41 +704,86 @@ export function estimateSmOccupancy({
   hasDynamicSmem = false
 } = {}) {
   const spec = resolveArchSpec(arch);
+  const maxThreadsPerBlock = spec.maxThreadsPerBlock || 1024;
   const uncertainty = [];
+  const conflicts = [];
 
   if (!spec.specExact) {
-    uncertainty.push(`Unknown arch '${arch}'; fell back to sm_86 resource table.`);
+    uncertainty.push(`Unknown/unsupported arch '${arch}'; fell back to sm_86 resource table (theoretical limits are approximate).`);
+  }
+
+  const parsedExplicit = normalizeBlockDimInput(blockDim);
+  if (parsedExplicit.invalid) {
+    conflicts.push(`Invalid explicit blockDim '${JSON.stringify(blockDim)}'; must be positive integer or (x,y,z) dimensions.`);
+  }
+
+  const reqntid = launchBounds?.reqntid > 0 ? Math.trunc(launchBounds.reqntid) : null;
+  const maxntid = launchBounds?.maxntid > 0 ? Math.trunc(launchBounds.maxntid) : null;
+  const minnctapersm = launchBounds?.minnctapersm > 0 ? Math.trunc(launchBounds.minnctapersm) : null;
+
+  if (reqntid && maxntid && reqntid > maxntid) {
+    conflicts.push(`Conflicting PTX launch bounds: .reqntid (${reqntid}) exceeds .maxntid (${maxntid}).`);
   }
 
   let effBlockDim = null;
+  let blockDimDims = parsedExplicit.dims;
   let blockDimSource = 'explicit';
-  if (blockDim != null && blockDim > 0) {
-    effBlockDim = Math.trunc(blockDim);
-  } else if (launchBounds?.reqntid > 0) {
-    effBlockDim = launchBounds.reqntid;
+  let blockDimIsUpperBound = false;
+  let isAssumedScenario = false;
+
+  if (parsedExplicit.total != null && parsedExplicit.total > 0) {
+    effBlockDim = parsedExplicit.total;
+    if (reqntid && effBlockDim !== reqntid) {
+      conflicts.push(`Observed/explicit blockDim (${effBlockDim}) conflicts with PTX .reqntid (${reqntid}).`);
+    }
+    if (maxntid && effBlockDim > maxntid) {
+      conflicts.push(`Observed/explicit blockDim (${effBlockDim}) exceeds PTX .maxntid (${maxntid}) launch upper bound.`);
+    }
+  } else if (reqntid) {
+    effBlockDim = reqntid;
+    blockDimDims = [reqntid, 1, 1];
     blockDimSource = 'reqntid';
-  } else if (launchBounds?.maxntid > 0) {
-    effBlockDim = launchBounds.maxntid;
+  } else if (maxntid) {
+    effBlockDim = maxntid;
+    blockDimDims = [maxntid, 1, 1];
     blockDimSource = 'maxntid';
+    blockDimIsUpperBound = true;
+    isAssumedScenario = true;
+    uncertainty.push(
+      `PTX .maxntid=${maxntid} is only an upper bound (not guaranteed runtime blockDim); theoretical residency shown assumes upper-bound blockDim=${maxntid} (pass --block-dim or NCU launch__block_size for observed per-launch geometry).`
+    );
   } else {
     effBlockDim = 256;
+    blockDimDims = [256, 1, 1];
     blockDimSource = 'assumed_256';
-    uncertainty.push('blockDim not specified and no .reqntid/.maxntid in PTX; occupancy assumes 256 threads/block (pass --block-dim).');
+    isAssumedScenario = true;
+    uncertainty.push('blockDim not specified and no .reqntid/.maxntid in PTX; theoretical residency assumes 256 threads/block (pass --block-dim).');
   }
 
   if (hasDynamicSmem && (!dynamicSmemBytes || dynamicSmemBytes <= 0)) {
+    isAssumedScenario = true;
     uncertainty.push('Kernel declares extern __shared__; pass --dynamic-smem <bytes> for exact smem-limited occupancy.');
   }
 
+  const exceedsMaxBlockThreads = effBlockDim > maxThreadsPerBlock;
+  if (exceedsMaxBlockThreads) {
+    conflicts.push(`blockDim (${effBlockDim}) exceeds hardware maximum ${maxThreadsPerBlock} threads/block on ${spec.arch}.`);
+  }
+
   const warpsPerBlock = Math.max(1, Math.ceil(effBlockDim / 32));
-  const blocksByWarps = Math.floor(spec.maxWarpsPerSm / warpsPerBlock);
+  const blocksByWarps = exceedsMaxBlockThreads ? 0 : Math.floor(spec.maxWarpsPerSm / warpsPerBlock);
   const blocksByMaxBlocks = spec.maxBlocksPerSm;
 
-  const totalSmemBytes = (staticSmemBytes || 0) + (dynamicSmemBytes || 0);
+  const totalSmemBytes = Math.max(0, (staticSmemBytes || 0) + (dynamicSmemBytes || 0));
   let blocksBySmem = Infinity;
   if (totalSmemBytes > 0) {
-    const alignedSmem = Math.ceil(totalSmemBytes / spec.smemAllocUnit) * spec.smemAllocUnit;
-    blocksBySmem = Math.floor(spec.maxSmemBytes / alignedSmem);
+    if (totalSmemBytes > spec.maxSmemBytes) {
+      blocksBySmem = 0;
+      conflicts.push(`Total shared memory (${totalSmemBytes} B) exceeds ${spec.arch} maximum (${spec.maxSmemBytes} B/SM); zero blocks can reside.`);
+    } else {
+      const alignedSmem = Math.ceil(totalSmemBytes / spec.smemAllocUnit) * spec.smemAllocUnit;
+      blocksBySmem = Math.floor(spec.maxSmemBytes / alignedSmem);
+    }
   }
 
   let blocksByRegs = Infinity;
@@ -576,6 +791,7 @@ export function estimateSmOccupancy({
   if (hasRegisters) {
     if (registers > spec.maxRegsPerThread) {
       blocksByRegs = 0;
+      conflicts.push(`Registers per thread (${registers}) exceeds hardware limit (${spec.maxRegsPerThread}); zero blocks can reside.`);
     } else {
       const regsPerWarp = Math.ceil((registers * 32) / spec.regAllocUnit) * spec.regAllocUnit;
       const regsPerSub = Math.floor(spec.regsPerSm / spec.subPartitions);
@@ -587,15 +803,23 @@ export function estimateSmOccupancy({
   }
 
   const activeBlocksPerSm = Math.min(blocksByWarps, blocksByMaxBlocks, blocksByRegs, blocksBySmem);
-  const activeWarpsPerSm = Math.min(spec.maxWarpsPerSm, activeBlocksPerSm * warpsPerBlock);
-  const occupancyPct = hasRegisters || blocksBySmem < blocksByWarps || blocksByMaxBlocks < blocksByWarps
+  const zeroResidency = activeBlocksPerSm <= 0;
+  const activeWarpsPerSm = zeroResidency ? 0 : Math.min(spec.maxWarpsPerSm, activeBlocksPerSm * warpsPerBlock);
+  const occupancyPct = (zeroResidency || hasRegisters || blocksBySmem < blocksByWarps || blocksByMaxBlocks < blocksByWarps)
     ? Math.min(100, Math.round((activeWarpsPerSm / spec.maxWarpsPerSm) * 100))
     : null;
 
+  if (minnctapersm && activeBlocksPerSm < minnctapersm) {
+    conflicts.push(`Theoretical active blocks/SM (${activeBlocksPerSm}) is below PTX .minnctapersm (${minnctapersm}) target.`);
+  }
+  for (const c of conflicts) uncertainty.push(c);
+
   const limiters = [];
-  if (activeWarpsPerSm < spec.maxWarpsPerSm) {
-    if (hasRegisters && blocksByRegs === activeBlocksPerSm && blocksByRegs < blocksByWarps) limiters.push('registers');
-    if (Number.isFinite(blocksBySmem) && blocksBySmem === activeBlocksPerSm && blocksBySmem < blocksByWarps) limiters.push('smem');
+  if (exceedsMaxBlockThreads) {
+    limiters.push('invalid_block_dim');
+  } else if (activeWarpsPerSm < spec.maxWarpsPerSm) {
+    if (hasRegisters && blocksByRegs === activeBlocksPerSm && (blocksByRegs < blocksByWarps || blocksByRegs === 0)) limiters.push('registers');
+    if (Number.isFinite(blocksBySmem) && blocksBySmem === activeBlocksPerSm && (blocksBySmem < blocksByWarps || blocksBySmem === 0)) limiters.push('smem');
     if (blocksByMaxBlocks === activeBlocksPerSm && blocksByMaxBlocks * warpsPerBlock < spec.maxWarpsPerSm) limiters.push('maxBlocks');
     if (blocksByWarps === activeBlocksPerSm && blocksByWarps * warpsPerBlock < spec.maxWarpsPerSm) limiters.push('blockDim');
   }
@@ -604,8 +828,14 @@ export function estimateSmOccupancy({
   return {
     arch: spec.arch,
     archName: spec.name,
+    specExact: spec.specExact,
     blockDim: effBlockDim,
+    blockDimDims,
     blockDimSource,
+    blockDimIsUpperBound,
+    isAssumedScenario,
+    zeroResidency,
+    conflicts,
     warpsPerBlock,
     maxWarpsPerSm: spec.maxWarpsPerSm,
     activeBlocksPerSm,
@@ -795,7 +1025,7 @@ function classifyKernelProfile(ptx) {
   return 'simt-fp32';
 }
 
-function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBytes }) {
+function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBytes, ptxDiagnostic = null }) {
   const registers = ptxasRes ? ptxasRes.registers : null;
   const spillStores = ptxasRes ? ptxasRes.spillStores : 0;
   const spillLoads = ptxasRes ? ptxasRes.spillLoads : 0;
@@ -813,12 +1043,14 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     hasDynamicSmem: ptx.hasDynamicSmem
   });
 
+  const hasPtxBody = Boolean(ptx && ptx.memory);
   const kernelProfile = classifyKernelProfile(ptx);
   const isTensorCore = kernelProfile === 'tensor-core-mma' || kernelProfile === 'tensor-core-wgmma';
   const mem = ptx.memory || {
     ldGlobalScalar: 0, ldGlobalVec: 0, stGlobalScalar: 0, stGlobalVec: 0,
+    ldGlobalAccessBytes: [], stGlobalAccessBytes: [],
     ldShared: 0, stShared: 0, ldMatrix: 0, cpAsync: 0, tmaAsync: 0,
-    ldLocal: 0, stLocal: 0, globalVecRatioPct: null
+    ldLocal: 0, stLocal: 0, globalVecRatioPct: null, hasNarrowGlobalLoads: false
   };
   const comp = ptx.compute || {
     tensorCoreMma: 0, tensorCoreWgmma: 0, fmaF32: 0, fmaF16Bf16: 0,
@@ -836,6 +1068,7 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
   const hasPtxLocalOnly = !ptxasRes && (mem.ldLocal + mem.stLocal) > 0;
   const findings = [];
   const uncertainty = [...occ.uncertainty];
+  if (ptxDiagnostic) uncertainty.push(ptxDiagnostic);
 
   if (hasSpill) {
     findings.push(
@@ -846,28 +1079,32 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
       `PTX local memory ops (${mem.ldLocal} ld.local / ${mem.stLocal} st.local) before ptxas optimization; verify actual spill bytes with ptxas -v.`
     );
   }
-  if (occ.occupancyPct !== null && occ.occupancyPct < 50) {
+  if (occ.zeroResidency) {
+    findings.push(
+      `Zero theoretical SM residency on ${occ.arch} (activeBlocksPerSm=0, limited by ${occ.limitingFactor}); launch configuration or resource usage exceeds hardware limits.`
+    );
+  } else if (occ.occupancyPct !== null && occ.occupancyPct < 50) {
     if (isTensorCore) {
-      findings.push(`Theoretical SM occupancy is ${occ.occupancyPct}% (${occ.activeWarpsPerSm}/${occ.maxWarpsPerSm} warps, limited by ${occ.limitingFactor}) — common for large Tensor Core register/smem tiles; verify Tensor pipe utilization via ncu.`);
+      findings.push(`Theoretical SM residency is ${occ.occupancyPct}% (${occ.activeWarpsPerSm}/${occ.maxWarpsPerSm} warps, limited by ${occ.limitingFactor}) — common for large Tensor Core register/smem tiles; higher occupancy alone does not guarantee faster execution, verify Tensor pipe utilization via ncu.`);
     } else {
-      findings.push(`Low theoretical SM occupancy: ${occ.occupancyPct}% (${occ.activeWarpsPerSm}/${occ.maxWarpsPerSm} warps on ${occ.arch}, limited by ${occ.limiters.join(' + ') || occ.limitingFactor}).`);
+      findings.push(`Low theoretical SM residency: ${occ.occupancyPct}% (${occ.activeWarpsPerSm}/${occ.maxWarpsPerSm} warps on ${occ.arch}, limited by ${occ.limiters.join(' + ') || occ.limitingFactor}); verify achieved occupancy and stall reasons via ncu before reducing registers/smem.`);
     }
   }
   const scalarGlobalIssue = !isTensorCore && mem.ldGlobalScalar >= 4 && mem.ldGlobalVec === 0 && mem.cpAsync === 0 && mem.tmaAsync === 0;
   if (scalarGlobalIssue) {
-    findings.push(`All ${mem.ldGlobalScalar} global loads are scalar (0 v2/v4 or cp.async); check 128-bit vectorized loads (float4 / half8) if accesses are contiguous.`);
+    findings.push(`All ${mem.ldGlobalScalar} static PTX global loads are scalar (0 v2/v4 or cp.async); check 128-bit vectorized loads (float4 / half8) if runtime accesses are contiguous.`);
   }
   if ((sync.barSync + sync.mbarrier) >= 4 && mem.cpAsync === 0 && mem.tmaAsync === 0) {
-    findings.push(`High barrier count (${sync.barSync} bar.sync, ${sync.mbarrier} mbarrier) without cp.async/TMA pipelining; inspect stall_barrier in ncu.`);
+    findings.push(`High static barrier count (${sync.barSync} bar.sync, ${sync.mbarrier} mbarrier) without cp.async/TMA pipelining; inspect stall_barrier in ncu.`);
   }
   const tcOpsTotal = (comp.tensorCoreMma || 0) + (comp.tensorCoreWgmma || 0);
   if (comp.cvtOps >= 8 && (comp.dp4aInt8 > 0 || comp.fmaF16Bf16 > 0 || isTensorCore)) {
-    findings.push(`High conversion density (${comp.cvtOps} cvt ops alongside low-precision/Tensor ops); watch SIMT dequantization ALU bottleneck.`);
+    findings.push(`High static conversion density (${comp.cvtOps} cvt ops alongside low-precision/Tensor ops); watch SIMT dequantization ALU bottleneck.`);
   }
   if (ptx.runtimeStride) {
     const rs = ptx.runtimeStride;
     findings.push(
-      `PTX %tid.x register-provenance (${rs.kind}): lane index multiplied by runtime .param ${rs.paramReg} (${rs.paramName}) feeding global memory (${rs.instructions[0]}); specialize a unit-stride (stride == 1) fast path or verify coalescing via ncu.`
+      `PTX %tid.x register-provenance (${rs.kind}): lane index multiplied by runtime .param ${rs.paramReg} (${rs.paramName}) feeding global memory (${rs.instructions[0]}); runtime stride may still be 1 — verify coalescing via ncu or specialize a unit-stride fast path.`
     );
   }
   if (ptxRisk.dataDependentBranch) {
@@ -881,7 +1118,7 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     );
   }
 
-  uncertainty.push('Global coalescing sector efficiency, shared-memory bank conflicts, and L2 hit rate require runtime hardware counters (Nsight Compute / ncu).');
+  uncertainty.push('PTX instruction counts are static pre-SASS features (not dynamic traffic); global coalescing efficiency, achieved occupancy, bank conflicts, and L2 hit rate require runtime hardware counters (Nsight Compute / ncu).');
 
   let verdict = 'GPU_STATIC_OK';
   if (hasSpill) {
@@ -904,6 +1141,9 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
   return {
     kernelName: kName,
     shortName: demangleCudaSymbolShort(kName),
+    arch: occ.arch,
+    hasPtx: hasPtxBody,
+    hasPtxas: Boolean(ptxasRes),
     kernelProfile,
     registers,
     spillStores,
@@ -923,7 +1163,7 @@ function buildKernelRecord({ kName, ptxasRes, ptx, arch, blockDim, dynamicSmemBy
     compute: comp,
     memory: mem,
     syncControl: sync,
-    // Convenience flat counters kept for concise reporting
+    // Convenience flat counters (static PTX instruction counts, not dynamic traffic)
     ldGlobal: mem.ldGlobalScalar + mem.ldGlobalVec,
     stGlobal: mem.stGlobalScalar + mem.stGlobalVec,
     ldShared: mem.ldShared,
@@ -941,7 +1181,8 @@ export function analyzePtxText({
   ptxasLog = '',
   arch = null,
   blockDim = null,
-  dynamicSmemBytes = 0
+  dynamicSmemBytes = 0,
+  ptxDiagnostic = null
 }) {
   const header = parsePtxHeader(ptxText);
   const effectiveArch = arch || header.targetArch || 'sm_86';
@@ -962,14 +1203,15 @@ export function analyzePtxText({
       ptx,
       arch: effectiveArch,
       blockDim,
-      dynamicSmemBytes: effDynSmem
+      dynamicSmemBytes: effDynSmem,
+      ptxDiagnostic
     });
   });
 
   return {
     ok: true,
     toolchain: {
-      compiler: ptxasLog ? 'ptx+ptxas' : 'ptx',
+      compiler: ptxasLog ? (ptxMap.size > 0 ? 'ptx+ptxas' : 'ptxas-only') : 'ptx',
       version: header.ptxVersion || 'unknown',
       isa: 'ptx',
       arch: effectiveArch,
@@ -993,6 +1235,16 @@ export function analyzePtxFile({
   return analyzePtxText({ ptxText, ptxasLog, arch, blockDim, dynamicSmemBytes });
 }
 
+function formatSpawnFailure(label, res, logText) {
+  const parts = [];
+  if (res.error) parts.push(`error=${res.error.message || res.error}`);
+  if (res.signal) parts.push(`signal=${res.signal}`);
+  if (res.status !== 0 && res.status != null) parts.push(`exit=${res.status}`);
+  const summary = parts.length > 0 ? parts.join(', ') : 'unknown failure';
+  const detail = String(logText || '').trim();
+  return detail ? `${label} failed (${summary}):\n${detail}` : `${label} failed (${summary}).`;
+}
+
 export function compileCuda({
   sourcePath,
   buildDir,
@@ -1009,48 +1261,119 @@ export function compileCuda({
   if (!tc) return { ok: false, error: 'CUDA nvcc not found on PATH or CUDA_PATH.' };
   fs.mkdirSync(buildDir, { recursive: true });
 
-  const stem = path.basename(sourcePath, path.extname(sourcePath));
-  const cubinPath = path.join(buildDir, `${stem}.cubin`);
-  const ptxPath = path.join(buildDir, `${stem}.ptx`);
+  const stem = path.basename(sourcePath, path.extname(sourcePath)).replace(/[^A-Za-z0-9_.-]/g, '_') || 'cuda';
+  const scratchDir = fs.mkdtempSync(path.join(buildDir, `.mt-cuda-${stem}-`));
+  const cubinPath = path.join(scratchDir, `${stem}.cubin`);
+  const ptxPath = path.join(scratchDir, `${stem}.ptx`);
 
-  let env = withEnglishLocale(process.env);
-  const ccbinArgs = [];
-  if (process.platform === 'win32') {
+  try {
+    let env = withEnglishLocale(process.env);
+    const ccbinArgs = [];
+    if (process.platform === 'win32') {
+      try {
+        const msvc = resolveMsvcToolchain();
+        env = withEnglishLocale(msvc.env);
+        if (msvc.binDir) ccbinArgs.push('-ccbin', msvc.binDir);
+      } catch { /* rely on nvcc default */ }
+    }
+
+    const incArgs = includeDirs.map(d => `-I${d}`);
+    const defArgs = defines.map(d => `-D${d}`);
+    const stdArgs = std ? [`-std=${std}`] : [];
+    const extraArgs = ['--extended-lambda', '--expt-relaxed-constexpr', ...nvccFlags];
+
+    const cubinRes = spawnSync(
+      tc.bin,
+      ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-cubin', '-Xptxas', '-v', ...ccbinArgs, ...incArgs, ...defArgs, '-o', cubinPath, sourcePath],
+      { cwd: scratchDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+    );
+    const ptxasLog = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
+    if (cubinRes.error || cubinRes.signal || cubinRes.status !== 0) {
+      return {
+        ok: false,
+        ptxStatus: 'not_run',
+        toolchain: { ...tc, arch },
+        log: ptxasLog,
+        diagnostics: [formatSpawnFailure('nvcc -cubin', cubinRes, ptxasLog)],
+        error: formatSpawnFailure('nvcc -cubin', cubinRes, ptxasLog)
+      };
+    }
+
+    const ptxRes = spawnSync(
+      tc.bin,
+      ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-ptx', '-lineinfo', ...ccbinArgs, ...incArgs, ...defArgs, '-o', ptxPath, sourcePath],
+      { cwd: scratchDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
+    );
+    const ptxLog = `${ptxRes.stdout || ''}\n${ptxRes.stderr || ''}`;
+    const ptxasMap = parsePtxasReport(ptxasLog);
+
+    let ptxText = '';
+    let ptxStatus = 'ok';
+    let ptxDiagnostic = null;
+
+    if (ptxRes.error || ptxRes.signal || ptxRes.status !== 0) {
+      ptxStatus = 'failed';
+      ptxDiagnostic = formatSpawnFailure('nvcc -ptx', ptxRes, ptxLog);
+    } else if (!fs.existsSync(ptxPath)) {
+      ptxStatus = 'missing';
+      ptxDiagnostic = 'nvcc -ptx exited 0 without producing a fresh PTX output file.';
+    } else {
+      const rawPtx = fs.readFileSync(ptxPath, 'utf8');
+      if (!rawPtx.trim()) {
+        ptxStatus = 'empty';
+        ptxDiagnostic = 'nvcc -ptx produced an empty PTX file.';
+      } else {
+        const hdr = parsePtxHeader(rawPtx);
+        const entries = parsePtxEntries(rawPtx);
+        if (!hdr.ptxVersion && !hdr.targetArch && entries.size === 0) {
+          ptxStatus = 'malformed';
+          ptxDiagnostic = 'nvcc -ptx output was malformed (missing PTX header and .entry definitions).';
+        } else {
+          ptxText = rawPtx;
+        }
+      }
+    }
+
+    const diagnostics = ptxDiagnostic ? [ptxDiagnostic] : [];
+    if (ptxStatus !== 'ok' && ptxasMap.size === 0) {
+      return {
+        ok: false,
+        ptxStatus,
+        toolchain: { ...tc, arch },
+        log: ptxasLog,
+        ptxLog,
+        ptxText: '',
+        kernels: [],
+        diagnostics,
+        error: `${ptxDiagnostic} No cubin/ptxas kernel facts were recovered.`
+      };
+    }
+
+    const analyzed = analyzePtxText({
+      ptxText,
+      ptxasLog,
+      arch,
+      blockDim,
+      dynamicSmemBytes,
+      ptxDiagnostic: ptxStatus !== 'ok'
+        ? `PTX emission ${ptxStatus} (${ptxDiagnostic.split('\n')[0]}); reporting cubin/ptxas-only resource facts without PTX instruction analysis.`
+        : null
+    });
+
+    return {
+      ok: true,
+      partial: ptxStatus !== 'ok',
+      ptxStatus,
+      diagnostics,
+      toolchain: { ...tc, arch },
+      log: ptxasLog,
+      ptxLog,
+      ptxText,
+      kernels: analyzed.kernels
+    };
+  } finally {
     try {
-      const msvc = resolveMsvcToolchain();
-      env = withEnglishLocale(msvc.env);
-      if (msvc.binDir) ccbinArgs.push('-ccbin', msvc.binDir);
-    } catch { /* rely on nvcc default */ }
+      fs.rmSync(scratchDir, { recursive: true, force: true });
+    } catch { /* ignore best-effort scratch cleanup */ }
   }
-
-  const incArgs = includeDirs.map(d => `-I${d}`);
-  const defArgs = defines.map(d => `-D${d}`);
-  const stdArgs = std ? [`-std=${std}`] : [];
-  const extraArgs = ['--extended-lambda', '--expt-relaxed-constexpr', ...nvccFlags];
-  const cubinRes = spawnSync(
-    tc.bin,
-    ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-cubin', '-Xptxas', '-v', ...ccbinArgs, ...incArgs, ...defArgs, '-o', cubinPath, sourcePath],
-    { cwd: buildDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
-  );
-  const ptxasLog = `${cubinRes.stdout || ''}\n${cubinRes.stderr || ''}`;
-  if (cubinRes.status !== 0) {
-    return { ok: false, toolchain: { ...tc, arch }, log: ptxasLog, error: `nvcc failed:\n${ptxasLog.trim()}` };
-  }
-
-  spawnSync(
-    tc.bin,
-    ['-O3', ...stdArgs, ...extraArgs, `-arch=${arch}`, '-ptx', '-lineinfo', ...ccbinArgs, ...incArgs, ...defArgs, '-o', ptxPath, sourcePath],
-    { cwd: buildDir, env, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 }
-  );
-
-  const ptxText = fs.existsSync(ptxPath) ? fs.readFileSync(ptxPath, 'utf8') : '';
-  const analyzed = analyzePtxText({ ptxText, ptxasLog, arch, blockDim, dynamicSmemBytes });
-
-  return {
-    ok: true,
-    toolchain: { ...tc, arch },
-    log: ptxasLog,
-    ptxText,
-    kernels: analyzed.kernels
-  };
 }

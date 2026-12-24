@@ -43,13 +43,39 @@ export function mergeSchemaHealth(list = []) {
   };
 }
 
+function isPosixAbs(p) {
+  return p.startsWith('/');
+}
+
+function isWinAbs(p) {
+  return /^[a-z]:\//i.test(p);
+}
+
 function sameSourceFile(locFile, locBase, targetPath) {
   if (!targetPath) return true;
   const normTarget = normalizePyFilePath(targetPath).toLowerCase();
   const normLoc = normalizePyFilePath(locFile).toLowerCase();
+  const targetBase = path.posix.basename(normTarget);
+  if (!normLoc) {
+    return Boolean(locBase && String(locBase).toLowerCase() === targetBase);
+  }
   if (normLoc === normTarget) return true;
-  if (normLoc.endsWith(`/${path.posix.basename(normTarget)}`) || normTarget.endsWith(`/${normLoc}`)) return true;
-  return String(locBase || '').toLowerCase() === path.posix.basename(normTarget);
+  const locFileBase = path.posix.basename(normLoc);
+  if (locFileBase !== targetBase) return false;
+  // Same OS absolute paths: allow relocated checkout traces that share `parent/basename`
+  // (e.g. `/home/dev/examples/app.py` vs `/workspace/examples/app.py`), while rejecting
+  // distinct subdirectories (`other_pkg/app.py` vs `app.py`).
+  if ((isPosixAbs(normTarget) && isPosixAbs(normLoc)) || (isWinAbs(normTarget) && isWinAbs(normLoc))) {
+    const tParent = path.posix.basename(path.posix.dirname(normTarget));
+    const lParent = path.posix.basename(path.posix.dirname(normLoc));
+    return Boolean(tParent && lParent && tParent === lParent);
+  }
+  // Cross-OS offline trace fixture (e.g. Windows trace replayed on Linux) or relative path matching suffix
+  if (normTarget.endsWith(`/${normLoc}`) || normLoc.endsWith(`/${normTarget}`)) return true;
+  if (!normLoc.includes('/') || (isPosixAbs(normTarget) && isWinAbs(normLoc)) || (isWinAbs(normTarget) && isPosixAbs(normLoc))) {
+    return true;
+  }
+  return false;
 }
 
 function traitToVerdict(trait) {
@@ -60,7 +86,7 @@ function traitToVerdict(trait) {
     case 'GRAPH_BREAK_BLOCKER': return 'PY_GRAPH_BREAK';
     case 'PY_ROW_LOOP': return 'PY_INTERPRETER_LOOP_BOUND';
     case 'SERIAL_HOST_IO_GIL': return 'PY_CPU_STARVATION';
-    default: return 'PY_INTERPRETER_LOOP_BOUND';
+    default: return 'PY_HOT_FUNCTION';
   }
 }
 
@@ -83,6 +109,7 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
   ) {
     return {
       verdict: 'PY_IMPLICIT_GPU_SYNC',
+      causeConfirmed: true,
       evidence: `cuda*Synchronize spent ${loc.syncUs} us (${syncSharePct}% of trace, ${loc.syncCalls} calls)` +
         (lutHint ? ` matching LUT \`${lutHint.ruleId}\` (\`${lutHint.callee}\`)` : ' (confirmed via Kineto corr/stack even without LUT match)'),
       action: lutHint?.fixPattern || 'Remove implicit host-device synchronization (`.item()`, `.cpu()`, `nonzero()`, mask indexing) from the hot loop.'
@@ -96,6 +123,7 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
   ) {
     return {
       verdict: 'PY_LAUNCH_OVERHEAD',
+      causeConfirmed: true,
       evidence: `CPU launch dispatch ${loc.launchUs} us (${loc.launchCount} launches) vs GPU kernel ${loc.gpuKernelUs} us (avg ${loc.avgKernelUs ?? '?'} us/kernel)` +
         (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
       action: lutHint?.fixPattern || 'Fuse tiny ops with `torch.compile`, capture steady-state step in a CUDA Graph, or hoist loop allocations.'
@@ -107,6 +135,7 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
     const mg = loc.misalignedGemmOps[0];
     return {
       verdict: 'PY_TENSORCORE_MISALIGNED_SHAPE',
+      causeConfirmed: true,
       evidence: `Hot op \`${mg.op}\` (${loc.wallSharePct}% wall) triggered Tensor Core alignment degradation: ${mg.reason}.`,
       action: 'Pad K/N dimensions or leading stride to a multiple of 8/16 elements (16B alignment) so cuBLAS/CUTLASS uses aligned Tensor Core MMA kernels instead of align1/align2 fallbacks.'
     };
@@ -120,6 +149,7 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
       : '';
     return {
       verdict: 'PY_RUNTIME_NON_CONTIGUOUS_VIEW',
+      causeConfirmed: true,
       evidence: `Hot op \`${nc.op}\` (${loc.wallSharePct}% wall) received non-contiguous input dims=[${nc.dims.join(', ')}] strides=[${nc.strides.join(', ')}] (innerStride=${nc.innerStride})${hiddenNote}.`,
       action: 'Fuse transpose into GEMM (`transpose_b`) or `permute` at the producer boundary, or materialize `.contiguous()` once outside the hot loop.'
     };
@@ -134,6 +164,7 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
   ) {
     return {
       verdict: 'PY_PAGEABLE_OR_HIDDEN_COPY',
+      causeConfirmed: true,
       evidence: `Transfer/copy overhead: memcpy ${loc.memcpyUs} us (pageable ${loc.pageableMemcpyUs} us, H2D ${loc.h2dUs} us, D2H ${loc.d2hUs} us), aten copy ${loc.atenCopyUs} us` +
         (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
       action: lutHint?.fixPattern || 'Use pinned host memory + `.to(device, non_blocking=True)` and eliminate redundant `.contiguous()` / `.clone()` copies.'
@@ -150,24 +181,26 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
     const topK = loc.topKernels?.[0]?.name || 'top CUDA kernel';
     return {
       verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+      causeConfirmed: true,
       evidence: `GPU kernels account for ${loc.gpuKernelUs} us (${gpuSharePct}% of trace, overall GPU util ${traceSummary.gpuUtilizationPct}%) with low Python sync/launch overhead (top kernel: \`${topK}\`).`,
       action: `Tuning Python code will yield ~0% gain; hand off \`${topK}\` to \`mousetrap analyze <.cu|.ptx|ncu.csv>\` for kernel-level optimization.`
     };
   }
 
-  // 5. Pure Python row loop vs GPU CPU starvation
-  if (lutHint?.trait === 'PY_ROW_LOOP' || (traceSummary.gpuBusyUs === 0 && loc.cpuOpUs < loc.pyWallUs * 0.35)) {
+  // 5. Pure Python row loop (requires LUT PY_ROW_LOOP) vs GPU CPU starvation
+  if (lutHint?.trait === 'PY_ROW_LOOP') {
     return {
       verdict: 'PY_INTERPRETER_LOOP_BOUND',
-      evidence: `Python frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace) with low native op share (${loc.cpuOpUs} us)` +
-        (lutHint ? ` matching LUT \`${lutHint.ruleId}\`` : ''),
-      action: lutHint?.fixPattern || 'Vectorize inner Python loop into NumPy/PyTorch/pandas column ops or move hot loop to C++/Triton.'
+      causeConfirmed: true,
+      evidence: `Python frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace) matching LUT \`${lutHint.ruleId}\`.`,
+      action: lutHint.fixPattern || 'Vectorize inner Python loop into array/tensor ops or move hot loop to native code.'
     };
   }
 
   if (traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct < 60 && loc.pyWallUs > loc.gpuKernelUs * 1.2) {
     return {
       verdict: 'PY_CPU_STARVATION',
+      causeConfirmed: true,
       evidence: `GPU idle gap is ${traceSummary.gpuIdleGapUs} us (GPU util ${traceSummary.gpuUtilizationPct}%) while Python host frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace)` +
         (lutHint ? ` + LUT \`${lutHint.ruleId}\`` : ''),
       action: lutHint?.fixPattern || 'GPU is starved by host Python CPU/IO work; offload preprocessing to async DataLoader workers or vectorize host code before tuning GPU kernels.'
@@ -177,19 +210,26 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
   if (lutHint) {
     return {
       verdict: traitToVerdict(lutHint.trait),
+      causeConfirmed: true,
       evidence: `Hot frame (${loc.wallSharePct}% of trace, ${loc.pyWallUs} us) matched LUT \`${lutHint.ruleId}\` (\`${lutHint.callee}\`).`,
       action: lutHint.fixPattern
     };
   }
 
+  if (traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct >= 75) {
+    return {
+      verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+      causeConfirmed: true,
+      evidence: `Hot frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace; GPU util ${traceSummary.gpuUtilizationPct}%, GPU kernel ${loc.gpuKernelUs} us).`,
+      action: 'Inspect underlying native GPU kernels via `mousetrap analyze <.cu|.ptx|ncu.csv>`.'
+    };
+  }
+
   return {
-    verdict: traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct >= 75
-      ? 'PY_NATIVE_KERNEL_HANDOFF'
-      : 'PY_INTERPRETER_LOOP_BOUND',
-    evidence: `Hot frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace; GPU kernel ${loc.gpuKernelUs} us, sync ${loc.syncUs} us, launch ${loc.launchUs} us).`,
-    action: traceSummary.gpuBusyUs > 0 && traceSummary.gpuUtilizationPct >= 75
-      ? 'Inspect underlying native GPU kernels via `mousetrap analyze <.cu|.ptx|ncu.csv>`.'
-      : 'Profile line-level Python CPU time or vectorize host operations inside this function.'
+    verdict: 'PY_HOT_FUNCTION',
+    causeConfirmed: false,
+    evidence: `Hot frame spent ${loc.pyWallUs} us (${loc.wallSharePct}% of trace; native CPU ops ${loc.cpuOpUs} us, GPU kernel ${loc.gpuKernelUs} us) without a confirmed Python-loop or LUT root cause.`,
+    action: 'Location is confirmed hot, but root cause is unresolved; capture line-level Python vs native C time with `scalene --json` or `py-spy record --format speedscope --native` before editing.'
   };
 }
 
@@ -299,6 +339,9 @@ export function diagnosePython({
   }
   if (cpuProf?.profiler === 'cprofile') {
     uncertainty.push('Stdlib `cProfile` adds deterministic per-call overhead on tight pure-Python loops; use `--scalene` or `--pyspy` for low-overhead production sampling.');
+    if (cpuProf.summary?.sniffLayoutsEnabled === false) {
+      uncertainty.push('Runtime layout/pointer-alias sniffing was disabled (`sniff_layouts=False`); non-contiguous views, return aliases, and runtime slot clobbers were not observed.');
+    }
   }
 
   const hasProbeRuns = Array.isArray(probeRuns) && probeRuns.length > 0;
@@ -364,13 +407,104 @@ export function diagnosePython({
   const fnSpans = scanResult?.functions || [];
   const profilersUsed = [];
 
-  const findLutForLocation = (line, func, events = [], siblingExactLines = null) => {
+  const matchAstFunction = (loc) => {
+    if (!fnSpans.length) return null;
+    if (sourcePath && loc?.file && !sameSourceFile(loc.file, loc.basename, sourcePath)) {
+      return null;
+    }
+    const line = Number(loc?.line || 0);
+    const func = String(loc?.func || '').trim();
+    if (line > 0) {
+      const containing = fnSpans.filter(f => line >= f.startLine && line <= f.endLine);
+      if (containing.length > 0) {
+        const exactQual = containing.find(f => f.qualname === func);
+        if (exactQual) return exactQual;
+        const leafMatches = containing.filter(f => f.name === func || f.qualname.endsWith(`.${func}`));
+        if (leafMatches.length === 1) return leafMatches[0];
+        if (leafMatches.length > 1) {
+          return leafMatches.sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+        }
+        // Only fall back to innermost containing span when profiler emitted anonymous line marker `<line>`
+        if (!func || func === '<line>') {
+          return containing.sort((a, b) => (a.endLine - a.startLine) - (b.endLine - b.startLine))[0];
+        }
+        return null;
+      }
+    }
+    if (!func || func === '<line>' || func === '<module>') return null;
+    const exactQual = fnSpans.filter(f => f.qualname === func);
+    if (exactQual.length === 1) return exactQual[0];
+    const leafOnly = fnSpans.filter(f => f.name === func || f.qualname.endsWith(`.${func}`));
+    if (leafOnly.length === 1) return leafOnly[0];
+    return null;
+  };
+
+  const findLoopEvidence = (matchedFn, loc, profilerName) => {
+    const empty = { hasAnyLoop: false, hasConfirmedHotLoop: false, hasColdGuardedOnly: false, loopKind: null };
+    if (!matchedFn || !Array.isArray(scanResult?.sites)) return empty;
+    const loopTypes = new Set(['for_loop', 'while_loop', 'comprehension']);
+    const fnLoops = scanResult.sites.filter(s =>
+      loopTypes.has(s.nodeType) &&
+      s.func === matchedFn.qualname &&
+      s.line >= matchedFn.startLine &&
+      s.line <= matchedFn.endLine
+    );
+    if (fnLoops.length === 0) return empty;
+    const unguardedLoops = fnLoops.filter(s => !s.guardKind && !s.inBranch);
+    const line = Number(loc?.line || 0);
+    const pyPct = Number(loc?.pythonPct || 0);
+    const natPct = Number(loc?.nativePct || 0);
+    const selfPct = loc?.selfPct != null ? Number(loc.selfPct) : pyPct;
+    const incPct = loc?.inclusivePct != null ? Number(loc.inclusivePct) : Number(loc?.wallSharePct || 0);
+
+    // Line-level profiler (Scalene): hot line must fall inside a loop/comprehension span AND spend Python CPU time
+    if (profilerName === 'scalene') {
+      const hitLoop = fnLoops.find(s => line >= s.line && line <= (s.endLine || s.line));
+      const confirmed = Boolean(hitLoop && pyPct >= HOT_SHARE_THRESHOLD_PCT && pyPct > natPct);
+      return {
+        hasAnyLoop: true,
+        hasConfirmedHotLoop: confirmed,
+        hasColdGuardedOnly: unguardedLoops.length === 0,
+        loopKind: hitLoop?.nodeType || unguardedLoops[0]?.nodeType || fnLoops[0].nodeType
+      };
+    }
+
+    // Function/stack profiler (cProfile / py-spy):
+    // Require substantial Python SELF time (not inclusive time delegated to callees or native C ops).
+    // If a specific line inside the function was sampled (line > startLine), require it to lie in a loop span.
+    const selfDominatesOwnFrame = selfPct >= 15 && (incPct <= 0 || selfPct >= incPct * 0.35);
+    const hasSpecificInnerLine = line > matchedFn.startLine && line <= matchedFn.endLine;
+    if (hasSpecificInnerLine) {
+      const hitLoop = unguardedLoops.find(s => line >= s.line && line <= (s.endLine || s.line)) ||
+        fnLoops.find(s => line >= s.line && line <= (s.endLine || s.line));
+      return {
+        hasAnyLoop: true,
+        hasConfirmedHotLoop: Boolean(hitLoop && selfDominatesOwnFrame && pyPct >= natPct),
+        hasColdGuardedOnly: unguardedLoops.length === 0,
+        loopKind: hitLoop?.nodeType || fnLoops[0].nodeType
+      };
+    }
+
+    const confirmed = Boolean(
+      unguardedLoops.length > 0 &&
+      selfDominatesOwnFrame &&
+      selfPct >= (Number(loc?.nativePct || 0) * 0.5)
+    );
+    return {
+      hasAnyLoop: true,
+      hasConfirmedHotLoop: confirmed,
+      hasColdGuardedOnly: unguardedLoops.length === 0,
+      loopKind: unguardedLoops[0]?.nodeType || fnLoops[0].nodeType
+    };
+  };
+
+  const findLutForLocation = (line, func, events = [], siblingExactLines = null, locFile = null, locBase = null) => {
+    if (sourcePath && locFile && !sameSourceFile(locFile, locBase, sourcePath)) {
+      return [];
+    }
     const exact = candidates.filter(c => c.line === line);
     if (exact.length > 0) return exact;
-    const fn = fnSpans.find(f =>
-      (f.startLine === line || f.name === func || f.qualname.endsWith(`.${func}`)) &&
-      line >= f.startLine && line <= f.endLine
-    );
+    const fn = matchAstFunction({ file: locFile, basename: locBase, line, func });
     if (!fn) return [];
     let inFn = candidates.filter(c => c.line >= fn.startLine && c.line <= fn.endLine);
     // Avoid duplicating a specific child line's LUT hit onto unrelated sibling lines in the same function
@@ -398,7 +532,7 @@ export function diagnosePython({
     );
 
     for (const loc of locsToJudge) {
-      const matchedLut = findLutForLocation(loc.line, loc.func, loc.events || [], kinetoExactLines);
+      const matchedLut = findLutForLocation(loc.line, loc.func, loc.events || [], kinetoExactLines, loc.file, loc.basename);
       for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
 
       const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT ||
@@ -434,6 +568,7 @@ export function diagnosePython({
         }
         priorities.push({
           verdict: 'PY_PAGEABLE_OR_HIDDEN_COPY',
+          causeConfirmed: true,
           confidence: 'profiler-confirmed',
           source: 'kineto',
           dataflowRole: 'state-retention',
@@ -458,6 +593,7 @@ export function diagnosePython({
         const obs = obsSyncFindings.find(f => f.line === loc.line);
         priorities.push({
           ...obs,
+          causeConfirmed: true,
           confidence: 'profiler-confirmed',
           source: 'kineto',
           wallSharePct: loc.wallSharePct,
@@ -470,6 +606,7 @@ export function diagnosePython({
       const lutFirst = matchedLut[0] || null;
       priorities.push({
         verdict: diag.verdict,
+        causeConfirmed: diag.causeConfirmed !== false,
         confidence: 'profiler-confirmed',
         source: 'kineto',
         dataflowRole: lutFirst?.dataflowRole || 'compute-spine',
@@ -588,7 +725,7 @@ export function diagnosePython({
     );
 
     for (const loc of locsToJudge) {
-      const matchedLut = findLutForLocation(loc.line, loc.func, ['python_self_time'], cpuExactLines);
+      const matchedLut = findLutForLocation(loc.line, loc.func, ['python_self_time'], cpuExactLines, loc.file, loc.basename);
       for (const c of matchedLut) matchedCandidateKeys.add(`${c.ruleId}::${c.line}`);
       const lutFirst = matchedLut[0] || null;
       const isHot = loc.wallSharePct >= HOT_SHARE_THRESHOLD_PCT || loc.copyMbS >= 200 || loc.gpuPct >= HOT_SHARE_THRESHOLD_PCT;
@@ -613,11 +750,11 @@ export function diagnosePython({
       let verdict;
       let evidence;
       let action;
+      let causeConfirmed = true;
+      let nextProbe = null;
 
-      const hasLoopInFn = Boolean(scanResult?.sites?.some(s =>
-        (s.nodeType === 'for_loop' || s.loopDepth >= 1) &&
-        (s.func === loc.func || s.func.endsWith(`.${loc.func}`))
-      ));
+      const matchedFn = matchAstFunction(loc);
+      const loopEv = findLoopEvidence(matchedFn, loc, cpuProf.profiler);
 
       const matchedLayouts = (cpuProf.tensorLayouts || []).filter(tl =>
         tl.func === loc.func && sameSourceFile(tl.file, tl.basename, loc.file)
@@ -646,7 +783,7 @@ export function diagnosePython({
         (lineNativeRatio >= 0.80 && (loc.pythonPct || 0) < 15) ||
         (cpuProf.profiler === 'cprofile' && !lutFirst && (
           (cs.nativeShareOfCpuPct >= 75 && (loc.selfPct || 0) < 35) ||
-          (cs.nativeShareOfCpuPct >= 60 && !hasLoopInFn)
+          (cs.nativeShareOfCpuPct >= 60 && !loopEv.hasAnyLoop && (loc.selfPct || 0) < 25)
         ))
       ) {
         verdict = 'PY_NATIVE_KERNEL_HANDOFF';
@@ -657,29 +794,54 @@ export function diagnosePython({
         verdict = 'PY_CPU_STARVATION';
         evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.pythonPct}% Python / ${loc.nativePct}% C) at LUT \`${lutFirst.ruleId}\` (\`${lutFirst.callee}\`).`;
         action = lutFirst.fixPattern;
-      } else {
+      } else if (lutFirst?.trait === 'PY_ROW_LOOP' || loopEv.hasConfirmedHotLoop) {
         verdict = 'PY_INTERPRETER_LOOP_BOUND';
-        evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.pythonPct}% Python self vs ${loc.nativePct}% native C)` +
+        const loopNote = loopEv.loopKind ? ` (${loopEv.loopKind} confirmed in \`${matchedFn.qualname}\`)` : '';
+        evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.selfPct ?? loc.pythonPct}% Python self vs ${loc.nativePct}% native C)${loopNote}` +
           (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
-        action = lutFirst?.fixPattern || 'Vectorize pure-Python loop into NumPy/PyTorch/pandas column ops or move hot loop to C++/Cython/Rust.';
+        action = lutFirst?.fixPattern || 'Vectorize confirmed pure-Python loop/comprehension into contiguous array/tensor ops or move the hot loop to C++/Cython/Rust.';
+      } else if (lutFirst) {
+        verdict = traitToVerdict(lutFirst.trait);
+        causeConfirmed = verdict !== 'PY_HOT_FUNCTION';
+        evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time at LUT \`${lutFirst.ruleId}\` (\`${lutFirst.callee}\`).`;
+        action = lutFirst.fixPattern;
+      } else {
+        verdict = 'PY_HOT_FUNCTION';
+        causeConfirmed = false;
+        const whyUnresolved = !matchedFn
+          ? 'no matching AST function in target source file'
+          : (!loopEv.hasAnyLoop
+            ? 'function contains no Python loop/comprehension'
+            : (loopEv.hasColdGuardedOnly
+              ? 'only guarded/cold loop(s) found in function'
+              : `low Python self-time (${loc.selfPct ?? loc.pythonPct}% self vs ${loc.wallSharePct}% inclusive) — time may sit in callees or native C ops`));
+        nextProbe = cpuProf.profiler === 'cprofile'
+          ? 'Run `scalene --json` (line-level Python vs C split) or `py-spy record --format speedscope --native` on this workload to isolate Python bytecode vs native call time.'
+          : 'Attach `--lut` or inspect line-level native vs Python split (`scalene --json` / `py-spy --native`) for this hot function before editing.';
+        evidence = `${cpuProf.profiler} confirmed hot location (${loc.wallSharePct}% CPU share; ${loc.selfPct ?? loc.pythonPct}% Python self vs ${loc.nativePct}% native C), but cause is unresolved (${whyUnresolved}).`;
+        action = `Do NOT assume an interpreter loop yet — ${nextProbe}`;
       }
 
       const reportLine = lutFirst ? lutFirst.line : loc.line;
       priorities.push({
         verdict,
+        causeConfirmed,
         confidence: 'profiler-confirmed',
         source: cpuProf.profiler,
         target: `${loc.basename}:${reportLine} (${loc.func})`,
         file: loc.file,
         line: reportLine,
         func: loc.func,
+        ...(matchedFn ? { qualname: matchedFn.qualname } : {}),
         wallSharePct: loc.wallSharePct,
+        ...(loc.selfPct != null ? { selfPct: loc.selfPct } : {}),
         pythonPct: loc.pythonPct,
         nativePct: loc.nativePct,
         copyMbS: loc.copyMbS,
         ruleId: lutFirst?.ruleId || null,
         trait: lutFirst?.trait || null,
         code: loc.code || lutFirst?.code || null,
+        ...(nextProbe ? { nextProbe } : {}),
         evidence,
         action
       });
@@ -936,8 +1098,10 @@ export function diagnosePython({
             });
           }
         } else {
+          const nextProbe = 'Re-run with `--profile-cpu`, `--scalene`, `--pyspy`, or `--kineto` to separate Python bytecode time from native C/BLAS/CUDA kernel execution.';
           priorities.push({
-            verdict: 'PY_INTERPRETER_LOOP_BOUND',
+            verdict: 'PY_HOT_FUNCTION',
+            causeConfirmed: false,
             confidence: 'probe-confirmed',
             source: 'mousetrap-probe',
             target: `${baseName} (${st.id})`,
@@ -949,8 +1113,9 @@ export function diagnosePython({
             ruleId: null,
             trait: null,
             code: null,
-            evidence: `Stage \`${st.role}\` (\`${st.id}\`) spent ${st.us} us (${sharePct}% of compute) with no static LUT anti-patterns detected.`,
-            action: 'Re-run with `--profile-cpu`, `--scalene`, `--pyspy`, or `--kineto` to separate Python bytecode time from native C/BLAS/CUDA kernel execution.'
+            nextProbe,
+            evidence: `Stage \`${st.role}\` (\`${st.id}\`) spent ${st.us} us (${sharePct}% of compute) with no static LUT anti-patterns detected; hot location confirmed, cause unresolved.`,
+            action: nextProbe
           });
         }
       }
@@ -974,8 +1139,8 @@ export function diagnosePython({
   }
 
   // Prioritize hard runtime safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`)
-  // first, then concrete callee data-layout verdicts over generic `PY_INTERPRETER_LOOP_BOUND`, and
-  // launch-geometry cliffs over generic `PY_NATIVE_KERNEL_HANDOFF`.
+  // first, then confirmed specific causes over unresolved `PY_HOT_FUNCTION`, concrete callee data-layout
+  // verdicts over generic `PY_INTERPRETER_LOOP_BOUND`, and launch-geometry cliffs over generic handoff.
   const isHardRuntimeSafety = (v) =>
     v === 'RUNTIME_LOOP_SLOT_CLOBBER' || v === 'RUNTIME_PTR_STABILITY_VIOLATION';
   if (priorities.length > 1 && !isHardRuntimeSafety(priorities[0]?.verdict)) {
@@ -983,6 +1148,13 @@ export function diagnosePython({
     if (safetyIdx > 0) {
       const [safetyItem] = priorities.splice(safetyIdx, 1);
       priorities.unshift(safetyItem);
+    }
+  }
+  if (priorities.length > 1 && (priorities[0]?.verdict === 'PY_HOT_FUNCTION' || priorities[0]?.causeConfirmed === false)) {
+    const confirmedIdx = priorities.findIndex(p => p.verdict !== 'PY_HOT_FUNCTION' && p.causeConfirmed !== false);
+    if (confirmedIdx > 0) {
+      const [confirmedItem] = priorities.splice(confirmedIdx, 1);
+      priorities.unshift(confirmedItem);
     }
   }
   if (priorities.length > 1 && priorities[0]?.verdict === 'PY_INTERPRETER_LOOP_BOUND') {

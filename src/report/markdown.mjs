@@ -80,13 +80,22 @@ export function formatRunMarkdown(run, opts = {}) {
   const isPython = Boolean(opts.isPython);
   const out = [];
   out.push(`## Run: \`${run.id}\``);
+  const overheadLabel = run.topology === 'serial-chain' || run.topology === 'dag'
+    ? ` | **Unattributed**: ${run.unattributedOverheadUs ?? 0} us (${run.unattributedOverheadPct ?? 0}%)`
+    : (run.topology === 'uncertain-legacy'
+      ? ` | **Topology**: uncertain (unattributed ${run.unattributedOverheadUs ?? 0} us)`
+      : (run.threads.length > 1 ? ` | **Sync Overhead**: ${run.syncOverheadUs} us (${run.syncOverheadPct}%)` : ''));
   out.push(
     `- **Wall**: **${run.wallUs} us/iter**` +
     (run.fpsCeiling ? ` (~${run.fpsCeiling.toLocaleString()} iter/s)` : '') +
-    ` | **Critical Thread**: \`${run.criticalThread}\` (${run.criticalThreadComputeUs} us)` +
-    (run.threads.length > 1 ? ` | **Sync Overhead**: ${run.syncOverheadUs} us (${run.syncOverheadPct}%)` : '') +
+    (run.topology && run.topology !== 'single-thread' ? ` | **Topology**: \`${run.topology}\`` : '') +
+    ` | **Critical**: \`${run.criticalThread}\` (${run.criticalThreadComputeUs} us)` +
+    overheadLabel +
     ` | **Status**: ${run.pass ? 'PASS' : 'FAIL'}`
   );
+  if (Array.isArray(run.uncertainty) && run.uncertainty.length > 0) {
+    for (const u of run.uncertainty) out.push(`- **Uncertainty**: ${u}`);
+  }
   out.push('');
 
   if (isPython) {
@@ -354,6 +363,12 @@ export function formatNcuMarkdown(report) {
     }
     out.push('');
   }
+  const ncuUnc = [...new Set((report.kernels || []).flatMap(k => k.uncertainty || []))];
+  if (ncuUnc.length > 0) {
+    out.push('### Uncertainty / Profiler Cross-Check');
+    for (const u of ncuUnc) out.push(`- ${u}`);
+    out.push('');
+  }
   return out.join('\n');
 }
 
@@ -368,7 +383,7 @@ export function formatNsysMarkdown(report) {
   out.push(`- **Action**: ${report.action}`);
   out.push(`- **CUDA API**: total ${a.totalApiUs ?? 0} us (sync ${a.syncApiUs ?? 0} us [${a.syncShareOfApiPct ?? 0}%], launch ${a.launchApiUs ?? 0} us [${a.launchShareOfApiPct ?? 0}%], graph rebuild ${a.graphRebuildUs ?? 0} us)`);
   out.push(`- **GPU Kernels**: total ${k.totalGpuKernelUs ?? 0} us across ${k.totalKernelInstances ?? 0} launches (avg ${k.avgKernelUs ?? '-'} us/kernel)`);
-  out.push(`- **GPU Transfers**: H2D ${m.h2dUs ?? 0} us, D2H ${m.d2hUs ?? 0} us, P2P ${m.p2pUs ?? 0} us, D2D ${m.d2dUs ?? 0} us (cross-bus ${m.transferShareOfGpuPct ?? 0}% of GPU time)`);
+  out.push(`- **GPU Transfers**: H2D ${m.h2dUs ?? 0} us, D2H ${m.d2hUs ?? 0} us, P2P ${m.p2pUs ?? 0} us, D2D ${m.d2dUs ?? 0} us (cross-bus ${m.transferShareOfGpuPct ?? 0}% of GPU sum)`);
   out.push('');
   if ((report.findings || []).length > 0) {
     out.push('### Timeline Findings');
@@ -381,6 +396,11 @@ export function formatNsysMarkdown(report) {
     for (const tk of k.topKernels) {
       out.push(`| \`${tk.shortName || tk.name}\` | ${tk.totalUs} us | ${tk.count} | ${tk.avgUs} us |`);
     }
+    out.push('');
+  }
+  if ((report.uncertainty || []).length > 0) {
+    out.push('### Uncertainty / Summary CSV Limits');
+    for (const u of report.uncertainty) out.push(`- ${u}`);
     out.push('');
   }
   return out.join('\n');

@@ -1475,6 +1475,7 @@ class Scanner(ast.NodeVisitor):
 
     def _visit_loop(self, node):
         fn = self._current_fn()
+        active_guard = self._active_guard()
         if isinstance(node, (ast.For, ast.AsyncFor)):
             iter_raw = dotted_name(node.iter.func) if isinstance(node.iter, ast.Call) else dotted_name(node.iter)
             iter_resolved = resolve_callee(iter_raw, self.imports) if iter_raw else ""
@@ -1489,7 +1490,8 @@ class Scanner(ast.NodeVisitor):
                 "funcName": fn["name"] if fn else "<module>",
                 "classBases": fn["classBases"] if fn else [],
                 "loopDepth": self.loop_depth + 1,
-                "inBranch": False,
+                "inBranch": bool(active_guard),
+                "guardKind": active_guard,
                 "activeContexts": self._active_contexts(),
                 "rawCallee": iter_raw or "",
                 "resolvedCallee": iter_resolved,
@@ -1513,6 +1515,28 @@ class Scanner(ast.NodeVisitor):
         self._visit_loop(node)
 
     def visit_While(self, node):
+        fn = self._current_fn()
+        active_guard = self._active_guard()
+        self.sites.append({
+            "nodeType": "while_loop",
+            "line": node.lineno,
+            "endLine": getattr(node, "end_lineno", node.lineno),
+            "func": fn["qualname"] if fn else "<module>",
+            "funcName": fn["name"] if fn else "<module>",
+            "classBases": fn["classBases"] if fn else [],
+            "loopDepth": self.loop_depth + 1,
+            "inBranch": bool(active_guard),
+            "guardKind": active_guard,
+            "activeContexts": self._active_contexts(),
+            "rawCallee": "",
+            "resolvedCallee": "",
+            "owner": "",
+            "attr": "",
+            "keywords": {},
+            "posArg0": None,
+            "argCount": 0,
+            "code": self._code_at(node.lineno),
+        })
         prev_branch = self.in_branch_test
         self.in_branch_test = True
         self.visit(node.test)
@@ -1525,6 +1549,28 @@ class Scanner(ast.NodeVisitor):
         self.loop_depth -= 1
 
     def _visit_comp(self, node):
+        fn = self._current_fn()
+        active_guard = self._active_guard()
+        self.sites.append({
+            "nodeType": "comprehension",
+            "line": node.lineno,
+            "endLine": getattr(node, "end_lineno", node.lineno),
+            "func": fn["qualname"] if fn else "<module>",
+            "funcName": fn["name"] if fn else "<module>",
+            "classBases": fn["classBases"] if fn else [],
+            "loopDepth": self.loop_depth + 1,
+            "inBranch": bool(active_guard),
+            "guardKind": active_guard,
+            "activeContexts": self._active_contexts(),
+            "rawCallee": "",
+            "resolvedCallee": "",
+            "owner": "",
+            "attr": "",
+            "keywords": {},
+            "posArg0": None,
+            "argCount": 0,
+            "code": self._code_at(node.lineno),
+        })
         # Outermost generator's iter expression executes ONCE before the comprehension loop begins
         if node.generators:
             self.visit(node.generators[0].iter)

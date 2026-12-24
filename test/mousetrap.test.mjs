@@ -2710,13 +2710,13 @@ try {
     assert.match(ncuRes.report.agentPlan.primaryTarget.file, /transpose\.cu$/);
     assert.match(ncuRes.markdown, /Source-Line Coalescing Hotspots/);
 
-    // B. Global store coalescing (>=8.0) and excessive sector ratio (>=35%) trigger NCU_UNCOALESCED_GLOBAL
+    // B. Global store coalescing (>16 sectors/req exceeds 128-bit full-warp max) and excessive sector ratio (>=35%) trigger NCU_UNCOALESCED_GLOBAL
     const ncuStoreAndExcessiveCsv = [
       '"ID","Kernel Name","Metric Name","Metric Unit","Metric Value"',
       '"0","void scatter_store(float*)","gpu__time_duration.sum","us","50.0"',
       '"0","void scatter_store(float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","20.0"',
       '"0","void scatter_store(float*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","40.0"',
-      '"0","void scatter_store(float*)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio","","10.0"',
+      '"0","void scatter_store(float*)","l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st.ratio","","20.0"',
       '"1","void excessive_l2(float*)","gpu__time_duration.sum","us","40.0"',
       '"1","void excessive_l2(float*)","sm__throughput.avg.pct_of_peak_sustained_elapsed","%","22.0"',
       '"1","void excessive_l2(float*)","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed","%","42.0"',

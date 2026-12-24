@@ -520,6 +520,7 @@ export function parseCProfileJson(rawJsonOrObj) {
     summary: {
       totalWallUs: +denom.toFixed(2),
       threadsProfiled: Number(data.threadsProfiled || 1),
+      sniffLayoutsEnabled: data.sniffLayoutsEnabled !== false,
       pythonPct: pythonShareOfCpuPct,
       nativePct: nativeShareOfCpuPct,
       pythonShareOfCpuPct,

@@ -29,6 +29,10 @@ function badgeClass(verdict) {
     case 'WARN_ATTR_PTR_REBIND': return 'b-high';
     case 'SYNC_OVERHEAD':
     case 'COMPUTE_BOUND':
+    case 'PY_HOT_FUNCTION':
+    case 'GPU_VERIFY_OVERLAP':
+    case 'NCU_VERIFY_COALESCING':
+    case 'VERIFY_CAUSE':
     case 'PY_NATIVE_KERNEL_HANDOFF':
     case 'PY_STATIC_CANDIDATES': return 'b-med';
     case 'NON_CRITICAL_IDLE':
@@ -88,6 +92,13 @@ function renderRunSection(run) {
   const warnItems = run.wastedEffortWarnings.map(w => `
     <li><strong>${esc(w.target)}</strong> (${w.computeUs} μs work, ${w.waitUs ?? '?'} μs wait): ${esc(w.reason)}</li>`).join('\n');
 
+  const uncItems = (run.uncertainty || []).map(u => `<li>${esc(u)}</li>`).join('\n');
+  const overheadKpi = (run.topology === 'serial-chain' || run.topology === 'dag')
+    ? `<div class="kpi"><span class="kl">Unattributed</span><span class="kv">${run.unattributedOverheadUs ?? 0} μs (${run.unattributedOverheadPct ?? 0}%)</span></div>`
+    : (run.topology === 'uncertain-legacy'
+      ? `<div class="kpi"><span class="kl">Topology</span><span class="kv">uncertain</span></div>`
+      : (run.threads.length > 1 ? `<div class="kpi"><span class="kl">Sync Overhead</span><span class="kv">${run.syncOverheadUs} μs (${run.syncOverheadPct}%)</span></div>` : ''));
+
   return `
     <section class="card">
       <div class="run-hdr">
@@ -95,8 +106,8 @@ function renderRunSection(run) {
         <div class="kpis">
           <div class="kpi"><span class="kl">Wall</span><span class="kv">${run.wallUs} μs/iter</span></div>
           ${run.fpsCeiling ? `<div class="kpi"><span class="kl">Throughput</span><span class="kv">~${run.fpsCeiling.toLocaleString()}/s</span></div>` : ''}
-          <div class="kpi"><span class="kl">Critical Thread</span><span class="kv">${esc(run.criticalThread)} (${run.criticalThreadComputeUs} μs)</span></div>
-          ${run.threads.length > 1 ? `<div class="kpi"><span class="kl">Sync Overhead</span><span class="kv">${run.syncOverheadUs} μs (${run.syncOverheadPct}%)</span></div>` : ''}
+          <div class="kpi"><span class="kl">Critical</span><span class="kv">${esc(run.criticalThread)} (${run.criticalThreadComputeUs} μs)</span></div>
+          ${overheadKpi}
         </div>
       </div>
       <table>
@@ -107,6 +118,7 @@ function renderRunSection(run) {
       </table>
       ${prioItems ? `<h3>Action Priority</h3><ol class="prio-list">${prioItems}</ol>` : ''}
       ${warnItems ? `<div class="warn-box"><h3>Wasted-Effort Guard (Do Not Optimize First)</h3><ul>${warnItems}</ul></div>` : ''}
+      ${uncItems ? `<div class="warn-box"><h3>Topology & Measurement Uncertainty</h3><ul>${uncItems}</ul></div>` : ''}
     </section>`;
 }
 

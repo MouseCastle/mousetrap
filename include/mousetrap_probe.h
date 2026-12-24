@@ -73,6 +73,7 @@ struct StageMeter {
     std::string thread;
     std::string channelOut;
     std::string memoryDomain = "host-dram";
+    std::vector<std::string> depends_on_stages;
     int numaNode = -1;
     int dataNumaNode = -1;
     double compute_us = 0.0;
@@ -82,11 +83,16 @@ struct StageMeter {
     double sync_wait_us = 0.0;
     double transfer_us = 0.0;
     double exposed_transfer_us = 0.0;
+    double cuda_flush_us = 0.0;
     uint64_t bytes_total = 0;
     uint64_t bar_bytes_total = 0;
     uint64_t flops_total = 0;
     uint64_t work_calls = 0;
     uint64_t wait_calls = 0;
+    uint64_t cuda_error_count = 0;
+    uint64_t cuda_dropped_events = 0;
+    uint64_t cuda_pool_growths = 0;
+    int cuda_last_error = 0;
     bool has_wait = false;
     bool has_gpu_timing = false;
     bool has_transfer_timing = false;
@@ -114,6 +120,13 @@ struct StageMeter {
         atomic_bar_bytes = AtomicU64(0);
         atomic_work_calls = AtomicU64(0);
         atomic_wait_calls = AtomicU64(0);
+    }
+
+    StageMeter& depends_on(std::string stage_id) {
+        if (!stage_id.empty()) {
+            depends_on_stages.push_back(std::move(stage_id));
+        }
+        return *this;
     }
 
     StageMeter& set_domain(std::string domain) {
@@ -211,6 +224,12 @@ struct StageMeter {
     }
 
 #ifdef MOUSETRAP_ENABLE_CUDA
+    void note_cuda_error(cudaError_t err) {
+        if (err == cudaSuccess) return;
+        cuda_error_count += 1;
+        cuda_last_error = static_cast<int>(err);
+    }
+
     struct CudaEventPair {
         cudaEvent_t start = nullptr;
         cudaEvent_t stop = nullptr;
@@ -218,37 +237,75 @@ struct StageMeter {
         uint64_t bytes = 0;
         uint64_t flops = 0;
         bool tensor_core = false;
+        bool start_recorded = false;
+        bool stop_recorded = false;
     };
 
     struct CudaEventPool {
         std::vector<CudaEventPair> pairs;
         size_t active_count = 0;
+        bool reserved_explicitly = false;
+        uint64_t dynamic_growths = 0;
+        uint64_t error_count = 0;
+        int last_error = 0;
+
+        bool allocate_pair(CudaEventPair& out) {
+            cudaError_t e1 = cudaEventCreate(&out.start);
+            if (e1 != cudaSuccess) {
+                error_count++;
+                last_error = static_cast<int>(e1);
+                out.start = nullptr;
+                return false;
+            }
+            cudaError_t e2 = cudaEventCreate(&out.stop);
+            if (e2 != cudaSuccess) {
+                error_count++;
+                last_error = static_cast<int>(e2);
+                cudaEventDestroy(out.start);
+                out.start = nullptr;
+                out.stop = nullptr;
+                return false;
+            }
+            return true;
+        }
 
         void reserve(size_t n) {
+            reserved_explicitly = true;
             if (n <= pairs.size()) return;
             pairs.reserve(n);
             while (pairs.size() < n) {
                 CudaEventPair p{};
-                cudaEventCreate(&p.start);
-                cudaEventCreate(&p.stop);
+                if (!allocate_pair(p)) break;
                 pairs.push_back(p);
             }
         }
 
-        size_t acquire_index() {
+        size_t acquire_index(bool& ok) {
+            ok = true;
             if (active_count >= pairs.size()) {
                 CudaEventPair p{};
-                cudaEventCreate(&p.start);
-                cudaEventCreate(&p.stop);
+                if (!allocate_pair(p)) {
+                    ok = false;
+                    return 0;
+                }
+                if (reserved_explicitly) dynamic_growths++;
                 pairs.push_back(p);
             }
+            auto& slot = pairs[active_count];
+            slot.launch_us = 0.0;
+            slot.bytes = 0;
+            slot.flops = 0;
+            slot.tensor_core = false;
+            slot.start_recorded = false;
+            slot.stop_recorded = false;
             return active_count++;
         }
 
         ~CudaEventPool() {
             for (auto& p : pairs) {
-                if (p.start) cudaEventDestroy(p.start);
-                if (p.stop) cudaEventDestroy(p.stop);
+                // Guard against runtime teardown errors (e.g. cudaErrorCudartUnloading)
+                if (p.start) (void)cudaEventDestroy(p.start);
+                if (p.stop) (void)cudaEventDestroy(p.stop);
             }
         }
     };
@@ -262,20 +319,40 @@ struct StageMeter {
     }
 
     // Drain all deferred async CUDA event pairs, compute elapsed GPU times in batch, and recycle the pool.
+    // Measures flush wall time separately and never fabricates 0.0 us on failed/unrecorded events.
     void flush_cuda_events() {
         if (!cuda_pool_ || cuda_pool_->active_count == 0) return;
+        const auto flush_t0 = Clock::now();
         const size_t n = cuda_pool_->active_count;
         for (size_t i = 0; i < n; ++i) {
-            cudaEventSynchronize(cuda_pool_->pairs[i].stop);
-        }
-        for (size_t i = 0; i < n; ++i) {
             const auto& p = cuda_pool_->pairs[i];
+            if (!p.start_recorded || !p.stop_recorded) {
+                cuda_dropped_events += 1;
+                continue;
+            }
+            cudaError_t se = cudaEventSynchronize(p.stop);
+            if (se != cudaSuccess) {
+                note_cuda_error(se);
+                cuda_dropped_events += 1;
+                continue;
+            }
             float gpu_ms = 0.0f;
-            cudaEventElapsedTime(&gpu_ms, p.start, p.stop);
+            cudaError_t ee = cudaEventElapsedTime(&gpu_ms, p.start, p.stop);
+            if (ee != cudaSuccess || !std::isfinite(gpu_ms) || gpu_ms < 0.0f) {
+                note_cuda_error(ee);
+                cuda_dropped_events += 1;
+                continue;
+            }
             const double gpu_us = static_cast<double>(gpu_ms) * 1000.0;
             record_gpu_launch(p.launch_us, gpu_us, 0.0, p.bytes, p.flops, p.tensor_core);
         }
+        cuda_pool_growths += cuda_pool_->dynamic_growths;
+        cuda_pool_->dynamic_growths = 0;
+        cuda_error_count += cuda_pool_->error_count;
+        if (cuda_pool_->last_error != 0) cuda_last_error = cuda_pool_->last_error;
+        cuda_pool_->error_count = 0;
         cuda_pool_->active_count = 0;
+        cuda_flush_us += us_since(flush_t0, Clock::now());
     }
 
     // Synchronous per-kernel scope (convenient for isolated single-kernel microbenchmarks; serializes streams).
@@ -283,6 +360,7 @@ struct StageMeter {
         StageMeter* m;
         cudaStream_t stream;
         bool active;
+        bool armed = false;
         uint64_t bytes;
         uint64_t flops;
         bool tensor_core;
@@ -292,25 +370,44 @@ struct StageMeter {
         CudaEventScope(StageMeter* meter, cudaStream_t s, bool enabled = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false)
             : m(meter), stream(s), active(enabled), bytes(logical_bytes), flops(op_flops), tensor_core(tc),
               host_t0{} {
-            if (active) {
-                cudaEventCreate(&ev_start);
-                cudaEventCreate(&ev_stop);
-                cudaEventRecord(ev_start, stream);
+            if (active && m) {
+                // Skip event timing cleanly if the stream is currently under CUDA Graph capture
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+                    m->cuda_dropped_events += 1;
+                    return;
+                }
+                cudaError_t e1 = cudaEventCreate(&ev_start);
+                cudaError_t e2 = (e1 == cudaSuccess) ? cudaEventCreate(&ev_stop) : e1;
+                cudaError_t e3 = (e2 == cudaSuccess) ? cudaEventRecord(ev_start, stream) : e2;
+                if (e3 != cudaSuccess) {
+                    m->note_cuda_error(e3);
+                    m->cuda_dropped_events += 1;
+                    if (ev_start) { (void)cudaEventDestroy(ev_start); ev_start = nullptr; }
+                    if (ev_stop) { (void)cudaEventDestroy(ev_stop); ev_stop = nullptr; }
+                    return;
+                }
+                armed = true;
                 // Start host launch timer AFTER event creation/record so hostLaunchUs excludes probe overhead.
                 host_t0 = Clock::now();
             }
         }
         ~CudaEventScope() {
-            if (active) {
+            if (active && armed && m) {
                 double launch_us = us_since(host_t0, Clock::now());
-                cudaEventRecord(ev_stop, stream);
+                cudaError_t er = cudaEventRecord(ev_stop, stream);
                 auto sync_t0 = Clock::now();
-                cudaEventSynchronize(ev_stop);
+                cudaError_t es = (er == cudaSuccess) ? cudaEventSynchronize(ev_stop) : er;
                 double wall_sync_us = us_since(sync_t0, Clock::now());
                 float gpu_ms = 0.0f;
-                cudaEventElapsedTime(&gpu_ms, ev_start, ev_stop);
-                cudaEventDestroy(ev_start);
-                cudaEventDestroy(ev_stop);
+                cudaError_t ee = (es == cudaSuccess) ? cudaEventElapsedTime(&gpu_ms, ev_start, ev_stop) : es;
+                (void)cudaEventDestroy(ev_start);
+                (void)cudaEventDestroy(ev_stop);
+                if (ee != cudaSuccess || !std::isfinite(gpu_ms) || gpu_ms < 0.0f) {
+                    m->note_cuda_error(ee);
+                    m->cuda_dropped_events += 1;
+                    return;
+                }
                 double gpu_us = static_cast<double>(gpu_ms) * 1000.0;
                 // Exclude GPU kernel execution from syncWaitUs so compute_us does not double-count gpu_us.
                 double extra_sync_us = (wall_sync_us > gpu_us) ? (wall_sync_us - gpu_us) : 0.0;
@@ -327,26 +424,49 @@ struct StageMeter {
         StageMeter* m;
         cudaStream_t stream;
         bool active;
+        bool armed = false;
         size_t pair_idx = 0;
         Clock::time_point host_t0{};
         CudaAsyncEventScope(StageMeter* meter, cudaStream_t s, bool enabled = true, uint64_t logical_bytes = 0, uint64_t op_flops = 0, bool tc = false)
             : m(meter), stream(s), active(enabled) {
-            if (active) {
+            if (active && m) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+                    m->cuda_dropped_events += 1;
+                    return;
+                }
                 if (!m->cuda_pool_) m->cuda_pool_ = std::make_shared<CudaEventPool>();
-                pair_idx = m->cuda_pool_->acquire_index();
+                bool acquired = false;
+                pair_idx = m->cuda_pool_->acquire_index(acquired);
+                if (!acquired) {
+                    m->cuda_dropped_events += 1;
+                    return;
+                }
                 auto& p = m->cuda_pool_->pairs[pair_idx];
                 p.bytes = logical_bytes;
                 p.flops = op_flops;
                 p.tensor_core = tc;
-                cudaEventRecord(p.start, stream);
+                cudaError_t er = cudaEventRecord(p.start, stream);
+                if (er != cudaSuccess) {
+                    m->note_cuda_error(er);
+                    m->cuda_dropped_events += 1;
+                    return;
+                }
+                p.start_recorded = true;
+                armed = true;
                 host_t0 = Clock::now();
             }
         }
         ~CudaAsyncEventScope() {
-            if (active && m && m->cuda_pool_ && pair_idx < m->cuda_pool_->pairs.size()) {
+            if (active && armed && m && m->cuda_pool_ && pair_idx < m->cuda_pool_->pairs.size()) {
                 auto& p = m->cuda_pool_->pairs[pair_idx];
                 p.launch_us = us_since(host_t0, Clock::now());
-                cudaEventRecord(p.stop, stream);
+                cudaError_t er = cudaEventRecord(p.stop, stream);
+                if (er == cudaSuccess) {
+                    p.stop_recorded = true;
+                } else {
+                    m->note_cuda_error(er);
+                }
             }
         }
         CudaAsyncEventScope(const CudaAsyncEventScope&) = delete;
@@ -621,12 +741,14 @@ inline EquivalenceReport verify_equivalence(
 
 struct RunSnapshot {
     std::string id;
+    std::string topology;
     int warmup_iters = 0;
     int measure_iters = 1;
     int work_items = 0;
     int thread_crossings = 0;
     bool pass = true;
     double wall_us_per_iter = 0.0;
+    double cuda_flush_us_total = 0.0;
     std::vector<std::string> channels;
     std::vector<StageMeter> stages;
     EquivalenceReport equivalence;
@@ -664,11 +786,17 @@ public:
             const double inv = r.measure_iters > 0 ? (1.0 / static_cast<double>(r.measure_iters)) : 1.0;
             std::fprintf(out, "    {\n");
             std::fprintf(out, "      \"id\": \"%s\",\n", escape_json(r.id).c_str());
+            if (!r.topology.empty()) {
+                std::fprintf(out, "      \"topology\": \"%s\",\n", escape_json(r.topology).c_str());
+            }
             std::fprintf(out, "      \"pass\": %s,\n", r.pass ? "true" : "false");
             std::fprintf(out, "      \"warmupIters\": %d,\n", r.warmup_iters);
             std::fprintf(out, "      \"measureIters\": %d,\n", r.measure_iters);
             std::fprintf(out, "      \"workItems\": %d,\n", r.work_items);
             std::fprintf(out, "      \"wallUs\": %.3f,\n", r.wall_us_per_iter);
+            if (r.cuda_flush_us_total > 0.0) {
+                std::fprintf(out, "      \"cudaFlushUs\": %.3f,\n", r.cuda_flush_us_total);
+            }
             std::fprintf(out, "      \"threadCrossings\": %d,\n", r.thread_crossings);
             std::fprintf(out, "      \"channels\": [");
             for (size_t ci = 0; ci < r.channels.size(); ++ci) {
@@ -693,6 +821,15 @@ public:
                     std::fprintf(out, ", \"hostLaunchUs\": %.3f, \"gpuKernelUs\": %.3f, \"syncWaitUs\": %.3f",
                         st.host_launch_us * inv, st.gpu_kernel_us * inv, st.sync_wait_us * inv);
                 }
+                if (st.cuda_flush_us > 0.0 || st.cuda_error_count > 0 || st.cuda_dropped_events > 0 || st.cuda_pool_growths > 0) {
+                    std::fprintf(out,
+                        ", \"cudaProbe\": { \"flushUs\": %.3f, \"errors\": %llu, \"droppedEvents\": %llu, \"poolGrowths\": %llu, \"lastError\": %d }",
+                        st.cuda_flush_us,
+                        static_cast<unsigned long long>(st.cuda_error_count),
+                        static_cast<unsigned long long>(st.cuda_dropped_events),
+                        static_cast<unsigned long long>(st.cuda_pool_growths),
+                        st.cuda_last_error);
+                }
                 if (st.has_transfer_timing) {
                     std::fprintf(out, ", \"transferUs\": %.3f, \"exposedTransferUs\": %.3f",
                         st.transfer_us * inv, st.exposed_transfer_us * inv);
@@ -709,6 +846,13 @@ public:
                 }
                 if (!st.channelOut.empty()) {
                     std::fprintf(out, ", \"channelOut\": \"%s\"", escape_json(st.channelOut).c_str());
+                }
+                if (!st.depends_on_stages.empty()) {
+                    std::fprintf(out, ", \"dependsOn\": [");
+                    for (size_t di = 0; di < st.depends_on_stages.size(); ++di) {
+                        std::fprintf(out, "%s\"%s\"", di ? ", " : "", escape_json(st.depends_on_stages[di]).c_str());
+                    }
+                    std::fprintf(out, "]");
                 }
                 std::fprintf(out, " }%s\n", (si + 1 < r.stages.size()) ? "," : "");
             }
@@ -756,6 +900,11 @@ public:
         start_ = Clock::now();
     }
 
+    Run& set_topology(std::string topology) {
+        topology_ = std::move(topology);
+        return *this;
+    }
+
     StageMeter& stage(std::string role, std::string fn, std::string thread = "T1", std::string channelOut = "") {
         meters_.push_back(StageMeter{std::move(role), std::move(fn), std::move(thread), std::move(channelOut)});
         return meters_.back();
@@ -774,20 +923,24 @@ public:
     void finish(bool pass = true) {
         if (finished_) return;
         finished_ = true;
+        double flush_total = 0.0;
 #ifdef MOUSETRAP_ENABLE_CUDA
         for (auto& m : meters_) {
             m.flush_cuda_events();
+            flush_total += m.cuda_flush_us;
         }
 #endif
         const double total_wall = us_since(start_, Clock::now());
         RunSnapshot snap;
         snap.id = id_;
+        snap.topology = topology_;
         snap.warmup_iters = warmup_;
         snap.measure_iters = measure_;
         snap.work_items = work_items_;
         snap.pass = pass && (!equivalence_.attached || equivalence_.pass);
         snap.equivalence = equivalence_;
         snap.wall_us_per_iter = measure_ > 0 ? (total_wall / static_cast<double>(measure_)) : total_wall;
+        snap.cuda_flush_us_total = flush_total;
         int crossings = 0;
         for (auto& m : meters_) {
             m.finalize_atomic_totals();
@@ -807,6 +960,7 @@ public:
 
 private:
     std::string id_;
+    std::string topology_;
     int warmup_;
     int measure_;
     int work_items_;

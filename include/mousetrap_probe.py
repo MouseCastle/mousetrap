@@ -1326,6 +1326,7 @@ class _PerThreadProfileRecorder:
         return {
             "schema": "mousetrap-cprofile/1",
             "threadsProfiled": max(1, len(states_snap)),
+            "sniffLayoutsEnabled": self._sniffer is not None,
             "totalWallUs": round(total_self_us, 3),
             "entries": entries,
             "tensorLayouts": self._sniffer.to_list() if self._sniffer is not None else [],
@@ -1494,6 +1495,7 @@ def cprofile_capture(
             all_profs = [pr] + list(worker_profilers)
             extra_t = worker_threads_seen if use_pep669_fallback else 0
         payload = cprofile_merge_to_dict(all_profs, extra_threads=extra_t)
+        payload["sniffLayoutsEnabled"] = sniffer is not None
         if sniffer is not None:
             payload["tensorLayouts"] = sniffer.to_list()
             payload["returnAliases"] = sniffer.return_aliases()
