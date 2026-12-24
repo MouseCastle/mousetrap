@@ -397,7 +397,30 @@ export function classifyStage({
     };
   }
 
-  // 8. COMPUTE_BOUND
+  // 8. COMPUTE_BOUND (distinguish external library wrapper TUs with zero local loop remarks from scalar local loops)
+  const isExternalSimdUnknown = Boolean(
+    facts?.found &&
+    !vectorized &&
+    !facts?.vecRemark &&
+    Array.isArray(facts?.allRemarks) &&
+    facts.allRemarks.length === 0 &&
+    (asm.ymms || 0) === 0
+  );
+  if (isExternalSimdUnknown) {
+    return {
+      verdict: 'COMPUTE_BOUND',
+      severity: 'medium',
+      memoryDomain,
+      effectiveGBs,
+      barEffectiveGBs,
+      bwPctOfPeak,
+      wastedEffort: false,
+      externalCallSimdUnknown: true,
+      summary: `Compute/latency bound (external call (SIMD unknown)${effectiveGBs != null ? `, ${effectiveGBs} GB/s` : ''})`,
+      action: 'No local loop vectorization remarks in this translation unit (external library call / SIMD unknown); profile the callee library with `perf` or pass its source / `compile_commands.json`.'
+    };
+  }
+
   return {
     verdict: 'COMPUTE_BOUND',
     severity: 'medium',

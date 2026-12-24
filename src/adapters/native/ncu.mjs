@@ -82,23 +82,54 @@ function bytesFromUnit(val, unit = '') {
   return null; // unrecognized non-byte unit -> do not fabricate byte counts
 }
 
+/**
+ * Normalize SI-scaled NCU count/sector metrics (e.g. NCU 2025.2 `raw` CSV emits
+ * `derived__memory_l2_theoretical_sectors_global_excessive` scaled by 1e-6 with unit `"Mbyte"`
+ * while `memory_l2_theoretical_sectors_global` uses `"sectors"`).
+ */
+function scaleCountFromSiUnit(val, unit = '') {
+  if (val == null) return null;
+  const u = String(unit || '').trim().toLowerCase();
+  if (!u || /^(?:1|sector|sectors|request|requests|inst|insts|cycle|cycles|conflict|conflicts|warp|warps|thread|threads|byte|bytes|b)$/.test(u)) {
+    return val;
+  }
+  if (/^(?:t|tera)(?:byte|bytes|b|sector|sectors|request|requests|inst|insts)?$/.test(u)) return val * 1e12;
+  if (/^(?:g|giga)(?:byte|bytes|b|sector|sectors|request|requests|inst|insts)?$/.test(u)) return val * 1e9;
+  if (/^(?:m|mega)(?:byte|bytes|b|sector|sectors|request|requests|inst|insts)?$/.test(u)) return val * 1e6;
+  if (/^(?:k|kilo)(?:byte|bytes|b|sector|sectors|request|requests|inst|insts)?$/.test(u)) return val * 1e3;
+  return val;
+}
+
+function isPctUnit(unit = '') {
+  const u = String(unit || '').trim().toLowerCase();
+  if (!u) return true; // wide/raw format without units row
+  return /^(?:%|pct|percent|% of peak.*|percent of peak.*)$/.test(u);
+}
+
 const METRIC_MAP = [
   { key: 'durationUs',            re: /^(?:gpu__time_duration\.sum|duration)$/i, isDuration: true },
-  { key: 'smThroughputPct',       re: /^(?:sm__throughput\.avg\.pct_of_peak_sustained_elapsed|compute \(sm\) throughput)$/i },
-  { key: 'dramThroughputPct',     re: /^(?:(?:gpu__)?dram__throughput\.avg\.pct_of_peak_sustained_elapsed|gpu__dram_throughput\.avg\.pct_of_peak_sustained_elapsed|(?:gpu__)?hbm__throughput\.avg\.pct_of_peak_sustained_elapsed|memory throughput|dram throughput|hbm throughput)$/i },
-  { key: 'tensorPipePct',         re: /^(?:sm__pipe_tensor_cycles_active\.avg\.pct_of_peak_sustained_active|sm__pipe_tensor_op_(?:hmma|imma|dmma|qmma).*pct_of_peak_sustained_active|sm__inst_executed_pipe_tensor.*|tensor(?: core)? throughput)$/i },
-  { key: 'l1HitPct',              re: /^(?:l1tex__t_sector_hit_rate\.pct|l1\/tex hit rate)$/i },
-  { key: 'l2HitPct',              re: /^(?:lts__t_sector_hit_rate\.pct|l2 hit rate)$/i },
+  { key: 'smThroughputPct',       re: /^(?:sm__throughput\.avg\.pct_of_peak_sustained_elapsed|compute \(sm\) throughput)$/i, isPct: true },
+  { key: 'dramThroughputPct',     re: /^(?:(?:gpu__)?dram__throughput\.avg\.pct_of_peak_sustained_elapsed|gpu__dram_throughput\.avg\.pct_of_peak_sustained_elapsed|(?:gpu__)?hbm__throughput\.avg\.pct_of_peak_sustained_elapsed|dram throughput|hbm throughput)$/i, isPct: true, explicitDram: true },
+  { key: 'dramThroughputPct',     re: /^memory throughput$/i, isPct: true, genericMemory: true },
+  { key: 'tensorPipePct',         re: /^(?:sm__pipe_tensor_cycles_active(?:_v\d+)?\.avg\.pct_of_peak_sustained_active|tensor(?: core)? throughput)$/i, isPct: true, tensorPrimary: true },
+  { key: 'tensorPipePct',         re: /^(?:sm__pipe_tensor_op_(?:hmma|imma|dmma|qmma).*pct_of_peak_sustained_active|sm__inst_executed_pipe_tensor.*pct_of_peak.*|sm__inst_executed_pipe_tensor\.avg\.pct_of_peak.*)$/i, isPct: true, tensorSub: true },
+  { key: 'l1HitPct',              re: /^(?:l1tex__t_sector_hit_rate\.pct|l1\/tex hit rate)$/i, isPct: true },
+  { key: 'l2HitPct',              re: /^(?:lts__t_sector_hit_rate\.pct|l2 hit rate)$/i, isPct: true },
   { key: 'globalLdSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_ld\.ratio$/i },
   { key: 'globalStSectorsPerReq', re: /^l1tex__average_t_sectors_per_request_pipe_lsu_mem_global_op_st\.ratio$/i },
-  { key: 'excessiveGlobalSectors', re: /^(?:derived__memory_l2_theoretical_sectors_global_excessive|memory_l2_theoretical_sectors_global_excessive|l2 theoretical sectors global excessive)$/i },
-  { key: 'idealGlobalSectors',    re: /^(?:derived__memory_l2_theoretical_sectors_global_ideal|memory_l2_theoretical_sectors_global_ideal|l2 theoretical sectors global ideal)$/i },
-  { key: 'totalGlobalSectors',    re: /^(?:memory_l2_theoretical_sectors_global|derived__memory_l2_theoretical_sectors_global|l2 theoretical sectors global)$/i },
+  { key: 'globalLdSectorsSum',    re: /^l1tex__t_sectors_pipe_lsu_mem_global_op_ld\.sum$/i, isSiCount: true },
+  { key: 'globalLdRequestsSum',   re: /^l1tex__t_requests_pipe_lsu_mem_global_op_ld\.sum$/i, isSiCount: true },
+  { key: 'globalStSectorsSum',    re: /^l1tex__t_sectors_pipe_lsu_mem_global_op_st\.sum$/i, isSiCount: true },
+  { key: 'globalStRequestsSum',   re: /^l1tex__t_requests_pipe_lsu_mem_global_op_st\.sum$/i, isSiCount: true },
+  { key: 'excessiveGlobalSectors', re: /^(?:derived__memory_l2_theoretical_sectors_global_excessive|memory_l2_theoretical_sectors_global_excessive|l2 theoretical sectors global excessive)$/i, isSiCount: true },
+  { key: 'idealGlobalSectors',    re: /^(?:derived__memory_l2_theoretical_sectors_global_ideal|memory_l2_theoretical_sectors_global_ideal|l2 theoretical sectors global ideal)$/i, isSiCount: true },
+  { key: 'totalGlobalSectors',    re: /^(?:memory_l2_theoretical_sectors_global|derived__memory_l2_theoretical_sectors_global|l2 theoretical sectors global)$/i, isSiCount: true },
   { key: 'l1GlobalLdBytes',       re: /^l1tex__t_bytes_pipe_lsu_mem_global_op_ld\.sum$/i, isBytes: true },
   { key: 'dramBytesRead',         re: /^dram__bytes_read\.sum$/i, isBytes: true },
-  { key: 'smemBankConflicts',     re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared(?:_op_(?:ld|st))?\.sum$/i },
-  { key: 'achievedOccupancyPct',  re: /^(?:sm__warps_active\.avg\.pct_of_peak_sustained_active|achieved occupancy)$/i },
-  { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i },
+  { key: 'smemBankConflictsTotal', re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared\.sum$/i, isSiCount: true },
+  { key: 'smemBankConflictsPart',  re: /^l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_(?:ld|st)\.sum$/i, isSiCount: true },
+  { key: 'achievedOccupancyPct',  re: /^(?:sm__warps_active\.avg\.pct_of_peak_sustained_active|achieved occupancy)$/i, isPct: true },
+  { key: 'theoreticalOccupancyPct', re: /^(?:sm__maximum_warps_per_active_cycle_pct|theoretical occupancy)$/i, isPct: true },
   { key: 'occupancyLimitWarps',   re: /^launch__occupancy_limit_warps$/i },
   { key: 'registersPerThread',    re: /^(?:launch__registers_per_thread|registers per thread)$/i },
   { key: 'dynamicSmemBytes',      re: /^(?:dynamic shared memory per block|launch__shared_mem_per_block_dynamic)$/i, isBytes: true, additiveSmem: true },
@@ -115,16 +146,33 @@ const METRIC_MAP = [
   { key: 'stallNotSelected',      re: /^smsp__average_warps_issue_stalled_not_selected_per_issue_active\.ratio$/i },
   { key: 'stallLgThrottle',       re: /^smsp__average_warps_issue_stalled_lg_throttle_per_issue_active\.ratio$/i },
   { key: 'activeThreadsPerWarp',  re: /^(?:smsp__thread_inst_executed_per_inst_executed\.ratio|thread instructions executed per instruction executed)$/i },
-  { key: 'atomicSectors',         re: /^(?:lts__t_sectors_op_atom\.sum|l1tex__t_set_conflicts_pipe_lsu_mem_global_op_atom\.sum|atomic sectors)$/i }
+  { key: 'atomicSectors',         re: /^(?:lts__t_sectors_op_atom\.sum|l1tex__t_set_conflicts_pipe_lsu_mem_global_op_atom\.sum|atomic sectors)$/i, isSiCount: true }
 ];
 
 const NCU_META_COL_RE = /^(?:id|process id|process name|host name|kernel name|context|stream|block size|grid size|device|cc|section name|rule name|rule type|rule description|estimated speedup type|estimated speedup|metric name|metric unit|metric value)$/i;
 
-function isNcuSourceHeaderRow(r) {
+function isNcuSourceFileMetaRow(r) {
+  return Array.isArray(r) && r.length >= 2 && /^(?:file name|source file)$/i.test(r[0]) && Boolean(r[1]) &&
+    !r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c));
+}
+
+function isNcuSourceTableHeaderRow(r) {
   return (
     Array.isArray(r) &&
+    r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c)) &&
+    (
+      r.some(c => /^(?:source file|file name|file)$/i.test(c)) ||
+      r.some(c => /^(?:source|code|instruction|address|sass|source line text)$/i.test(c)) ||
+      r.some(c => /sector/i.test(c))
+    )
+  );
+}
+
+function isNcuSourceHeaderRow(r) {
+  return isNcuSourceFileMetaRow(r) || (
+    Array.isArray(r) &&
     r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
-    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
+    r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c))
   );
 }
 
@@ -185,6 +233,10 @@ function emptyRec(kernelName, id) {
     l2HitPct: null,
     globalLdSectorsPerReq: null,
     globalStSectorsPerReq: null,
+    globalLdSectorsSum: null,
+    globalLdRequestsSum: null,
+    globalStSectorsSum: null,
+    globalStRequestsSum: null,
     excessiveGlobalSectors: null,
     idealGlobalSectors: null,
     totalGlobalSectors: null,
@@ -323,7 +375,7 @@ export function classifyNcuKernel(rec, opts = {}) {
     : null;
 
   const hasMeasuredL2Counter = excessiveSectorsPct != null;
-  const uncoalescedByExcessive = hasMeasuredL2Counter && excessiveSectorsPct >= 35;
+  const uncoalescedByExcessive = hasMeasuredL2Counter && excessiveSectorsPct >= 25;
   const l2CounterConfirmsClean = hasMeasuredL2Counter && excessiveSectorsPct < 20;
 
   // Evaluate L1 load/store sectors per request honestly:
@@ -557,11 +609,41 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
 
   const byKey = new Map();
   const smemTrack = new WeakMap(); // { alloc: number|null, parts: number }
+  const dramTrack = new WeakMap(); // { explicit: number|null, generic: number|null }
+  const tensorTrack = new WeakMap(); // { primary: number|null, subMax: number|null }
+  const bankTrack = new WeakMap(); // { total: number|null, parts: number }
   const matchedFieldsSet = new Set();
   const unrecognizedMetricsSet = new Set();
   const unitWarnings = [];
 
   const applyMetric = (rec, spec, val, unit) => {
+    if (spec.isPct) {
+      if (!isPctUnit(unit)) {
+        unitWarnings.push(`Ignored non-percentage unit \`${unit}\` for percentage metric \`${spec.key}\`.`);
+        return;
+      }
+      matchedFieldsSet.add(spec.key);
+      if (spec.key === 'dramThroughputPct') {
+        let tr = dramTrack.get(rec);
+        if (!tr) { tr = { explicit: null, generic: null }; dramTrack.set(rec, tr); }
+        if (spec.explicitDram) tr.explicit = val;
+        else tr.generic = val;
+        rec.dramThroughputPct = tr.explicit != null ? tr.explicit : tr.generic;
+      } else if (spec.key === 'tensorPipePct') {
+        let tr = tensorTrack.get(rec);
+        if (!tr) { tr = { primary: null, subMax: null }; tensorTrack.set(rec, tr); }
+        if (spec.tensorPrimary) {
+          tr.primary = tr.primary != null ? Math.max(tr.primary, val) : val;
+        } else {
+          tr.subMax = tr.subMax != null ? Math.max(tr.subMax, val) : val;
+        }
+        rec.tensorPipePct = tr.primary != null ? tr.primary : tr.subMax;
+      } else {
+        rec[spec.key] = val;
+      }
+      return;
+    }
+
     matchedFieldsSet.add(spec.key);
     if (spec.isDuration) {
       rec.durationUs = durationToUs(val, unit);
@@ -585,8 +667,21 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
       } else {
         rec[spec.key] = bytes;
       }
-    } else if (spec.key === 'smemBankConflicts' || spec.key === 'atomicSectors') {
-      rec[spec.key] += val;
+    } else if (spec.key === 'smemBankConflictsTotal' || spec.key === 'smemBankConflictsPart') {
+      const scaled = scaleCountFromSiUnit(val, unit);
+      let tr = bankTrack.get(rec);
+      if (!tr) { tr = { total: null, parts: 0 }; bankTrack.set(rec, tr); }
+      if (spec.key === 'smemBankConflictsTotal') {
+        tr.total = scaled;
+      } else {
+        tr.parts += scaled;
+      }
+      rec.smemBankConflicts = Math.round(tr.total != null ? tr.total : tr.parts);
+      matchedFieldsSet.add('smemBankConflicts');
+    } else if (spec.key === 'atomicSectors') {
+      rec.atomicSectors += Math.round(scaleCountFromSiUnit(val, unit));
+    } else if (spec.isSiCount) {
+      rec[spec.key] = Math.round(scaleCountFromSiUnit(val, unit));
     } else {
       rec[spec.key] = val;
     }
@@ -703,6 +798,16 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
   }
 
   const rawRecs = [...byKey.values()];
+  for (const r of rawRecs) {
+    if (r.globalLdSectorsPerReq == null && r.globalLdSectorsSum != null && r.globalLdRequestsSum != null && r.globalLdRequestsSum > 0) {
+      r.globalLdSectorsPerReq = +(r.globalLdSectorsSum / r.globalLdRequestsSum).toFixed(3);
+      matchedFieldsSet.add('globalLdSectorsPerReq');
+    }
+    if (r.globalStSectorsPerReq == null && r.globalStSectorsSum != null && r.globalStRequestsSum != null && r.globalStRequestsSum > 0) {
+      r.globalStSectorsPerReq = +(r.globalStSectorsSum / r.globalStRequestsSum).toFixed(3);
+      matchedFieldsSet.add('globalStSectorsPerReq');
+    }
+  }
   const totalDurationUs = rawRecs.reduce((acc, r) => acc + (r.durationUs || 0), 0);
   const kernels = rawRecs
     .map(r => classifyNcuKernel(r, { ...opts, totalDurationUs }))
@@ -753,61 +858,118 @@ export function parseNcuCsv(csvText, opts = {}) {
 
 export function isNcuSourceCsv(csvText) {
   const rows = parseCsvRows(String(csvText || '').slice(0, 8192));
-  return rows.some(r =>
-    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
-    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
-  );
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    if (
+      r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+      r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c))
+    ) {
+      return true;
+    }
+    if (isNcuSourceFileMetaRow(r) && i + 1 < rows.length && isNcuSourceTableHeaderRow(rows[i + 1])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
  * Parse `ncu --csv --page source` exports containing per-line global load/store sectors
  * and excessive L2 global sectors, returning top uncoalesced `(file, line)` hotspots.
+ * Supports both legacy single-header CSVs and NCU 2025.2 two-row block format:
+ *   Row 1: `"File Name","/path/to/kernel.cu"`
+ *   Row 2: `"Line No","Source","L2 Theoretical Sectors Global",...`
  */
 export function parseNcuSourceCsv(csvText) {
   const rows = parseCsvRows(csvText);
-  const hdrIdx = rows.findIndex(r =>
-    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
-    r.some(c => /^(?:line|source line|line number|#)$/i.test(c))
-  );
-  if (hdrIdx < 0) {
-    throw new Error('Unrecognized Nsight Compute --page source CSV (expected "Source File"/"File Name" and "Line"/"Source Line" columns).');
-  }
 
-  const hdr = rows[hdrIdx];
-  const colIdx = (re) => hdr.findIndex(c => re.test(c));
-  const fileCol = colIdx(/^(?:source file|file name|file)$/i);
-  const lineCol = colIdx(/^(?:source line|line number|line|#)$/i);
-  const codeCol = colIdx(/^(?:source|code|instruction|source line text)$/i);
-  const kernelCol = colIdx(/^kernel name$/i);
-
-  const sectorCols = [];
-  const excessiveCols = [];
-  const matchedFields = ['sourceFile', 'line'];
-  for (let c = 0; c < hdr.length; c++) {
-    const h = hdr[c];
-    if (/excessive/i.test(h) && /sector/i.test(h)) {
-      excessiveCols.push(c);
-      if (!matchedFields.includes('excessiveSectors')) matchedFields.push('excessiveSectors');
-    } else if (/sector/i.test(h) && /(?:global|l2|l1tex|load|store)/i.test(h)) {
-      sectorCols.push(c);
-      if (!matchedFields.includes('sectors')) matchedFields.push('sectors');
+  const parseBlockHeader = (hdr) => {
+    const colIdx = (re) => hdr.findIndex(c => re.test(c));
+    const fileCol = colIdx(/^(?:source file|file name|file)$/i);
+    const lineCol = colIdx(/^(?:source line|line number|line no|line|#)$/i);
+    const codeCol = colIdx(/^(?:source|code|instruction|source line text)$/i);
+    const kernelCol = colIdx(/^kernel name$/i);
+    const sectorCols = [];
+    const excessiveCols = [];
+    for (let c = 0; c < hdr.length; c++) {
+      const h = hdr[c];
+      if (/excessive/i.test(h) && /sector/i.test(h)) {
+        excessiveCols.push(c);
+      } else if (/sector/i.test(h) && /(?:global|l2|l1tex|load|store)/i.test(h)) {
+        sectorCols.push(c);
+      }
     }
-  }
+    return { fileCol, lineCol, codeCol, kernelCol, sectorCols, excessiveCols };
+  };
 
+  let curFile = null;
+  let curKernel = null;
+  let curSpec = null;
+  let curUnits = [];
+  let foundAnyHeader = false;
+  const matchedFields = ['sourceFile', 'line'];
   const agg = new Map(); // `${kernelName}::${file}:${line}` -> stats
-  for (let i = hdrIdx + 1; i < rows.length; i++) {
+
+  for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
-    const rawFile = String(r[fileCol] || '').replace(/\\/g, '/').trim();
-    const lineNo = parseInt(r[lineCol], 10);
+    if (r[0] && /^==PROF==/i.test(r[0])) continue;
+
+    // Optional kernel metadata row before a source block
+    if (r.length >= 2 && /^kernel name$/i.test(r[0]) && !r.some(c => /^metric name$/i.test(c)) && r[1]) {
+      curKernel = String(r[1]).trim();
+      continue;
+    }
+
+    // Two-row block metadata: `"File Name","/path/to/file.cu"`
+    if (isNcuSourceFileMetaRow(r)) {
+      curFile = String(r[1] || '').replace(/\\/g, '/').trim();
+      curUnits = [];
+      continue;
+    }
+
+    // Table header row (either legacy single-row with File+Line, or two-row block header with Line No + Source/sectors)
+    if (isNcuSourceTableHeaderRow(r)) {
+      const spec = parseBlockHeader(r);
+      if (spec.lineCol >= 0 && (spec.fileCol >= 0 || curFile)) {
+        curSpec = spec;
+        curUnits = [];
+        foundAnyHeader = true;
+        if (spec.excessiveCols.length > 0 && !matchedFields.includes('excessiveSectors')) {
+          matchedFields.push('excessiveSectors');
+        }
+        if (spec.sectorCols.length > 0 && !matchedFields.includes('sectors')) {
+          matchedFields.push('sectors');
+        }
+        // Check optional units row immediately after header
+        if (i + 1 < rows.length && rows[i + 1][spec.lineCol] === '' && rows[i + 1].some(c => /sector|byte|inst|%/i.test(c))) {
+          curUnits = rows[i + 1];
+          i++;
+        }
+        continue;
+      }
+    }
+
+    if (!curSpec) continue;
+
+    const rawFile = curSpec.fileCol >= 0
+      ? String(r[curSpec.fileCol] || '').replace(/\\/g, '/').trim()
+      : (curFile || '');
+    const lineNo = parseInt(r[curSpec.lineCol], 10);
     if (!rawFile || !Number.isFinite(lineNo) || lineNo <= 0) continue;
 
     let sectors = 0;
-    for (const c of sectorCols) sectors += (toNum(r[c]) || 0);
+    for (const c of curSpec.sectorCols) {
+      const v = toNum(r[c]);
+      if (v != null) sectors += scaleCountFromSiUnit(v, curUnits[c] || '');
+    }
     let excessiveSectors = 0;
-    for (const c of excessiveCols) excessiveSectors += (toNum(r[c]) || 0);
+    for (const c of curSpec.excessiveCols) {
+      const v = toNum(r[c]);
+      if (v != null) excessiveSectors += scaleCountFromSiUnit(v, curUnits[c] || '');
+    }
     if (sectors <= 0 && excessiveSectors <= 0) continue;
 
-    const kName = kernelCol >= 0 ? (r[kernelCol] || null) : null;
+    const kName = curSpec.kernelCol >= 0 ? (r[curSpec.kernelCol] || curKernel || null) : (curKernel || null);
     const key = `${kName || ''}::${rawFile}:${lineNo}`;
     let rec = agg.get(key);
     if (!rec) {
@@ -818,13 +980,17 @@ export function parseNcuSourceCsv(csvText) {
         kernelName: kName,
         sectors: 0,
         excessiveSectors: 0,
-        code: codeCol >= 0 ? String(r[codeCol] || '').trim() : ''
+        code: curSpec.codeCol >= 0 ? String(r[curSpec.codeCol] || '').trim() : ''
       };
       agg.set(key, rec);
     }
     rec.sectors += sectors;
     rec.excessiveSectors += excessiveSectors;
-    if (!rec.code && codeCol >= 0 && r[codeCol]) rec.code = String(r[codeCol]).trim();
+    if (!rec.code && curSpec.codeCol >= 0 && r[curSpec.codeCol]) rec.code = String(r[curSpec.codeCol]).trim();
+  }
+
+  if (!foundAnyHeader) {
+    throw new Error('Unrecognized Nsight Compute --page source CSV (expected "Source File"/"File Name" and "Line"/"Line No"/"Source Line" columns).');
   }
 
   const uncoalescedLines = [...agg.values()]
@@ -856,14 +1022,17 @@ function addToBucket(map, key, val) {
 }
 
 function filterCompatiblePtxCandidates(candidates, nk) {
-  if (candidates.length <= 1) return candidates;
+  if (candidates.length === 0) return { compatible: [], mismatched: [], nkArch: null };
   const nkArch = normalizeArchCompat(nk.cc) || normalizeArchCompat(nk.arch);
-  if (!nkArch) return candidates;
-  const archMatched = candidates.filter(c => {
+  if (!nkArch) return { compatible: candidates, mismatched: [], nkArch: null };
+  const compatible = [];
+  const mismatched = [];
+  for (const c of candidates) {
     const pkArch = normalizeArchCompat(c.arch || c.occupancy?.arch);
-    return !pkArch || pkArch === nkArch;
-  });
-  return archMatched.length > 0 ? archMatched : candidates;
+    if (!pkArch || pkArch === nkArch) compatible.push(c);
+    else mismatched.push(c);
+  }
+  return { compatible, mismatched, nkArch };
 }
 
 function summarizePtxCandidate(pk) {
@@ -877,11 +1046,12 @@ function summarizePtxCandidate(pk) {
 
 /**
  * Deterministic, order-invariant PTX + NCU join:
- *   1. Unique exact kernelName match (with compatible arch/cc if present)
+ *   1. Unique exact kernelName match (with strict arch/cc compatibility when both known)
  *   2. Unique normalized signature match (preserving namespaces/templates/overloads)
  *   3. Unique compatible shortName match
- * Ambiguous candidate sets NEVER fabricate static facts: the runtime NCU row is preserved
- * with `staticPtxJoin: { status: 'ambiguous', candidates }` and an uncertainty note.
+ * Ambiguous or arch-mismatched candidate sets NEVER fabricate static facts: the runtime NCU row
+ * is preserved with `staticPtx: null`, `staticPtxJoin.status = 'ambiguous' | 'arch_mismatch'`,
+ * and an explicit uncertainty note.
  */
 export function fusePtxAndNcu(ptxKernels = [], ncuKernels = [], opts = {}) {
   const byExact = new Map();
@@ -907,34 +1077,26 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = [], opts = {}) {
     let matched = null;
     let matchTier = null;
     let ambiguousCandidates = [];
+    let archMismatched = [];
+    let mismatchNkArch = null;
 
-    const exactCands = filterCompatiblePtxCandidates(byExact.get(exact) || [], nk);
-    if (exactCands.length === 1) {
-      matched = exactCands[0];
-      matchTier = 'exact';
-    } else if (exactCands.length > 1) {
-      ambiguousCandidates = exactCands;
-    }
-
-    if (!matched && ambiguousCandidates.length === 0) {
-      const sigCands = filterCompatiblePtxCandidates(bySig.get(sig) || [], nk);
-      if (sigCands.length === 1) {
-        matched = sigCands[0];
-        matchTier = 'signature';
-      } else if (sigCands.length > 1) {
-        ambiguousCandidates = sigCands;
+    const tryTier = (bucket, tierName) => {
+      if (matched || ambiguousCandidates.length > 0) return;
+      const { compatible, mismatched, nkArch } = filterCompatiblePtxCandidates(bucket || [], nk);
+      if (compatible.length === 1) {
+        matched = compatible[0];
+        matchTier = tierName;
+      } else if (compatible.length > 1) {
+        ambiguousCandidates = compatible;
+      } else if (mismatched.length > 0 && archMismatched.length === 0) {
+        archMismatched = mismatched;
+        mismatchNkArch = nkArch;
       }
-    }
+    };
 
-    if (!matched && ambiguousCandidates.length === 0) {
-      const shortCands = filterCompatiblePtxCandidates(byShort.get(shortKey) || [], nk);
-      if (shortCands.length === 1) {
-        matched = shortCands[0];
-        matchTier = 'unique_short';
-      } else if (shortCands.length > 1) {
-        ambiguousCandidates = shortCands;
-      }
-    }
+    tryTier(byExact.get(exact), 'exact');
+    tryTier(bySig.get(sig), 'signature');
+    tryTier(byShort.get(shortKey), 'unique_short');
 
     if (ambiguousCandidates.length > 1) {
       const sortedSummaries = ambiguousCandidates
@@ -948,6 +1110,26 @@ export function fusePtxAndNcu(ptxKernels = [], ncuKernels = [], opts = {}) {
         staticPtxJoin: {
           status: 'ambiguous',
           shortName: shortKey,
+          reason: note,
+          candidates: sortedSummaries
+        },
+        uncertainty: [...new Set([...existingUnc, note])]
+      };
+    }
+
+    if (!matched && archMismatched.length > 0) {
+      const sortedSummaries = archMismatched
+        .map(summarizePtxCandidate)
+        .sort((a, b) => String(a.kernelName).localeCompare(String(b.kernelName)));
+      const ptxArchList = [...new Set(sortedSummaries.map(c => c.arch || 'unknown'))].join(', ');
+      const note = `Refused PTX-to-NCU kernel join for \`${exact}\`: PTX target arch (${ptxArchList}) does not match NCU device arch (${mismatchNkArch}); recompile PTX for ${mismatchNkArch} instead of fusing stale static facts.`;
+      const existingUnc = Array.isArray(nk.uncertainty) ? nk.uncertainty : [];
+      return {
+        ...nk,
+        staticPtx: null,
+        staticPtxJoin: {
+          status: 'arch_mismatch',
+          ncuArch: mismatchNkArch,
           reason: note,
           candidates: sortedSummaries
         },

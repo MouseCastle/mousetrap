@@ -14,7 +14,7 @@
     ".": "./src/mcp/server.mjs"
   },
   "scripts": {
-    "test": "node test/mousetrap.test.mjs && node --test test/evidence-pipeline.test.mjs",
+    "test": "node test/mousetrap.test.mjs && node --test test/evidence-pipeline.test.mjs && node --test test/real-workload-regressions.test.mjs",
     "analyze": "node src/cli.mjs analyze",
     "check": "node src/cli.mjs check",
     "diff": "node src/cli.mjs diff",

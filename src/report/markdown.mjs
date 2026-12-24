@@ -119,8 +119,14 @@ export function formatRunMarkdown(run, opts = {}) {
   for (const st of run.stages) {
     const simdName = st.facts?.simdLabel || 'AVX2';
     const maxL = st.facts?.maxLanes || 8;
+    const isExtUnknown = Boolean(
+      st.diagnosis?.externalCallSimdUnknown ||
+      (st.facts?.found && !st.facts.vectorized && !st.facts.vecRemark && Array.isArray(st.facts.allRemarks) && st.facts.allRemarks.length === 0 && (st.facts.asm?.ymms || 0) === 0)
+    );
     const vecStr = st.facts?.found
-      ? `${st.facts.vectorized ? `${simdName} ${st.facts.lanes}/${maxL}` : `scalar 1/${maxL}`} (${st.facts.vecRemark?.tag || (st.facts.vectorized ? 'vec' : '-')})`
+      ? (isExtUnknown
+        ? 'external (SIMD unknown)'
+        : `${st.facts.vectorized ? `${simdName} ${st.facts.lanes}/${maxL}` : `scalar 1/${maxL}`} (${st.facts.vecRemark?.tag || (st.facts.vectorized ? 'vec' : '-')})`)
       : '-';
     const bwStr = st.diagnosis.effectiveGBs != null ? `${st.diagnosis.effectiveGBs} GB/s` : '-';
     const waitStr = st.waitUs != null ? `${st.waitUs} us` : '-';
@@ -603,7 +609,20 @@ export function formatAgentPlanMarkdown(agentPlan) {
       out.push(`  - **Contract Checks**: ${pt.requiredContractChecks.join(' | ')}`);
     }
   }
-  if (agentPlan.doNotTouch?.length > 0) {
+  const safetyBlocks = Array.isArray(agentPlan.safetyBlocks) ? agentPlan.safetyBlocks : [];
+  const lowRoiWarnings = Array.isArray(agentPlan.lowRoiWarnings) ? agentPlan.lowRoiWarnings : [];
+  if (safetyBlocks.length > 0) {
+    out.push(`- **Safety Blocks (Do NOT Violate, ${safetyBlocks.length})**:`);
+    for (const d of safetyBlocks.slice(0, 6)) {
+      out.push(`  - \`${d.target}\`: ${d.reason}`);
+    }
+  }
+  if (lowRoiWarnings.length > 0) {
+    out.push(`- **Low-ROI Warnings (${lowRoiWarnings.length})**:`);
+    for (const d of lowRoiWarnings.slice(0, 6)) {
+      out.push(`  - \`${d.target}\`: ${d.reason}`);
+    }
+  } else if (safetyBlocks.length === 0 && agentPlan.doNotTouch?.length > 0) {
     out.push(`- **Do NOT Touch (${agentPlan.doNotTouch.length})**:`);
     for (const d of agentPlan.doNotTouch.slice(0, 6)) {
       out.push(`  - \`${d.target}\`: ${d.reason}`);

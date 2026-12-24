@@ -217,11 +217,12 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
   }
 
   // 3. Pageable H2D / hidden copy / layout copy
+  const isContiguousRule = Boolean(lutHint && /contiguous/i.test(`${lutHint.ruleId || ''} ${lutHint.callee || ''}`));
   if (
     pageableSharePct >= 8 ||
     memcpySharePct >= 18 ||
     copySharePct >= 15 ||
-    (lutHint?.trait === 'HIDDEN_COPY_LAYOUT' && (loc.memcpyUs > 0 || loc.atenCopyUs > 0))
+    (lutHint?.trait === 'HIDDEN_COPY_LAYOUT' && (copySharePct >= 5 || memcpySharePct >= 5 || pageableSharePct >= 5))
   ) {
     return {
       verdict: 'PY_PAGEABLE_OR_HIDDEN_COPY',
@@ -268,7 +269,25 @@ function classifyHotLocation(loc, traceSummary, matchedLut) {
     };
   }
 
+  const hasObservedGpu = (traceSummary.gpuBusyUs || 0) > 0 || (traceSummary.totalSyncUs || 0) > 0 || (loc.gpuKernelUs || 0) > 0 || (loc.syncCalls || 0) > 0;
+
   if (lutHint) {
+    if (lutHint.trait === 'IMPLICIT_GPU_SYNC' && !hasObservedGpu) {
+      return {
+        verdict: 'PY_HOT_FUNCTION',
+        causeConfirmed: false,
+        evidence: `Hot frame (${loc.wallSharePct}% of trace) matched \`${lutHint.ruleId}\`, but Kineto observed 0 GPU work and 0 CUDA sync calls (CPU-only execution); refusing false PY_IMPLICIT_GPU_SYNC.`,
+        action: 'Workload ran on CPU only (no GPU sync observed); capture line-level CPU profile (`scalene --json` or `py-spy --native`) to identify the actual CPU bottleneck.'
+      };
+    }
+    if (isContiguousRule && copySharePct < 5 && memcpySharePct < 5) {
+      return {
+        verdict: 'PY_HOT_FUNCTION',
+        causeConfirmed: false,
+        evidence: `Hot frame (${loc.wallSharePct}% of trace) matched \`${lutHint.ruleId}\`, but measured copy share is negligible (${copySharePct}% aten copy / ${memcpySharePct}% memcpy — likely no-op contiguous input); refusing false PY_PAGEABLE_OR_HIDDEN_COPY.`,
+        action: 'Verify input contiguity and profile actual hot ops (`scalene --json` or Kineto op breakdown) before editing `.contiguous()`.'
+      };
+    }
     return {
       verdict: traitToVerdict(lutHint.trait),
       causeConfirmed: true,
@@ -389,6 +408,88 @@ export function diagnosePython({
         continue;
       }
     }
+
+    // DEF-B3-03: AST parameter-mutation & live-out safety gate for standalone defensive/snapshot copy rules
+    const isStandaloneCopy = Boolean(
+      (c.effect === 'alloc_copy' || /\.(?:clone|copy|deepcopy)$/.test(c.callee || '')) &&
+      c.domainTransition !== 'host->device' &&
+      c.domainTransition !== 'device->host'
+    );
+    if (isStandaloneCopy && Array.isArray(scanResult?.functions)) {
+      const fnObj = scanResult.functions.find(f => f.qualname === c.func) ||
+        scanResult.functions.find(f => f.startLine <= c.line && c.line <= f.endLine);
+      const df = fnObj?.dataflow;
+      const step = df?.steps?.find(s => s.line === c.line);
+      if (df && step) {
+        const STDLIB_MUTATORS = new Set(['append', 'extend', 'insert', 'pop', 'clear', 'sort', 'reverse', 'update', 'setdefault', 'remove']);
+        const isInPlaceMutCall = (call) => {
+          const a = String(call?.attr || '');
+          return (a.length > 1 && a.endsWith('_') && !a.startsWith('__')) || STDLIB_MUTATORS.has(a);
+        };
+        const isVarMutatedAfter = (vn, afterLine) => {
+          if (!vn) return false;
+          for (const s of (df.steps || [])) {
+            if (s.line <= afterLine) continue;
+            if ((s.calls || []).some(call => call.owner === vn && isInPlaceMutCall(call))) return true;
+            if (s.writesExternal && (s.code || '').includes(`${vn}[`)) return true;
+          }
+          return false;
+        };
+        const varUses = df.varUses || {};
+        const targetVar = step.targetVar;
+        const inputVars = Array.isArray(step.inputVars) ? step.inputVars : [];
+        let blockReason = null;
+
+        // Case 1: Target is mutated in-place later while source is a function parameter, read later, or escapes
+        if (targetVar && isVarMutatedAfter(targetVar, c.line)) {
+          for (const iv of inputVars) {
+            const ivInfo = varUses[iv];
+            if (!ivInfo) continue;
+            const liveAfter = (ivInfo.readLines || []).some(ln => ln > c.line);
+            if (ivInfo.isParam || liveAfter || ivInfo.escaped) {
+              blockReason = `Defensive copy \`${targetVar} = ${c.callee}()\` at L${c.line} protects ${ivInfo.isParam ? `caller input parameter \`${iv}\`` : `live variable \`${iv}\``} from subsequent in-place mutation on \`${targetVar}\`; removing it risks INPUT_MUTATION_VIOLATION / semantic drift.`;
+              break;
+            }
+          }
+        }
+        // Case 2: Source is mutated in-place later while snapshot target is read later or escapes
+        if (!blockReason && targetVar) {
+          const tvInfo = varUses[targetVar];
+          const tvLiveOrEscapes = Boolean(tvInfo && (tvInfo.escaped || (tvInfo.readLines || []).some(ln => ln > c.line)));
+          if (tvLiveOrEscapes) {
+            for (const iv of inputVars) {
+              if (isVarMutatedAfter(iv, c.line)) {
+                blockReason = `Live-out snapshot copy \`${targetVar} = ${c.callee}()\` at L${c.line} preserves pre-mutation state of \`${iv}\` before later in-place mutation; removing it would corrupt \`${targetVar}\`.`;
+                break;
+              }
+            }
+          }
+        }
+
+        if (blockReason) {
+          const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
+          opChains.push({
+            pattern: 'DEFENSIVE_COPY_PROTECTED',
+            func: c.func,
+            target: `${baseName}:L${c.line} (${c.func})`,
+            startLine: c.line,
+            endLine: c.line,
+            dataflowRole: 'state-retention',
+            staticSafety: 'BLOCK_DEFENSIVE_COPY',
+            safeForInplace: false,
+            requiresEquivalenceGate: true,
+            ruleId: c.ruleId,
+            ...(c.provenance ? { provenance: c.provenance } : {}),
+            safetyReasons: [blockReason],
+            explanation: blockReason,
+            action: 'Do NOT remove this defensive/snapshot copy; preserve input immutability and live-out snapshot semantics.'
+          });
+          retentionProtectedCount++;
+          continue;
+        }
+      }
+    }
+
     candidates.push(c);
   }
 
@@ -402,6 +503,9 @@ export function diagnosePython({
     uncertainty.push('Stdlib `cProfile` adds deterministic per-call overhead on tight pure-Python loops; use `--scalene` or `--pyspy` for low-overhead production sampling.');
     if (cpuProf.summary?.sniffLayoutsEnabled === false) {
       uncertainty.push('Runtime layout/pointer-alias sniffing was disabled (`sniff_layouts=False`); non-contiguous views, return aliases, and runtime slot clobbers were not observed.');
+    }
+    if (cpuProf.summary?.importDiluted) {
+      uncertainty.push(`Import/module bootstrap accounted for ${cpuProf.summary.importBootstrapSharePct}% of profiled wall time (>50%); steady-state shares were normalized excluding import bootstrap frames — increase benchmark iterations or warm up imports before profiling.`);
     }
   }
 
@@ -571,6 +675,15 @@ export function diagnosePython({
     // Avoid duplicating a specific child line's LUT hit onto unrelated sibling lines in the same function
     if (siblingExactLines && siblingExactLines.size > 0) {
       inFn = inFn.filter(c => !siblingExactLines.has(c.line));
+    }
+    // Never attribute enclosing inner-loop wall time onto a 1-shot pre-loop alloc_copy line
+    const fnHasInnerLoop = Array.isArray(scanResult?.sites) && scanResult.sites.some(s =>
+      (s.nodeType === 'for_loop' || s.nodeType === 'while_loop' || s.nodeType === 'comprehension') &&
+      s.func === fn.qualname &&
+      s.line >= fn.startLine && s.line <= fn.endLine
+    );
+    if (fnHasInnerLoop && line === fn.startLine) {
+      inFn = inFn.filter(c => !((c.loopDepth || 0) === 0 && c.effect === 'alloc_copy'));
     }
     if (events.length > 0) {
       const evSet = new Set(events);
@@ -827,6 +940,10 @@ export function diagnosePython({
         ((tl.shape[tl.shape.length - 1] % 8 !== 0) || (tl.ptrMod128 != null && tl.ptrMod128 % 16 !== 0))
       ) || null;
 
+      const cpuProfHasGpu = (cpuProf.hotLocations || []).some(l => (l.gpuPct || 0) > 0) ||
+        (cpuProf.tensorLayouts || []).some(tl => /cuda|gpu|mps|xpu/i.test(String(tl.device || '')));
+      const isContiguousLut = Boolean(lutFirst && /contiguous/i.test(`${lutFirst.ruleId || ''} ${lutFirst.callee || ''}`));
+
       if (nonContigLayout) {
         verdict = 'PY_RUNTIME_NON_CONTIGUOUS_VIEW';
         evidence = `${cpuProf.profiler} hot function (${loc.wallSharePct}% CPU share) received non-contiguous \`${nonContigLayout.argName}\` (shape=[${nonContigLayout.shape.join(', ')}], strides=[${nonContigLayout.strides.join(', ')}], innerStride=${nonContigLayout.innerStride}, is_contiguous=false, device=${nonContigLayout.device}${nonContigLayout.dynamicShape ? ', dynamic_shape=true' : ''}).`;
@@ -842,7 +959,7 @@ export function diagnosePython({
         action = lutFirst?.fixPattern || 'Eliminate repeated array/tensor copies (`np.asarray`, `torch.as_tensor`, in-place buffer reuse).';
       } else if (
         (lineNativeRatio >= 0.80 && (loc.pythonPct || 0) < 15) ||
-        (cpuProf.profiler === 'cprofile' && !lutFirst && (
+        (cpuProf.profiler === 'cprofile' && (!lutFirst || (lutFirst.trait === 'IMPLICIT_GPU_SYNC' && !cpuProfHasGpu)) && (
           (cs.nativeShareOfCpuPct >= 75 && (loc.selfPct || 0) < 35) ||
           (cs.nativeShareOfCpuPct >= 60 && !loopEv.hasAnyLoop && (loc.selfPct || 0) < 25)
         ))
@@ -861,6 +978,18 @@ export function diagnosePython({
         evidence = `${cpuProf.profiler} measured ${loc.wallSharePct}% CPU time (${loc.selfPct ?? loc.pythonPct}% Python self vs ${loc.nativePct}% native C)${loopNote}` +
           (lutFirst ? ` matching LUT \`${lutFirst.ruleId}\`` : '');
         action = lutFirst?.fixPattern || 'Vectorize confirmed pure-Python loop/comprehension into contiguous array/tensor ops or move the hot loop to C++/Cython/Rust.';
+      } else if (lutFirst && lutFirst.trait === 'IMPLICIT_GPU_SYNC' && !cpuProfHasGpu) {
+        verdict = 'PY_HOT_FUNCTION';
+        causeConfirmed = false;
+        nextProbe = 'Workload ran on CPU only (0 GPU time / no GPU tensor layouts observed); re-profile on GPU with `--kineto` if GPU sync is suspected, or use `scalene --json` / `py-spy --native` to isolate CPU bottlenecks.';
+        evidence = `${cpuProf.profiler} matched \`${lutFirst.ruleId}\` (${loc.wallSharePct}% CPU share), but no GPU execution was observed (CPU-only run); refusing false PY_IMPLICIT_GPU_SYNC.`;
+        action = `Do NOT apply GPU sync advice to a CPU-only run — ${nextProbe}`;
+      } else if (lutFirst && isContiguousLut && (loc.copyMbS || 0) < 50) {
+        verdict = 'PY_HOT_FUNCTION';
+        causeConfirmed = false;
+        nextProbe = 'Run `--kineto` or `scalene --json` to confirm whether `.contiguous()` triggers actual memory copies or is a zero-copy no-op on already-contiguous inputs.';
+        evidence = `${cpuProf.profiler} matched \`${lutFirst.ruleId}\`, but neither non-contiguous layout nor significant copy traffic was observed; refusing false PY_PAGEABLE_OR_HIDDEN_COPY.`;
+        action = `Verify actual copy cost before refactoring — ${nextProbe}`;
       } else if (lutFirst) {
         verdict = traitToVerdict(lutFirst.trait);
         causeConfirmed = verdict !== 'PY_HOT_FUNCTION';
@@ -900,6 +1029,7 @@ export function diagnosePython({
         nativePct: loc.nativePct,
         copyMbS: loc.copyMbS,
         ruleId: lutFirst?.ruleId || null,
+        ...(lutFirst?.provenance ? { provenance: lutFirst.provenance } : {}),
         trait: lutFirst?.trait || null,
         code: loc.code || lutFirst?.code || null,
         ...(nextProbe ? { nextProbe } : {}),
@@ -1212,7 +1342,13 @@ export function diagnosePython({
     }
   }
   if (priorities.length > 1 && (priorities[0]?.verdict === 'PY_HOT_FUNCTION' || priorities[0]?.causeConfirmed === false)) {
-    const confirmedIdx = priorities.findIndex(p => p.verdict !== 'PY_HOT_FUNCTION' && p.causeConfirmed !== false);
+    const topShare = Number(priorities[0]?.wallSharePct || 0);
+    const confirmedIdx = priorities.findIndex((p, idx) =>
+      idx > 0 &&
+      p.verdict !== 'PY_HOT_FUNCTION' &&
+      p.causeConfirmed !== false &&
+      (topShare <= 0 || Number(p.wallSharePct || 0) >= topShare * 0.5)
+    );
     if (confirmedIdx > 0) {
       const [confirmedItem] = priorities.splice(confirmedIdx, 1);
       priorities.unshift(confirmedItem);
@@ -1239,6 +1375,26 @@ export function diagnosePython({
       const [lgItem] = priorities.splice(lgIdx, 1);
       priorities.unshift(lgItem);
     }
+  }
+
+  // DEF-A2-03 / DEF-B3-04: If import bootstrap diluted >50% of profiled wall time and no confirmed
+  // steady-state hotspot survived, mark cause unresolved (VERIFY_CAUSE) instead of PY_NON_CRITICAL_COLD/STATIC_CLEAN.
+  if (cpuProf?.summary?.importDiluted && priorities.length === 0) {
+    const nextProbe = 'Re-run benchmark with warmup iterations (or isolate imports outside `cprofile_capture`) so steady-state workload dominates >50% of profiled wall time.';
+    priorities.push({
+      verdict: 'PY_HOT_FUNCTION',
+      causeConfirmed: false,
+      confidence: 'profiler-confirmed',
+      source: cpuProf.profiler,
+      target: `${path.basename(sourcePath || 'source.py')}:0 (<import-bootstrap>)`,
+      file: sourcePath,
+      line: 0,
+      func: '<import-bootstrap>',
+      wallSharePct: cpuProf.summary.importBootstrapSharePct,
+      nextProbe,
+      evidence: `Import/module bootstrap consumed ${cpuProf.summary.importBootstrapSharePct}% of profiled wall time (>50%), diluting steady-state hot-path attribution.`,
+      action: nextProbe
+    });
   }
 
   // Determine overall top-level verdict

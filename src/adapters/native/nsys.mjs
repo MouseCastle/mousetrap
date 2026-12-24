@@ -99,14 +99,14 @@ export function parseNsysStatsCsv(csvText) {
   }
 
   const totalApiUs = +apiRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
-  const syncRows = apiRows.filter(x => /(?:cuda(?:Stream|Device|Event|Ctx)|cu(?:Stream|Ctx|Event))Synchronize\b/i.test(x.name));
+  const syncRows = apiRows.filter(x => /(?:cuda(?:Stream|Device|Event|Ctx)|cu(?:Stream|Ctx|Event))Synchronize(?:_v\d+)?\b/i.test(x.name));
   const syncApiUs = +syncRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const syncCallCount = syncRows.reduce((a, x) => a + x.count, 0);
 
   const launchApiUs = +apiRows
-    .filter(x => /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?|cudaGraphLaunch|cuGraphLaunch)\b/i.test(x.name))
+    .filter(x => /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?|cudaGraphLaunch|cuGraphLaunch)(?:_v\d+)?\b/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
-  const graphRebuildRows = apiRows.filter(x => /(?:cudaGraphInstantiate|cudaGraphExecUpdate|cuGraphInstantiate|cuGraphExecUpdate)/i.test(x.name));
+  const graphRebuildRows = apiRows.filter(x => /(?:cudaGraphInstantiate(?:WithFlags|WithParams)?|cudaGraphExecUpdate|cuGraphInstantiate(?:WithFlags|WithParams)?|cuGraphExecUpdate)(?:_v\d+)?\b/i.test(x.name));
   const graphRebuildUs = +graphRebuildRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const graphRebuildCount = graphRebuildRows.reduce((a, x) => a + x.count, 0);
 
@@ -116,7 +116,7 @@ export function parseNsysStatsCsv(csvText) {
 
   // Separate one-time setup allocations (low call count / context init) from recurring per-frame alloc/free churn
   const ONE_TIME_ALLOC_CALL_LIMIT = 16;
-  const allocRows = apiRows.filter(x => /^cuda(?:Malloc|Free|HostAlloc)|^cu(?:MemAlloc|MemFree|CtxCreate|LibraryLoad)/i.test(x.name));
+  const allocRows = apiRows.filter(x => /^cuda(?:Malloc|Free|HostAlloc|MallocAsync|FreeAsync)|^cu(?:MemAlloc|MemFree|CtxCreate|LibraryLoad)/i.test(x.name));
   const oneTimeAllocRows = allocRows.filter(x =>
     /^cu(?:CtxCreate|LibraryLoad)/i.test(x.name) || x.count <= ONE_TIME_ALLOC_CALL_LIMIT
   );
@@ -144,6 +144,7 @@ export function parseNsysStatsCsv(csvText) {
   const hostCrossTransferUs = +(h2dUs + d2hUs).toFixed(2);
   const crossBusTransferUs = +(h2dUs + d2hUs + p2pUs).toFixed(2);
   const gpuTotalUs = +(totalGpuKernelUs + totalTransferUs).toFixed(2);
+  const hasGpuWorkSection = kernRows.length > 0 || memRows.length > 0;
 
   const syncShareOfApiPct = totalApiUs > 0 ? +((syncApiUs / totalApiUs) * 100).toFixed(1) : 0;
   const launchShareOfApiPct = totalApiUs > 0 ? +((launchApiUs / totalApiUs) * 100).toFixed(1) : 0;
@@ -168,6 +169,9 @@ export function parseNsysStatsCsv(csvText) {
   const uncertainty = [
     'Nsight Systems summary CSV reports aggregate API time, GPU kernel sum, and transfer sum without event intervals; summary totals alone cannot prove stream overlap, dependency edges, or recoverable wall time.'
   ];
+  if (!hasGpuWorkSection) {
+    uncertainty.push('Nsight Systems CSV contained only CUDA API summary rows without GPU kernel/transfer sections; cannot confirm exposed GPU idle bubbles without `cuda_gpu_kern_sum`/`cuda_gpu_mem_time_sum` or timeline intervals.');
+  }
   if (pinnedTransferUs === 0 && pageableTransferUs === 0 && hostCrossTransferUs > 0) {
     uncertainty.push('Memory transfer summary rows did not label Pinned vs Pageable memory; verify pinned host allocation separately.');
   }
@@ -179,23 +183,30 @@ export function parseNsysStatsCsv(csvText) {
   if (recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
   }
-  // A small number of host synchronize calls (e.g. <= 4 end-of-batch waits) whose total wait does not exceed GPU kernel work
-  // can simply be covering useful overlapped GPU execution rather than an exposed sync stall!
-  const hostWaitLikelyCoversGpuWork = totalGpuKernelUs > 0 && syncCallCount > 0 && syncCallCount <= 4 && syncApiUs <= totalGpuKernelUs * 1.1;
-  const highSyncSignal = effSyncSharePct >= 30 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5);
+  // Compare host synchronize waits against combined GPU work (kernels + transfers), not kernels alone:
+  // a small number of sync calls (<= 4) whose wait does not exceed GPU work + transfers can simply be
+  // covering useful overlapped GPU execution / async transfers rather than an exposed stall.
+  const hostWaitLikelyCoversGpuWork = gpuTotalUs > 0 && syncCallCount > 0 && syncCallCount <= 4 && syncApiUs <= gpuTotalUs * 1.1;
+  const highSyncSignal = effSyncSharePct >= 30 || (gpuTotalUs > 0 && syncApiUs > gpuTotalUs * 0.5);
   if (highSyncSignal) {
-    const ratioNote = totalGpuKernelUs > 0 ? `, ${(syncApiUs / totalGpuKernelUs).toFixed(1)}x GPU kernel sum` : '';
-    if (hostWaitLikelyCoversGpuWork) {
-      findings.push(`Host synchronize wait (${syncApiUs} us across only ${syncCallCount} call(s)${ratioNote}) may simply cover useful GPU execution; inspect timeline intervals before treating it as an exposed stall.`);
+    const ratioNote = gpuTotalUs > 0 ? `, ${(syncApiUs / gpuTotalUs).toFixed(1)}x GPU kernel+transfer sum` : '';
+    if (hostWaitLikelyCoversGpuWork || !hasGpuWorkSection) {
+      findings.push(`Host synchronize wait (${syncApiUs} us across ${syncCallCount} call(s)${ratioNote}) cannot be proven as an exposed stall from summary totals alone; inspect timeline intervals before rewriting sync logic.`);
     } else {
       findings.push(`Host sync bottleneck candidate: cuda*Synchronize spent ${syncApiUs} us across ${syncCallCount} calls (${syncShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncShareOfSteadyApiPct}% steady-state` : ''}${ratioNote}); confirm exposed GPU idle bubbles on timeline.`);
     }
   }
-  if (graphRebuildUs > 0 && (effGraphRebuildSharePct >= 10 || graphRebuildUs > launchApiUs)) {
+  const hasRepeatedGraphRebuild = graphRebuildCount >= 2 && graphRebuildUs > 0 &&
+    (effGraphRebuildSharePct >= 10 || (graphRebuildUs > launchApiUs && effGraphRebuildSharePct >= 5));
+  if (hasRepeatedGraphRebuild) {
     findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildCount} calls, ${graphRebuildSharePct}% of raw API${allocInitSharePct >= 50 ? ` / ${graphRebuildShareOfSteadyApiPct}% steady-state` : ''}); check dynamic shape/cluster-dim changes invalidating graph cache.`);
   }
-  if ((effLaunchSharePct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
-    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${launchApiUs} us in cudaLaunchKernel, ${launchShareOfApiPct}% raw API${allocInitSharePct >= 50 ? ` / ${launchShareOfSteadyApiPct}% steady-state` : ''}); capture decode step with CUDA Graphs or fuse kernels.`);
+  const isTinyKernelLaunchBound = totalKernelInstances >= 32 && avgKernelUs != null && (
+    (effLaunchSharePct >= 25 && avgKernelUs < 20) ||
+    (totalGpuKernelUs > 0 && avgKernelUs < 30 && launchApiUs > totalGpuKernelUs * 0.45)
+  );
+  if (isTinyKernelLaunchBound) {
+    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${launchApiUs} us in cudaLaunchKernel/GraphLaunch, ${launchShareOfApiPct}% raw API${allocInitSharePct >= 50 ? ` / ${launchShareOfSteadyApiPct}% steady-state` : ''}); capture decode step with CUDA Graphs or fuse kernels.`);
   }
   if (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 15) {
     findings.push(`Synchronous cudaMemcpy API spent ${syncMemcpyApiUs} us (${syncMemcpyShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncMemcpyShareOfSteadyApiPct}% steady-state` : ''}); switch to pinned host memory + cudaMemcpyAsync.`);
@@ -205,25 +216,29 @@ export function parseNsysStatsCsv(csvText) {
   }
 
   let verdict = 'GPU_COMPUTE_ACTIVE';
-  let causeConfirmed = true;
+  let causeConfirmed = hasGpuWorkSection;
   let action = 'GPU summary shows low host launch/graph overhead; drill into top kernels via ncu or inspect stream timeline.';
-  if (graphRebuildUs > 0 && (effGraphRebuildSharePct >= 15 || graphRebuildUs > launchApiUs * 1.5)) {
+  if (graphRebuildCount >= 2 && graphRebuildUs > 0 && (effGraphRebuildSharePct >= 15 || (graphRebuildUs > launchApiUs * 1.5 && effGraphRebuildSharePct >= 5))) {
     verdict = 'CUDA_GRAPH_REINSTANTIATE';
+    causeConfirmed = hasGpuWorkSection;
     action = 'Stabilize graph node parameters/bucketed shapes so cudaGraphExecUpdate succeeds without falling back to cudaGraphInstantiate.';
-  } else if ((effLaunchSharePct >= 25 && avgKernelUs != null && avgKernelUs < 20) || (totalGpuKernelUs > 0 && launchApiUs > totalGpuKernelUs * 0.45)) {
+  } else if (isTinyKernelLaunchBound) {
     verdict = 'GPU_LAUNCH_BOUND';
     action = 'Capture steady-state token-decode step in a CUDA Graph or fuse adjacent small kernels (norm/RoPE/elementwise).';
-  } else if (effSyncSharePct >= 35 || (totalGpuKernelUs > 0 && syncApiUs > totalGpuKernelUs * 0.5)) {
-    if (hostWaitLikelyCoversGpuWork) {
+  } else if (effSyncSharePct >= 35 || (gpuTotalUs > 0 && syncApiUs > gpuTotalUs * 0.5)) {
+    if (hostWaitLikelyCoversGpuWork || !hasGpuWorkSection) {
       verdict = 'GPU_VERIFY_OVERLAP';
       causeConfirmed = false;
-      action = 'Host synchronize wait covers GPU kernel sum with very few calls; capture stream timeline (`nsys stats --report cuda_gpu_trace`) to verify whether GPU was actually idle before rewriting sync logic.';
+      action = !hasGpuWorkSection
+        ? 'API-only Nsight Systems CSV lacks GPU kernel/transfer sections; capture `cuda_gpu_kern_sum` + `cuda_gpu_trace` before rewriting synchronization.'
+        : 'Host synchronize wait covers GPU kernel+transfer work with very few calls; capture stream timeline (`nsys stats --report cuda_gpu_trace`) to verify whether GPU was actually idle before rewriting sync logic.';
     } else {
       verdict = 'GPU_SYNC_STALL';
       action = 'Remove unnecessary cudaStreamSynchronize/cudaDeviceSynchronize barriers between ops and convert synchronous copies to pinned async streams (verify exposed bubbles on timeline).';
     }
   } else if (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 20) {
-    verdict = 'COMM_EXPOSED_BOUND';
+    verdict = hasGpuWorkSection ? 'COMM_EXPOSED_BOUND' : 'GPU_VERIFY_OVERLAP';
+    causeConfirmed = hasGpuWorkSection;
     action = 'Convert synchronous cudaMemcpy to pinned host memory + cudaMemcpyAsync on a dedicated non-blocking stream.';
   } else if (transferShareOfGpuPct >= 20) {
     verdict = 'GPU_VERIFY_OVERLAP';

@@ -1,7 +1,7 @@
 /**
  * mousetrap · Core Engine Orchestrator
  * Routes C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Nsight (.csv), and Python (.py / Kineto .json)
- * inputs through domain-specific adapters into the normalized MouseTrap IR (`mousetrap-ir/0.3`).
+ * inputs through domain-specific adapters into the normalized MouseTrap IR (`mousetrap-ir/0.4`).
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -445,7 +445,7 @@ export function runAnalysis({
       ]);
 
       const report = {
-        schema: 'mousetrap-ir/0.3',
+        schema: 'mousetrap-ir/0.4',
         mode: 'binary-unprobed',
         generatedAt: new Date().toISOString(),
         sourceFile: path.basename(absSource),
@@ -528,7 +528,7 @@ export function runAnalysis({
       : null;
 
     const report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'runtime',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),
@@ -664,7 +664,7 @@ export function runAnalysis({
     }
 
     const report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'project-static',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),
@@ -705,7 +705,7 @@ export function runAnalysis({
       });
       const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, kineto });
       return emitOutputs({
-        schema: 'mousetrap-ir/0.3',
+        schema: 'mousetrap-ir/0.4',
         mode: 'python',
         submode: 'kineto-only',
         generatedAt: new Date().toISOString(),
@@ -719,7 +719,7 @@ export function runAnalysis({
       const cpuProf = analyzeCpuProfFile({ profPath: absSource, format: profiler === 'auto' ? 'auto' : profiler });
       const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, cpuProf });
       return emitOutputs({
-        schema: 'mousetrap-ir/0.3',
+        schema: 'mousetrap-ir/0.4',
         mode: 'python',
         submode: `${cpuProf.profiler}-only`,
         generatedAt: new Date().toISOString(),
@@ -737,7 +737,7 @@ export function runAnalysis({
     const dynamo = analyzeDynamoLogFile({ logPath: absSource });
     const diag = diagnosePython({ sourcePath: null, scanResult: null, lutResult: null, dynamo });
     return emitOutputs({
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'python',
       submode: 'dynamo-only',
       generatedAt: new Date().toISOString(),
@@ -813,7 +813,7 @@ export function runAnalysis({
       }
       const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto, dynamo, cpuProf, includeSinks });
       const report = {
-        schema: 'mousetrap-ir/0.3',
+        schema: 'mousetrap-ir/0.4',
         mode: 'python',
         submode: 'profiler-fused',
         generatedAt: new Date().toISOString(),
@@ -866,7 +866,7 @@ export function runAnalysis({
           : null;
         const pyDiag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, probeRuns: analyzedRuns, includeSinks });
         const report = {
-          schema: 'mousetrap-ir/0.3',
+          schema: 'mousetrap-ir/0.4',
           mode: 'runtime',
           language: 'python',
           generatedAt: new Date().toISOString(),
@@ -887,7 +887,7 @@ export function runAnalysis({
 
     const diag = diagnosePython({ sourcePath: absSource, scanResult, lutResult, kineto: null, includeSinks });
     const report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'python',
       submode: 'static',
       generatedAt: new Date().toISOString(),
@@ -918,7 +918,7 @@ export function runAnalysis({
         arch: arch || resolvedPreset?.arch || null
       });
       const report = {
-        schema: 'mousetrap-ir/0.3',
+        schema: 'mousetrap-ir/0.4',
         mode: 'ncu',
         generatedAt: new Date().toISOString(),
         sourceFile: path.basename(absSource),
@@ -933,7 +933,7 @@ export function runAnalysis({
     }
     const nsys = analyzeNsysCsvFile({ csvPath: absSource });
     const report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'nsys',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),
@@ -987,7 +987,7 @@ export function runAnalysis({
       ? analyzeSourceAffineStrides(cudaSrcText, absSource)
       : [];
     const report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'cuda',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),
@@ -1063,7 +1063,7 @@ export function runAnalysis({
   let report;
   if (staticOnly) {
     report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'static',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),
@@ -1099,7 +1099,7 @@ export function runAnalysis({
       : null;
 
     report = {
-      schema: 'mousetrap-ir/0.3',
+      schema: 'mousetrap-ir/0.4',
       mode: 'runtime',
       generatedAt: new Date().toISOString(),
       sourceFile: path.basename(absSource),

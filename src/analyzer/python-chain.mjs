@@ -122,16 +122,49 @@ function matchesCallSpec(spec, callObj, wildcards) {
   return hasCallKey;
 }
 
-function tagCallWithRules(callObj, rules, wildcards) {
+function matchesChainMethodScope(ctx, methodNames, methodClassBases) {
+  if (!Array.isArray(methodNames) || methodNames.length === 0) return false;
+  const fnName = ctx?.funcName || String(ctx?.func || '').split('.').pop();
+  if (!methodNames.includes(fnName)) return false;
+  if (Array.isArray(methodClassBases) && methodClassBases.length > 0) {
+    const bases = ctx?.classBases || [];
+    return bases.some(b => methodClassBases.some(req => b === req || b.endsWith(`.${req}`)));
+  }
+  return true;
+}
+
+function matchesChainContext(spec, ctx) {
+  if (!ctx || !spec) return true;
+  const loopDepth = Number(ctx.loopDepth || 0);
+  if (spec.minLoopDepth != null && loopDepth < spec.minLoopDepth) return false;
+  if (spec.maxLoopDepth != null && loopDepth > spec.maxLoopDepth) return false;
+  if (spec.inBranch != null && Boolean(ctx.inBranch) !== Boolean(spec.inBranch)) return false;
+  if (spec.inAsyncFunc != null && Boolean(ctx.inAsyncFunc) !== Boolean(spec.inAsyncFunc)) return false;
+  if (spec.inMethodNames) {
+    if (!matchesChainMethodScope(ctx, spec.inMethodNames, spec.inMethodClassBases)) return false;
+  }
+  if (spec.hotContext) {
+    const hc = spec.hotContext;
+    const minLoop = hc.minLoopDepth ?? 1;
+    const inLoop = loopDepth >= minLoop;
+    const inMethod = matchesChainMethodScope(ctx, hc.methodNames, hc.methodClassBases);
+    if (!inLoop && !inMethod) return false;
+  }
+  return true;
+}
+
+function tagCallWithRules(callObj, rules, wildcards, callCtx = null) {
   for (const r of rules) {
     if (!r.domain && !r.effect && !r.domainTransition && !r.channelRole && !r.hopKind && r.mutatesArg == null && r.returnsAliasOf == null) continue;
     const m = r.match || {};
     if (m.nodeType && m.nodeType !== 'call' && !(Array.isArray(m.nodeType) && m.nodeType.includes('call'))) {
       continue;
     }
+    if (!matchesChainContext(m, callCtx)) continue;
     if (matchesCallSpec(m, callObj, wildcards)) {
       return {
         ruleId: r.id,
+        provenance: r.provenance || null,
         domain: r.domain || null,
         effect: r.effect || null,
         domainTransition: r.domainTransition || null,
@@ -581,9 +614,19 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
       if (!boundaryEscapes.has(varName)) boundaryEscapes.set(varName, []);
       if (!boundaryEscapes.get(varName).includes(desc)) boundaryEscapes.get(varName).push(desc);
     };
+    const makeStepCtx = (step) => ({
+      func: fn.qualname,
+      funcName: fn.name,
+      classBases: fn.classBases || [],
+      inAsyncFunc: Boolean(fn.isAsync),
+      loopDepth: step.loopDepth || 0,
+      inBranch: Boolean(step.inBranch || step.guardKind)
+    });
+
     for (const step of df.steps) {
+      const stepCtx = makeStepCtx(step);
       for (const c of (step.calls || [])) {
-        const tag = tagCallWithRules(c, chainRules, wildcards);
+        const tag = tagCallWithRules(c, chainRules, wildcards, stepCtx);
         if (tag && tag.channelRole === 'send') {
           const chName = normalizeChannelName(c.owner || c.resolvedCallee);
           for (const av of (c.argVars || [])) {
@@ -615,10 +658,11 @@ export function analyzeOpChains({ scanResult, loadedRules = [], sourcePath = nul
       }
 
       const retentionProtected = isRetentionSnapshotProtected(df, step);
+      const stepCtx = makeStepCtx(step);
       const stepTaggedNodes = [];
       let hasLutObsSink = false;
       for (const c of (step.calls || [])) {
-        const tag = tagCallWithRules(c, chainRules, wildcards);
+        const tag = tagCallWithRules(c, chainRules, wildcards, stepCtx);
         if (!tag) continue;
         if (tag.effect === 'observability_sink') {
           hasLutObsSink = true;

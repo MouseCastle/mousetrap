@@ -1248,15 +1248,23 @@ class _PerThreadProfileRecorder:
         self._py_exit(code)
 
     def on_call(self, code: Any, instruction_offset: int, callable_obj: Any, arg0: Any) -> None:
-        if not isinstance(callable_obj, _C_CALLABLE_TYPES):
+        # In CPython 3.12+ PEP 669, pure Python functions and bound methods trigger PY_START/PY_RETURN;
+        # all other callables (builtins, C method/wrapper descriptors, C-extension callable objects such as
+        # array dispatchers/ufuncs, functools.partial, operator.itemgetter, C types) trigger C_RETURN/C_RAISE.
+        if isinstance(callable_obj, (types.FunctionType, types.MethodType)):
             return
         st = self._get_state()
         if st.in_cb:
             return
         st.in_cb = True
         try:
-            cname = getattr(callable_obj, "__qualname__", None) or getattr(callable_obj, "__name__", None) or "c_call"
-            cmod = getattr(callable_obj, "__module__", None)
+            cname = (
+                getattr(callable_obj, "__qualname__", None)
+                or getattr(callable_obj, "__name__", None)
+                or getattr(type(callable_obj), "__qualname__", None)
+                or "c_call"
+            )
+            cmod = getattr(callable_obj, "__module__", None) or getattr(type(callable_obj), "__module__", None)
             funcname = f"{{built-in method {cmod}.{cname}}}" if cmod else f"{{method '{cname}'}}"
             key = ("~", 0, funcname)
             st.active_depth[key] = st.active_depth.get(key, 0) + 1

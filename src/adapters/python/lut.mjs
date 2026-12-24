@@ -104,7 +104,8 @@ export function validateLutDocument(doc, sourceLabel = '<inline>') {
       confirmedBy: Array.isArray(r.confirmedBy) ? r.confirmedBy : [],
       explanation: r.explanation,
       fixPattern: r.fixPattern,
-      sourceFile: sourceLabel
+      sourceFile: sourceLabel,
+      provenance: r.provenance || null
     });
   }
   return {
@@ -138,9 +139,11 @@ export function loadLutRules({ lutPaths = [], sourcePath = null, autoDiscover = 
   const explicit = (Array.isArray(lutPaths) ? lutPaths : [lutPaths])
     .filter(Boolean)
     .map(p => path.resolve(p));
-  const filesToLoad = explicit.length > 0
+  const isExplicit = explicit.length > 0;
+  const filesToLoad = isExplicit
     ? explicit
     : (autoDiscover && sourcePath ? discoverProjectLutFiles(sourcePath) : []);
+  const provenance = isExplicit ? 'local-pinned' : 'project-discovered';
 
   const rules = [];
   const meta = [];
@@ -160,12 +163,14 @@ export function loadLutRules({ lutPaths = [], sourcePath = null, autoDiscover = 
       throw new Error(`Failed to parse LUT JSON (${filePath}): ${err.message}`);
     }
     const validated = validateLutDocument(parsed, filePath);
+    const taggedRules = validated.rules.map(r => ({ ...r, provenance: r.provenance || provenance }));
     meta.push({
       name: validated.name,
       file: filePath,
-      ruleCount: validated.rules.length
+      provenance,
+      ruleCount: taggedRules.length
     });
-    rules.push(...validated.rules);
+    rules.push(...taggedRules);
   }
 
   return {
@@ -358,6 +363,7 @@ export function matchPythonLut(scanResult, rulesInput = []) {
       candidates.push({
         ruleId: rule.id,
         lib: rule.lib,
+        ...(rule.provenance ? { provenance: rule.provenance } : {}),
         trait: rule.trait,
         severity: rule.severity,
         domain: rule.domain || null,

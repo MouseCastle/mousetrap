@@ -441,8 +441,8 @@ export function analyzeRun({
     topologyStatus,
     measurementValid,
     wallUs: +wallUs.toFixed(2),
-    // Do not silently convert serial-chain latency into pipelined throughput
-    fpsCeiling: (!isLatencyOnly && wallUs > 0) ? Math.round(1e6 / wallUs) : null,
+    // Do not silently convert serial-chain, uncertain-legacy, or incompatible latency into pipelined throughput
+    fpsCeiling: (!isLatencyOnly && topologyStatus !== 'uncertain' && measurementValid && wallUs > 0) ? Math.round(1e6 / wallUs) : null,
     totalComputeUs,
     criticalThread: isDagOrSerial ? 'serial-chain' : critical.thread,
     criticalThreadComputeUs: isDagOrSerial ? dagResult.criticalPathUs : critical.computeUs,

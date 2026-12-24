@@ -20,23 +20,28 @@ function badgeClass(verdict) {
     case 'PY_DYNAMIC_RECOMPILE':
     case 'RUNTIME_LOOP_SLOT_CLOBBER':
     case 'RUNTIME_PTR_STABILITY_VIOLATION':
-    case 'BLOCK_LOOP_SLOT_CLOBBER': return 'b-crit';
+    case 'BLOCK_LOOP_SLOT_CLOBBER':
+    case 'CONTRACT_FAILED': return 'b-crit';
     case 'MEMORY_BW_BOUND':
     case 'PY_LAUNCH_OVERHEAD':
     case 'PY_PAGEABLE_OR_HIDDEN_COPY':
     case 'PY_CPU_STARVATION':
     case 'PY_INTERPRETER_LOOP_BOUND':
-    case 'WARN_ATTR_PTR_REBIND': return 'b-high';
+    case 'WARN_ATTR_PTR_REBIND':
+    case 'ACTION_REQUIRED': return 'b-high';
     case 'SYNC_OVERHEAD':
     case 'COMPUTE_BOUND':
     case 'PY_HOT_FUNCTION':
     case 'GPU_VERIFY_OVERLAP':
     case 'NCU_VERIFY_COALESCING':
     case 'VERIFY_CAUSE':
+    case 'VERIFY_SCHEMA':
+    case 'NO_USABLE_EVIDENCE':
     case 'PY_NATIVE_KERNEL_HANDOFF':
     case 'PY_STATIC_CANDIDATES': return 'b-med';
     case 'NON_CRITICAL_IDLE':
-    case 'PY_NON_CRITICAL_COLD': return 'b-idle';
+    case 'PY_NON_CRITICAL_COLD':
+    case 'STATIC_CLEAN': return 'b-idle';
     default: return 'b-low';
   }
 }
@@ -46,8 +51,12 @@ function renderRunSection(run) {
   const rows = run.stages.map(st => {
     const barW = Math.max(2, Math.round((st.us / maxUs) * 100));
     const waitW = st.waitUs != null ? Math.min(100 - barW, Math.round((st.waitUs / maxUs) * 100)) : 0;
+    const isExtUnknown = Boolean(
+      st.diagnosis?.externalCallSimdUnknown ||
+      (st.facts?.found && !st.facts.vectorized && !st.facts.vecRemark && Array.isArray(st.facts.allRemarks) && st.facts.allRemarks.length === 0 && (st.facts.asm?.ymms || 0) === 0)
+    );
     const vecTag = st.facts?.found
-      ? `${st.facts.vectorized ? 'AVX2 8/8' : 'scalar 1/8'} · ${st.facts.vecRemark?.tag || '-'}`
+      ? (isExtUnknown ? 'external (SIMD unknown)' : `${st.facts.vectorized ? 'AVX2 8/8' : 'scalar 1/8'} · ${st.facts.vecRemark?.tag || '-'}`)
       : '-';
     const rcHtml = st.facts?.rootCause
       ? `<div class="rc">Root cause L${st.facts.rootCause.line}: <code>${esc(st.facts.rootCause.code)}</code></div>`
@@ -250,6 +259,26 @@ function renderPythonSection(report) {
     </section>`;
 }
 
+function renderAgentPlanSection(agentPlan) {
+  if (!agentPlan || typeof agentPlan !== 'object') return '';
+  const pt = agentPlan.primaryTarget;
+  const safetyBlocks = Array.isArray(agentPlan.safetyBlocks) ? agentPlan.safetyBlocks : [];
+  const lowRoiWarnings = Array.isArray(agentPlan.lowRoiWarnings) ? agentPlan.lowRoiWarnings : [];
+  const safetyItems = safetyBlocks.map(d => `<li><code>${esc(d.target)}</code>: ${esc(d.reason)}</li>`).join('\n');
+  const lowRoiItems = lowRoiWarnings.map(d => `<li><code>${esc(d.target)}</code>: ${esc(d.reason)}</li>`).join('\n');
+  const verifyItems = (agentPlan.verificationSteps || []).map(v => `<li>${esc(v)}</li>`).join('\n');
+  return `
+    <section class="card">
+      <h2>Agent Next-Step Plan · <span class="badge ${badgeClass(agentPlan.status)}">${esc(agentPlan.status)}</span></h2>
+      ${agentPlan.stopReason ? `<p>${esc(agentPlan.stopReason)}</p>` : ''}
+      ${agentPlan.scaleWarning ? `<div class="warn-box"><strong>Scale Warning:</strong> ${esc(agentPlan.scaleWarning)}</div>` : ''}
+      ${pt ? `<div class="prio-card"><div class="prio-head"><span class="badge ${badgeClass(pt.verdict)}">${esc(pt.verdict)}</span><strong>${esc(pt.target)}</strong><span class="muted">(${esc(pt.kind)}${pt.expectedMaxWallGainPct != null ? ` · max wall gain ~${pt.expectedMaxWallGainPct}%` : ''})</span></div><div class="prio-body"><strong>Action:</strong> ${esc(pt.action)}</div></div>` : ''}
+      ${safetyItems ? `<div class="warn-box"><h3>Safety Blocks (Do NOT Violate)</h3><ul>${safetyItems}</ul></div>` : ''}
+      ${lowRoiItems ? `<div class="warn-box"><h3>Low-ROI Warnings</h3><ul>${lowRoiItems}</ul></div>` : ''}
+      ${verifyItems ? `<h3>Verification Steps</h3><ul>${verifyItems}</ul>` : ''}
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
   let bodyContent = '';
@@ -263,7 +292,10 @@ export function renderExportHtml(report) {
   } else if (report.mode === 'static' || report.mode === 'project-static' || report.mode === 'binary-unprobed') {
     bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>`;
   } else {
-    bodyContent = `${renderDiffSection(report.diff)}\n${report.runs.map(renderRunSection).join('\n')}`;
+    bodyContent = `${renderDiffSection(report.diff)}\n${(report.runs || []).map(renderRunSection).join('\n')}`;
+  }
+  if (report.agentPlan) {
+    bodyContent += `\n${renderAgentPlanSection(report.agentPlan)}`;
   }
 
   return `<!doctype html>

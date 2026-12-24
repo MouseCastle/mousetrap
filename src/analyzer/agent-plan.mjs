@@ -2,8 +2,10 @@
  * mousetrap · Deterministic Agent Action Plan & Check Gate (v0.4)
  *
  * Produces a single, mechanical `agentPlan` object on every MouseTrap report so AI coding
- * agents follow the One-Change-At-A-Time Rule, respect `doNotTouch` guardrails, verify
- * semantic contracts, and STOP immediately when `status === 'TARGET_MET'`.
+ * agents follow the One-Change-At-A-Time Rule, respect `safetyBlocks`/`lowRoiWarnings`, verify
+ * semantic contracts, and interpret objective-agnostic statuses cleanly (`ACTION_REQUIRED`,
+ * `VERIFY_CAUSE`, `VERIFY_SCHEMA`, `NO_USABLE_EVIDENCE`, `CONTRACT_FAILED`, `STATIC_CLEAN`,
+ * `NO_ACTIONABLE_FINDINGS`).
  *
  * Also implements `evaluateCheckGate` for deterministic CI / agent-shell exit codes:
  *   - exit 0: Clean (equivalence passed, <= maxArchDefects high-severity arch defects, zero regressions)
@@ -38,24 +40,34 @@ const PYTHON_SAFETY_BLOCK_VERDICTS = new Set([
   'BLOCK_LOOP_SLOT_CLOBBER'
 ]);
 
+const AGENT_PLAN_SCHEMA_VERSION = 2;
+
+const SAFETY_BLOCK_OPCHAIN_STATES = new Set([
+  'BLOCK_LIVE_OUT_ALIAS',
+  'BLOCK_SHARED_BOUNDARY_ESCAPE',
+  'BLOCK_LOOP_SLOT_CLOBBER',
+  'BLOCK_DEFENSIVE_COPY'
+]);
+
 function dedupDoNotTouch(items) {
-  const seen = new Set();
-  const out = [];
+  const byKey = new Map();
   for (const item of items) {
     if (!item?.target) continue;
     const key = String(item.target).trim();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ target: key, reason: item.reason });
+    const kind = item.kind === 'safety_block' ? 'safety_block' : 'low_roi';
+    const existing = byKey.get(key);
+    if (!existing || (existing.kind !== 'safety_block' && kind === 'safety_block')) {
+      byKey.set(key, { target: key, kind, reason: item.reason });
+    }
   }
-  return out;
+  return [...byKey.values()];
 }
 
 function collectDoNotTouch(report) {
   const raw = [];
 
-  // Runtime runs: wastedEffortWarnings + cold (<5% compute) stages
-  // Suppress doNotTouch when measurements are incompatible or multi-thread topology is unverified
+  // Runtime runs: wastedEffortWarnings + cold (<5% compute) stages -> low_roi
+  // Suppress low_roi doNotTouch when measurements are incompatible or multi-thread topology is unverified
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
   const runTopologyTrusted = !activeRun || (
@@ -67,6 +79,7 @@ function collectDoNotTouch(report) {
     for (const w of (activeRun.wastedEffortWarnings || [])) {
       raw.push({
         target: w.target,
+        kind: 'low_roi',
         reason: w.reason || 'Off critical path / waiting thread (0% wall-time ROI if optimized first).'
       });
     }
@@ -74,13 +87,14 @@ function collectDoNotTouch(report) {
       if (Number(st.pctOfCompute || 0) < 5.0 || st.diagnosis?.verdict === 'MINOR_STAGE') {
         raw.push({
           target: `${st.role} (${st.id})`,
-          reason: `Cold stage (${st.pctOfCompute ?? 0}% of compute, <5% threshold) — do NOT waste effort optimizing.`
+          kind: 'low_roi',
+          reason: `Cold stage (${st.pctOfCompute ?? 0}% of compute, <5% threshold) — low optimization ROI.`
         });
       }
     }
   }
 
-  // Python wasted-effort warnings
+  // Python wasted-effort warnings -> low_roi
   const pyWasted = [
     ...(report?.wastedEffortWarnings || []),
     ...(report?.pythonAnalysis?.wastedEffortWarnings || [])
@@ -88,29 +102,27 @@ function collectDoNotTouch(report) {
   for (const w of pyWasted) {
     raw.push({
       target: w.target,
+      kind: 'low_roi',
       reason: w.reason || 'Below 5% critical-path wall threshold (PY_NON_CRITICAL_COLD).'
     });
   }
 
-  // Unsafe op-chains (live-out alias, loop slot-clobber, or cross-thread/queue shared boundary escape)
+  // Unsafe op-chains & protected defensive/snapshot copies -> safety_block
   const chains = [
     ...(report?.opChains || []),
     ...(report?.pythonAnalysis?.opChains || [])
   ];
   for (const ch of chains) {
-    if (
-      ch.staticSafety === 'BLOCK_LIVE_OUT_ALIAS' ||
-      ch.staticSafety === 'BLOCK_SHARED_BOUNDARY_ESCAPE' ||
-      ch.staticSafety === 'BLOCK_LOOP_SLOT_CLOBBER'
-    ) {
+    if (SAFETY_BLOCK_OPCHAIN_STATES.has(ch.staticSafety)) {
       raw.push({
         target: ch.target,
-        reason: `${ch.staticSafety}: ${(ch.safetyReasons || []).join(' ') || 'In-place mutation or copy removal is unsafe due to alias/clobber/shared boundary escape.'}`
+        kind: 'safety_block',
+        reason: `${ch.staticSafety}: ${(ch.safetyReasons || []).join(' ') || 'In-place mutation or copy removal is unsafe due to alias/clobber/defensive-copy/shared-boundary semantics.'}`
       });
     }
   }
 
-  // Runtime Python safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`)
+  // Runtime Python safety blocks (`RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`) -> safety_block
   const pyPrios = [
     ...(report?.priorities || []),
     ...(report?.pythonAnalysis?.priorities || [])
@@ -119,12 +131,58 @@ function collectDoNotTouch(report) {
     if (PYTHON_SAFETY_BLOCK_VERDICTS.has(p.verdict)) {
       raw.push({
         target: p.target || `${p.file || report?.sourceFile || 'source.py'}:${p.line || 0} (${p.func || '<unknown>'})`,
+        kind: 'safety_block',
         reason: `${p.verdict}: ${p.evidence || 'Runtime memory safety block (slot clobber or pointer-stability violation).'}`
       });
     }
   }
 
-  return dedupDoNotTouch(raw);
+  const doNotTouch = dedupDoNotTouch(raw);
+  const safetyBlocks = doNotTouch.filter(d => d.kind === 'safety_block');
+  const lowRoiWarnings = doNotTouch.filter(d => d.kind === 'low_roi');
+  return { doNotTouch, safetyBlocks, lowRoiWarnings };
+}
+
+function hasUsableEvidence(report) {
+  if (!report || typeof report !== 'object') return false;
+  if (Array.isArray(report.runs) && report.runs.length > 0) return true;
+  if (Array.isArray(report.kernels) && report.kernels.length > 0) return true;
+  if (Array.isArray(report.ncu?.kernels) && report.ncu.kernels.length > 0) return true;
+  if (Array.isArray(report.functions) && report.functions.length > 0) return true;
+  if (Array.isArray(report.hostFindings) && report.hostFindings.length > 0) return true;
+  if (Array.isArray(report.affineStrideFindings) && report.affineStrideFindings.length > 0) return true;
+  if (Array.isArray(report.perfHotspots) && report.perfHotspots.length > 0) return true;
+  if ((report.filesScanned?.total || 0) > 0) return true;
+
+  const nsysObj = report.nsys || (report.mode === 'nsys' ? report : null);
+  if (nsysObj && (
+    (nsysObj.apiSummary?.totalApiUs || 0) > 0 ||
+    (nsysObj.kernelSummary?.totalGpuKernelUs || 0) > 0 ||
+    (Array.isArray(nsysObj.findings) && nsysObj.findings.length > 0) ||
+    Boolean(nsysObj.verdict)
+  )) {
+    return true;
+  }
+
+  const pyObj = report.mode === 'python' ? report : report.pythonAnalysis;
+  if (pyObj && (
+    (Array.isArray(pyObj.priorities) && pyObj.priorities.length > 0) ||
+    (Array.isArray(pyObj.wastedEffortWarnings) && pyObj.wastedEffortWarnings.length > 0) ||
+    (Array.isArray(pyObj.opChains) && pyObj.opChains.length > 0) ||
+    Boolean(pyObj.verdict)
+  )) {
+    return true;
+  }
+
+  return false;
+}
+
+function isStaticOnlyReport(report) {
+  if (!report) return false;
+  if (report.mode === 'static' || report.mode === 'project-static') return true;
+  if (report.mode === 'python' && report.confidence === 'static-heuristic') return true;
+  if (report.mode === 'cuda' && !report.ncu && !report.nsys) return true;
+  return false;
 }
 
 function isStageWithinRooflineCeiling(stage) {
@@ -285,10 +343,16 @@ function selectPrimaryTarget(report) {
     const actionablePy = pyObj.priorities.filter(x =>
       x.verdict && !CLEAN_VERDICTS.has(x.verdict) && x.dataflowRole !== 'observability-guarded'
     );
-    // Prefer confirmed compute-spine causes over unresolved PY_HOT_FUNCTION
-    const p = actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine' && x.verdict !== 'PY_HOT_FUNCTION' && x.causeConfirmed !== false)
-      || actionablePy.find(x => (x.dataflowRole || 'compute-spine') === 'compute-spine')
-      || actionablePy[0];
+    const computeSpine = actionablePy.filter(x => (x.dataflowRole || 'compute-spine') === 'compute-spine');
+    const topCandidate = computeSpine[0] || actionablePy[0] || null;
+    // DEF-A2-02: Only prefer a later confirmed item over a dominant unresolved hotspot if its share is >= 0.5x of topShare
+    const topShare = Number(topCandidate?.wallSharePct || 0);
+    const comparableConfirmed = computeSpine.find(x =>
+      x.verdict !== 'PY_HOT_FUNCTION' &&
+      x.causeConfirmed !== false &&
+      (PYTHON_SAFETY_BLOCK_VERDICTS.has(x.verdict) || topShare <= 0 || Number(x.wallSharePct || 0) >= topShare * 0.5)
+    );
+    const p = comparableConfirmed || topCandidate;
     if (p) {
       const unresolvedCause = p.verdict === 'PY_HOT_FUNCTION' || p.causeConfirmed === false;
       return {
@@ -299,6 +363,7 @@ function selectPrimaryTarget(report) {
         verdict: p.verdict,
         causeConfirmed: !unresolvedCause,
         dataflowRole: p.dataflowRole || 'compute-spine',
+        ...(p.provenance ? { provenance: p.provenance } : {}),
         expectedMaxWallGainPct: (!unresolvedCause && p.wallSharePct != null) ? +(p.wallSharePct * 0.5).toFixed(1) : null,
         ...(p.nextProbe ? { nextProbe: p.nextProbe } : {}),
         action: p.action,
@@ -312,7 +377,8 @@ function selectPrimaryTarget(report) {
   if (pyObj && Array.isArray(pyObj.opChains) && pyObj.opChains.length > 0) {
     const ch = pyObj.opChains.find(c =>
       (c.dataflowRole || 'compute-spine') === 'compute-spine' &&
-      c.staticSafety !== 'RETENTION_SNAPSHOT_PROTECTED'
+      c.staticSafety !== 'RETENTION_SNAPSHOT_PROTECTED' &&
+      c.staticSafety !== 'BLOCK_DEFENSIVE_COPY'
     );
     if (ch) {
       return {
@@ -331,10 +397,13 @@ function selectPrimaryTarget(report) {
     }
   }
 
-  // 6. Static / project-static / binary-unprobed C++ blocked vectorization functions or affine stride risks
+  // 6. Static / project-static / binary-unprobed C++ blocked vectorization functions or GPU affine stride risks
   if (report?.mode === 'static' || report?.mode === 'project-static' || report?.mode === 'cuda' || report?.mode === 'binary-unprobed') {
+    const isGpuTarget = report.mode === 'cuda' || Boolean(report.gpuPreset) || /\.cu(?:h)?$|\.ptx$/i.test(String(report.sourceFile || ''));
+    // DEF-B1-01: Gate GPU/CUDA stride promotion strictly to GPU targets (never promote unprofiled CPU .cpp stride hits to kind="kernel" ACTION_REQUIRED)
     const affineHit = (report.affineStrideFindings || []).find(f =>
-      f.verdict === 'DEFINITE_NON_COALESCED' || f.verdict === 'RUNTIME_STRIDE_DEPENDENT' || f.verdict === 'RUNTIME_INDIRECT_GATHER'
+      (f.domain === 'gpu' || (f.domain !== 'cpu' && isGpuTarget)) &&
+      (f.verdict === 'DEFINITE_NON_COALESCED' || f.verdict === 'RUNTIME_STRIDE_DEPENDENT' || f.verdict === 'RUNTIME_INDIRECT_GATHER')
     );
     if (affineHit) {
       return {
@@ -364,6 +433,27 @@ function selectPrimaryTarget(report) {
           : `Refactor inner loop in ${blockedFn.fnName} to enable SIMD auto-vectorization.`,
         requiredContractChecks: [
           'Verify scalar vs vectorized output equivalence with mousetrap::verify_equivalence() (watch FP reduction rounding tolerances).'
+        ]
+      };
+    }
+    // DEF-B1-01: Unprofiled CPU stride risks stay VERIFY_CAUSE (kind="runtime-stage", never ACTION_REQUIRED / kind="kernel" / CUDA ncu advice)
+    const cpuAffineHit = (report.affineStrideFindings || []).find(f =>
+      (f.domain === 'cpu' || !isGpuTarget) &&
+      (f.verdict === 'DEFINITE_NON_COALESCED' || f.verdict === 'RUNTIME_STRIDE_DEPENDENT' || f.verdict === 'RUNTIME_INDIRECT_GATHER')
+    );
+    if (cpuAffineHit) {
+      return {
+        kind: 'runtime-stage',
+        target: `${cpuAffineHit.file ? cpuAffineHit.file.split('/').pop() : report.sourceFile}:L${cpuAffineHit.line} (${cpuAffineHit.func})`,
+        file: cpuAffineHit.file || report.sourceFile || null,
+        line: cpuAffineHit.line || null,
+        verdict: cpuAffineHit.verdict,
+        causeConfirmed: false,
+        expectedMaxWallGainPct: null,
+        action: cpuAffineHit.action,
+        nextProbe: `Profile CPU hot path (perf / mousetrap_probe.h) to confirm ${cpuAffineHit.func} accounts for significant wall time before refactoring CPU stride layout.`,
+        requiredContractChecks: [
+          'Confirm this CPU loop is hot via runtime profiling, then verify output equivalence via mousetrap::verify_equivalence().'
         ]
       };
     }
@@ -422,22 +512,49 @@ function computeCacheResidentScaleWarning(report) {
 }
 
 /**
- * Compute deterministic `agentPlan` for any MouseTrap IR report.
+ * Compute deterministic, objective-agnostic `agentPlan` (schemaVersion 2) for any MouseTrap IR report.
  * Status values:
- *   - ACTION_REQUIRED : Confirmed bottleneck with actionable edit target
- *   - VERIFY_CAUSE    : Hot location / uncertainty detected, but root cause or topology is unresolved (do NOT auto-edit)
- *   - VERIFY_SCHEMA   : Missing/unrecognized profiler metrics
- *   - TARGET_MET      : Confirmed clean within roofline ceilings
+ *   - CONTRACT_FAILED        : Equivalence contract failed (SEMANTIC_DRIFT) — revert before further edits
+ *   - VERIFY_SCHEMA          : Missing/unrecognized profiler metrics
+ *   - NO_USABLE_EVIDENCE     : Empty or unpopulated report with zero analyzed workload evidence
+ *   - VERIFY_CAUSE           : Hot location / uncertainty / topology unresolved (do NOT auto-edit)
+ *   - ACTION_REQUIRED        : Confirmed bottleneck or hard safety block with actionable target
+ *   - STATIC_CLEAN           : Static-only scan found zero defects (runtime profiling still needed)
+ *   - NO_ACTIONABLE_FINDINGS : Verified runtime evidence shows no remaining ranked mechanical bottlenecks
  */
 export function buildAgentPlan(report) {
-  const doNotTouch = collectDoNotTouch(report);
+  const { doNotTouch, safetyBlocks, lowRoiWarnings } = collectDoNotTouch(report);
+  const baseFields = {
+    schemaVersion: AGENT_PLAN_SCHEMA_VERSION,
+    safetyBlocks,
+    lowRoiWarnings,
+    doNotTouch
+  };
 
+  const runs = Array.isArray(report?.runs) ? report.runs : [];
+  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+
+  // 1. Contract failure (SEMANTIC_DRIFT) ALWAYS takes precedence — NEVER report clean/no-actionable on drift!
+  const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
+  if (failedEqRun || report?.diff?.equivalence?.pass === false) {
+    return {
+      ...baseFields,
+      status: 'CONTRACT_FAILED',
+      stopReason: `Semantic equivalence contract failed (${failedEqRun ? `run \`${failedEqRun.id}\`` : 'diff equivalence gate'}: SEMANTIC_DRIFT); revert candidate change before further tuning.`,
+      primaryTarget: null,
+      verificationSteps: [
+        'Revert the last candidate edit and inspect numerical/contract/input-immutability drift in `verify_equivalence()` output.'
+      ]
+    };
+  }
+
+  // 2. Profiler schema mismatch / partial capture
   if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
     return {
+      ...baseFields,
       status: 'VERIFY_SCHEMA',
       stopReason: null,
       primaryTarget: null,
-      doNotTouch,
       verificationSteps: [
         ...(report.schemaHealth.warnings || []),
         'Re-capture profiler output with full required columns/stack frames before trusting optimization verdicts.'
@@ -445,17 +562,42 @@ export function buildAgentPlan(report) {
     };
   }
 
-  const runs = Array.isArray(report?.runs) ? report.runs : [];
-  const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
+  // 3. Empty or unpopulated report with zero usable evidence
+  if (!hasUsableEvidence(report)) {
+    return {
+      ...baseFields,
+      status: 'NO_USABLE_EVIDENCE',
+      stopReason: null,
+      primaryTarget: null,
+      verificationSteps: [
+        'Run MouseTrap on a valid source file, runtime probe output, or profiler export (NCU/NSYS/Kineto/Scalene/py-spy/cProfile) to gather usable evidence.'
+      ]
+    };
+  }
+
+  // 4. Incompatible nested/overlapping runtime timers
   if (activeRun && activeRun.measurementValid === false) {
     return {
+      ...baseFields,
       status: 'VERIFY_CAUSE',
       stopReason: null,
       primaryTarget: null,
-      doNotTouch,
       verificationSteps: [
         ...(activeRun.measurementWarnings || []),
         'Fix incompatible nested/overlapping stage timers or stage dependsOn contract before acting on critical-path estimates.'
+      ]
+    };
+  }
+
+  // 5. DEF-A1-01: Uncertain multi-thread legacy topology -> VERIFY_CAUSE (never fall through to static HOST_LOCK_OR_HEAP_CHURN)
+  if (activeRun && activeRun.topologyStatus === 'uncertain') {
+    return {
+      ...baseFields,
+      status: 'VERIFY_CAUSE',
+      stopReason: null,
+      primaryTarget: null,
+      verificationSteps: [
+        'Declare explicit run topology (`run.set_topology("serial" | "pipelined")` or `stage.depends_on(...)`) so critical-path ownership and overlap can be established.'
       ]
     };
   }
@@ -464,23 +606,24 @@ export function buildAgentPlan(report) {
   if (primaryTarget && (primaryTarget.verdict === 'PY_HOT_FUNCTION' || primaryTarget.verdict === 'GPU_VERIFY_OVERLAP' || primaryTarget.causeConfirmed === false)) {
     const singleProbe = primaryTarget.nextProbe || primaryTarget.action;
     return {
+      ...baseFields,
       status: 'VERIFY_CAUSE',
       stopReason: null,
       primaryTarget: {
         ...primaryTarget,
         expectedMaxWallGainPct: null
       },
-      doNotTouch,
       verificationSteps: [singleProbe]
     };
   }
 
   if (!primaryTarget) {
-    // Do NOT emit a false TARGET_MET when coalescing width or multi-thread topology remains unverified
+    // Do NOT emit NO_ACTIONABLE_FINDINGS when coalescing width remains unverified
     const ncuKernels = report?.ncu?.kernels || (report?.mode === 'ncu' ? report.kernels : []) || [];
     const verifyCoalescingKernel = ncuKernels.find(k => k.coalescing?.status === 'verify-coalescing');
     if (verifyCoalescingKernel) {
       return {
+        ...baseFields,
         status: 'VERIFY_CAUSE',
         stopReason: null,
         primaryTarget: {
@@ -494,32 +637,31 @@ export function buildAgentPlan(report) {
           action: 'Collect `derived__memory_l2_theoretical_sectors_global_excessive` (or attach PTX / `ncu --page source`) to verify whether L1 sectors/request reflect wide 64b/128b accesses or uncoalesced traffic.',
           requiredContractChecks: ['Do NOT rewrite kernel memory layout until measured L2 excessive sectors confirm uncoalesced traffic.']
         },
-        doNotTouch,
         verificationSteps: [
           'Re-capture with `ncu --csv --metrics derived__memory_l2_theoretical_sectors_global_excessive,memory_l2_theoretical_sectors_global` (or `--page source`) to resolve coalescing efficiency.'
         ]
       };
     }
 
-    if (activeRun && activeRun.topologyStatus === 'uncertain') {
+    if (isStaticOnlyReport(report)) {
       return {
-        status: 'VERIFY_CAUSE',
-        stopReason: null,
+        ...baseFields,
+        status: 'STATIC_CLEAN',
+        stopReason: 'Static scan found zero actionable mechanical defects; runtime profiling is still required to evaluate live hot paths against your performance objective.',
         primaryTarget: null,
-        doNotTouch,
         verificationSteps: [
-          'Declare explicit run topology (`run.set_topology("serial" | "pipelined")` or `stage.depends_on(...)`) so critical-path ownership and overlap can be established.'
+          'Capture a runtime profile (`mousetrap_probe`, `--profile-cpu`, `--kineto`, `ncu`, or `nsys`) to verify actual execution bottlenecks before treating the workload as optimized.'
         ]
       };
     }
 
     const scaleWarning = computeCacheResidentScaleWarning(report);
     return {
-      status: 'TARGET_MET',
-      stopReason: 'All critical-path stages (>=10% wall) are within hardware roofline ceilings and zero high-severity host-device architecture defects remain. Stop optimizing to avoid premature complexity.',
+      ...baseFields,
+      status: 'NO_ACTIONABLE_FINDINGS',
+      stopReason: 'Verified runtime evidence shows no remaining ranked mechanical bottlenecks within MouseTrap heuristics; check your own latency/throughput/cost objective before stopping.',
       primaryTarget: null,
       ...(scaleWarning ? { scaleWarning } : {}),
-      doNotTouch,
       verificationSteps: [
         'Archive current IR JSON as baseline and guard future edits via `mousetrap check <src> --baseline baseline.json`.'
       ]
@@ -527,16 +669,16 @@ export function buildAgentPlan(report) {
   }
 
   const verificationSteps = [
-    `Apply ONE atomic edit targeting only \`${primaryTarget.target}\` (do not touch items in doNotTouch).`,
+    `Apply ONE atomic edit targeting only \`${primaryTarget.target}\` (do not touch items in safetyBlocks / doNotTouch).`,
     'Re-run benchmark with verify_equivalence() enabled.',
     'Run `mousetrap diff baseline.json candidate.json` (must exit 0 with zero SEMANTIC_DRIFT or regressions).'
   ];
 
   return {
+    ...baseFields,
     status: 'ACTION_REQUIRED',
     stopReason: null,
     primaryTarget,
-    doNotTouch,
     verificationSteps
   };
 }

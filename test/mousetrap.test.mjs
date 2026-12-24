@@ -64,7 +64,7 @@ try {
       outJsonPath: jsonOut,
       exportHtmlPath: htmlOut
     });
-    assert.equal(report.schema, 'mousetrap-ir/0.3');
+    assert.equal(report.schema, 'mousetrap-ir/0.4');
     assert.equal(report.runs.length, 2);
     const stReduce = report.runs[0].stages.find(s => s.id === 'gamma_reduce_slow');
     assert.equal(stReduce.diagnosis.verdict, 'SIMD_BLOCKED');
@@ -542,7 +542,7 @@ try {
 
     const { report, markdown } = runAnalysis({ sourcePath: ncuPath, exportHtmlPath: htmlPath });
     assert.equal(report.mode, 'ncu');
-    assert.equal(report.schema, 'mousetrap-ir/0.3');
+    assert.equal(report.schema, 'mousetrap-ir/0.4');
     assert.match(markdown, /NCU_TENSOR_COMPUTE_BOUND/);
     assert.match(markdown, /NCU_DRAM_BW_BOUND/);
     assert.ok(fs.existsSync(htmlPath) && fs.readFileSync(htmlPath, 'utf8').includes('NCU_UNCOALESCED_GLOBAL'));
@@ -1111,7 +1111,7 @@ try {
           domain: 'host-py',
           domainTransition: 'host->device',
           effect: 'alloc_copy',
-          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_accel'], minLoopDepth: 1 },
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_accel'] },
           explanation: 'Moves buffer from host to accelerator.',
           fixPattern: 'Keep on accelerator.'
         },
@@ -1121,7 +1121,7 @@ try {
           domain: 'device-gpu',
           domainTransition: 'device->host',
           effect: 'sync',
-          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_host'], minLoopDepth: 1 },
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.to_host'] },
           explanation: 'Moves buffer back to host.',
           fixPattern: 'Avoid round-trip.'
         },
@@ -1130,7 +1130,7 @@ try {
           trait: 'HIDDEN_COPY_LAYOUT',
           domain: 'host-native',
           effect: 'alloc_copy',
-          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.copy_buf'], minLoopDepth: 1 },
+          match: { nodeType: 'call', resolvedCalleeIn: ['pipe.copy_buf'] },
           explanation: 'Allocates a fresh buffer copy.',
           fixPattern: 'Reuse buffer or view.'
         }
@@ -2289,7 +2289,7 @@ try {
     assert.equal(driftJson.pass, false);
     assert.ok(driftJson.reasons.some(r => /SEMANTIC_DRIFT/.test(r)));
 
-    // C. exit 0 + status='TARGET_MET' when clean & vectorized, plus doNotTouch for <5% cold stage & VERIFY_SCHEMA on partial schemaHealth
+    // C. exit 0 + status='STATIC_CLEAN' on static-only clean, 'NO_ACTIONABLE_FINDINGS' on runtime clean, plus doNotTouch/safetyBlocks/lowRoiWarnings & VERIFY_SCHEMA
     const cleanDir = path.join(TMP_BUILD, 'check_clean_dir');
     fs.mkdirSync(cleanDir, { recursive: true });
     fs.writeFileSync(path.join(cleanDir, 'clean.cu'), [
@@ -2303,7 +2303,7 @@ try {
     const cleanCheck = runCheck({ sourcePath: cleanDir, staticOnly: true });
     assert.equal(cleanCheck.pass, true);
     assert.equal(cleanCheck.exitCode, 0);
-    assert.equal(cleanCheck.agentPlan.status, 'TARGET_MET');
+    assert.equal(cleanCheck.agentPlan.status, 'STATIC_CLEAN');
     assert.ok(cleanCheck.agentPlan.stopReason && cleanCheck.agentPlan.stopReason.length > 10);
     assert.match(cleanCheck.markdown, /### Agent Next-Step Plan/);
 
@@ -2332,7 +2332,10 @@ try {
       }],
       opChains: [{ target: 'pipe.py:L20 (producer)', staticSafety: 'BLOCK_SHARED_BOUNDARY_ESCAPE', safetyReasons: ['Escapes to work_q'] }]
     });
-    assert.equal(syntheticPlan.status, 'TARGET_MET');
+    assert.equal(syntheticPlan.status, 'NO_ACTIONABLE_FINDINGS');
+    assert.equal(syntheticPlan.schemaVersion, 2);
+    assert.ok(syntheticPlan.lowRoiWarnings.some(d => /cold_log/.test(d.target)), 'Cold <5% stage must appear in lowRoiWarnings');
+    assert.ok(syntheticPlan.safetyBlocks.some(d => /producer/.test(d.target)), 'BLOCK_SHARED_BOUNDARY_ESCAPE chain must appear in safetyBlocks');
     assert.ok(syntheticPlan.doNotTouch.some(d => /cold_log/.test(d.target)), 'Cold <5% stage must appear in doNotTouch');
     assert.ok(syntheticPlan.doNotTouch.some(d => /producer/.test(d.target)), 'BLOCK_SHARED_BOUNDARY_ESCAPE chain must appear in doNotTouch');
 
@@ -2366,7 +2369,8 @@ try {
     assert.match(skillText, /Phase 1/);
     assert.match(skillText, /Phase 2/);
     assert.match(skillText, /Phase 3/);
-    assert.match(skillText, /TARGET_MET/);
+    assert.match(skillText, /NO_ACTIONABLE_FINDINGS/);
+    assert.match(skillText, /CONTRACT_FAILED/);
 
     const benchText = fs.readFileSync(benchPath, 'utf8');
     assert.match(benchText, /mousetrap_probe\.h/);
@@ -2938,8 +2942,9 @@ try {
     assert.equal(b2.status, 0);
     const res2 = runAnalysis({ sourcePath: unprobedDir2, binPath: exe2, autoProfile: true, buildDir: path.join(TMP_BUILD, 'unprobed_plan_b') });
     assert.equal(res2.report.mode, 'binary-unprobed');
-    assert.equal(res2.report.agentPlan.status, 'ACTION_REQUIRED',
-      `autoProfile perf fallback must NOT mask static/affine primaryTarget with VERIFY_SCHEMA; got: ${JSON.stringify(res2.report.agentPlan)}`);
+    assert.equal(res2.report.agentPlan.status, 'VERIFY_CAUSE',
+      `autoProfile perf fallback must keep unprofiled CPU stride risk as VERIFY_CAUSE (not masked by VERIFY_SCHEMA, not kernel ACTION_REQUIRED); got: ${JSON.stringify(res2.report.agentPlan)}`);
+    assert.equal(res2.report.agentPlan.primaryTarget.kind, 'runtime-stage');
     assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'RUNTIME_STRIDE_DEPENDENT');
   });
 
@@ -3247,9 +3252,9 @@ try {
         wastedEffortWarnings: []
       }]
     });
-    assert.equal(smallPlan.status, 'TARGET_MET');
+    assert.equal(smallPlan.status, 'NO_ACTIONABLE_FINDINGS');
     assert.ok(smallPlan.scaleWarning && smallPlan.scaleWarning.startsWith('CACHE_RESIDENT_WORKING_SET:'),
-      `512 KB smoke working set must attach CACHE_RESIDENT_WORKING_SET on TARGET_MET; got: ${smallPlan.scaleWarning}`);
+      `512 KB smoke working set must attach CACHE_RESIDENT_WORKING_SET on NO_ACTIONABLE_FINDINGS; got: ${smallPlan.scaleWarning}`);
 
     // Large production working set (64 MB > 50% of 50 MB H100 L2) must NOT emit CACHE_RESIDENT_WORKING_SET
     const largePlan = buildAgentPlan({
@@ -3274,7 +3279,7 @@ try {
         wastedEffortWarnings: []
       }]
     });
-    assert.equal(largePlan.status, 'TARGET_MET');
+    assert.equal(largePlan.status, 'NO_ACTIONABLE_FINDINGS');
     assert.equal(largePlan.scaleWarning, undefined);
   });
 

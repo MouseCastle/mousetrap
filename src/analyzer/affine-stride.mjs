@@ -168,11 +168,13 @@ export function classifySubscriptStride({
   activeVar,
   outerVars = [],
   lineContext = '',
-  loopStepVar = null
+  loopStepVar = null,
+  domain = 'gpu'
 }) {
+  const isCpu = domain === 'cpu';
   const cleanExpr = String(expr || '').trim();
   if (!cleanExpr) {
-    return { classification: 'UNKNOWN', verdict: null, activeVar, expr: cleanExpr };
+    return { classification: 'UNKNOWN', verdict: null, activeVar, expr: cleanExpr, domain };
   }
 
   // 1. Nested array indexing -> INDIRECT_RUNTIME_GATHER (e.g. `idx[i]`, `block_table[seq] * B + d`)
@@ -180,12 +182,15 @@ export function classifySubscriptStride({
     return {
       classification: 'INDIRECT_RUNTIME_GATHER',
       verdict: 'RUNTIME_INDIRECT_GATHER',
+      domain,
       activeVar,
       expr: cleanExpr,
       strideVar: null,
       alignmentRisk: null,
       evidence: `Nested indirect subscript \`[${cleanExpr}]\` causes runtime data-dependent gather/scatter locality.`,
-      action: 'Verify actual L1/L2 hit rate & coalescing sectors via `ncu --csv` / `perf`, or sort/bucket indices before gathering.'
+      action: isCpu
+        ? 'Verify actual LLC/L1 cache hit rate via `perf` or a runtime stage benchmark (`mousetrap_probe.h`), or sort/bucket indices before gathering.'
+        : 'Verify actual L1/L2 hit rate & coalescing sectors via `ncu --csv` / `perf`, or sort/bucket indices before gathering.'
     };
   }
 
@@ -202,6 +207,7 @@ export function classifySubscriptStride({
     return {
       classification: 'INVARIANT',
       verdict: null,
+      domain,
       activeVar,
       expr: cleanExpr,
       strideVar: null,
@@ -264,25 +270,33 @@ export function classifySubscriptStride({
       return {
         classification: 'DEFINITE_STRIDED_VAR',
         verdict: 'DEFINITE_NON_COALESCED',
+        domain,
         activeVar,
         expr: cleanExpr,
         strideVar,
         unitVar: unitOtherVar,
         alignmentRisk: null,
-        evidence: `Subscript \`[${cleanExpr}]\` multiplies lane/inner var \`${activeVar}\` by runtime pitch \`${strideVar}\` while \`${unitOtherVar}\` has unit stride (guaranteed strided / uncoalesced for any \`${strideVar} > 1\`).`,
-        action: `Swap indexing/loop order so \`${activeVar}\` traverses the unit-stride dimension (\`${unitOtherVar} * ${strideVar} + ${activeVar}\`), or stage a shared-memory transpose tile.`
+        evidence: isCpu
+          ? `Subscript \`[${cleanExpr}]\` multiplies inner loop var \`${activeVar}\` by runtime pitch \`${strideVar}\` while \`${unitOtherVar}\` has unit stride (strided CPU cache-line access for any \`${strideVar} > 1\`).`
+          : `Subscript \`[${cleanExpr}]\` multiplies lane/inner var \`${activeVar}\` by runtime pitch \`${strideVar}\` while \`${unitOtherVar}\` has unit stride (guaranteed strided / uncoalesced for any \`${strideVar} > 1\`).`,
+        action: isCpu
+          ? `Interchange loop order so \`${activeVar}\` traverses the unit-stride dimension (\`${unitOtherVar} * ${strideVar} + ${activeVar}\`), or use cache-blocked tiling / SoA layout for CPU cache locality and SIMD.`
+          : `Swap indexing/loop order so \`${activeVar}\` traverses the unit-stride dimension (\`${unitOtherVar} * ${strideVar} + ${activeVar}\`), or stage a shared-memory transpose tile.`
       };
     }
 
     return {
       classification: 'PARAMETRIC_RUNTIME_STRIDE',
       verdict: 'RUNTIME_STRIDE_DEPENDENT',
+      domain,
       activeVar,
       expr: cleanExpr,
       strideVar,
       alignmentRisk: null,
-      evidence: `Subscript \`[${cleanExpr}]\` multiplies \`${activeVar}\` by runtime variable \`${strideVar}\`; coalescing/vectorization depends on whether \`${strideVar} == 1\` at runtime.`,
-      action: `Specialize a unit-stride fast path (\`if (${strideVar} == 1)\`) or verify actual runtime coalescing sectors with \`ncu --csv\`.`
+      evidence: `Subscript \`[${cleanExpr}]\` multiplies \`${activeVar}\` by runtime variable \`${strideVar}\`; ${isCpu ? 'SIMD vectorization/cache locality' : 'coalescing/vectorization'} depends on whether \`${strideVar} == 1\` at runtime.`,
+      action: isCpu
+        ? `Specialize a unit-stride fast path (\`if (${strideVar} == 1)\`) or verify hotness with a runtime CPU benchmark (\`perf\` / \`mousetrap_probe.h\`).`
+        : `Specialize a unit-stride fast path (\`if (${strideVar} == 1)\`) or verify actual runtime coalescing sectors with \`ncu --csv\`.`
     };
   }
 
@@ -291,11 +305,12 @@ export function classifySubscriptStride({
     return {
       classification: 'PARAMETRIC_RUNTIME_STRIDE',
       verdict: 'RUNTIME_STRIDE_DEPENDENT',
+      domain,
       activeVar,
       expr: cleanExpr,
       strideVar: loopStepVar,
       alignmentRisk: null,
-      evidence: `Loop variable \`${activeVar}\` advances by runtime step \`${loopStepVar}\` in \`[${cleanExpr}]\`; unit-stride SIMD/coalescing holds only when \`${loopStepVar} == 1\`.`,
+      evidence: `Loop variable \`${activeVar}\` advances by runtime step \`${loopStepVar}\` in \`[${cleanExpr}]\`; unit-stride SIMD${isCpu ? '' : '/coalescing'} holds only when \`${loopStepVar} == 1\`.`,
       action: `Add a specialized \`if (${loopStepVar} == 1)\` unit-stride fast path so the compiler can emit contiguous SIMD/vector loads.`
     };
   }
@@ -305,13 +320,16 @@ export function classifySubscriptStride({
     return {
       classification: 'CONSTANT_STRIDED',
       verdict: constCoeff >= 4 ? 'DEFINITE_NON_COALESCED' : null,
+      domain,
       activeVar,
       expr: cleanExpr,
       strideVar: null,
       strideConst: constCoeff,
       alignmentRisk: null,
       evidence: `Subscript \`[${cleanExpr}]\` accesses \`${activeVar}\` with constant non-unit stride ${constCoeff}.`,
-      action: 'Convert AoS strided layout to SoA or stage contiguous loads through shared memory / registers.'
+      action: isCpu
+        ? 'Convert AoS strided layout to contiguous SoA or use cache-blocked tiling for CPU SIMD.'
+        : 'Convert AoS strided layout to SoA or stage contiguous loads through shared memory / registers.'
     };
   }
 
@@ -320,6 +338,7 @@ export function classifySubscriptStride({
   return {
     classification: 'UNIT_STRIDE',
     verdict: null,
+    domain,
     activeVar,
     expr: cleanExpr,
     strideVar: null,
@@ -460,7 +479,8 @@ export function analyzeSourceAffineStrides(sourceText, filePath = 'source.cpp') 
           expr: sub.expr,
           activeVar: av,
           outerVars,
-          lineContext: sub.rawLine
+          lineContext: sub.rawLine,
+          domain: 'gpu'
         });
         if (res.verdict || res.alignmentRisk) {
           push({
@@ -519,7 +539,8 @@ export function analyzeSourceAffineStrides(sourceText, filePath = 'source.cpp') 
         activeVar: loopVar,
         outerVars,
         lineContext: sub.rawLine,
-        loopStepVar
+        loopStepVar,
+        domain: 'cpu'
       });
       if (res.verdict || res.alignmentRisk) {
         push({

@@ -323,6 +323,9 @@ export function parseCProfileJson(rawJsonOrObj) {
     func === '_find_and_load' ||
     func === '_find_and_load_unlocked' ||
     func === '_load_unlocked' ||
+    func === 'exec_module' ||
+    func === '_call_with_frames_removed' ||
+    (func === '<module>' && /(?:^|\/)(?:site-packages|dist-packages|lib\/python\d|python\d+\/lib)(?:\/|$)/i.test(file)) ||
     /io\.open_code|marshal\.loads|_imp\.create_dynamic|_imp\.exec_dynamic|nt\.stat|posix\.stat|nt\.listdir|posix\.listdir/.test(func)
   );
 
@@ -345,8 +348,13 @@ export function parseCProfileJson(rawJsonOrObj) {
     };
   });
 
-  const nonImportUs = rawEntries.filter(e => !e.isImport).reduce((s, e) => s + e.selfUs, 0);
-  const entries = nonImportUs >= 1000 ? rawEntries.filter(e => !e.isImport) : rawEntries;
+  const rawTotalSelfUs = rawEntries.reduce((s, e) => s + e.selfUs, 0);
+  const importSelfUs = rawEntries.filter(e => e.isImport).reduce((s, e) => s + e.selfUs, 0);
+  const nonImportUs = Math.max(0, rawTotalSelfUs - importSelfUs);
+  const rawWallRef = Math.max(rawTotalSelfUs, Number(data.totalWallUs || 0) || 0);
+  const importBootstrapSharePct = rawWallRef > 0 ? +((importSelfUs / rawWallRef) * 100).toFixed(1) : 0;
+  const importDiluted = importBootstrapSharePct > 50;
+  const entries = nonImportUs > 0 ? rawEntries.filter(e => !e.isImport) : rawEntries;
 
   let totalSelfUs = 0;
   let pythonSelfUs = 0;
@@ -521,6 +529,8 @@ export function parseCProfileJson(rawJsonOrObj) {
       totalWallUs: +denom.toFixed(2),
       threadsProfiled: Number(data.threadsProfiled || 1),
       sniffLayoutsEnabled: data.sniffLayoutsEnabled !== false,
+      importBootstrapSharePct,
+      importDiluted,
       pythonPct: pythonShareOfCpuPct,
       nativePct: nativeShareOfCpuPct,
       pythonShareOfCpuPct,

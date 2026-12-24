@@ -268,50 +268,140 @@ function extractPtxWriteTargets(stmt) {
  * Forward register-provenance pass inside a PTX `.entry` body:
  * detects `%tid.x` (including global tid `blockIdx.x * blockDim.x + threadIdx.x`)
  * multiplied by a `.param`-loaded runtime register feeding `ld.global` / `st.global`.
- * Invalidates overwritten destination registers, predicated writes, and ambiguous branch merges.
+ * Conservatively invalidates:
+ *   - overwritten destination registers
+ *   - loop-modified registers upon reaching any backward-branch loop header
+ *   - both stride AND lane-uniformity on predicated writes (`@%p`), `selp`, or divergent/unknown branch merges
+ * Separates partial unknown properties (`overflowStatus`, `warpContiguity`) from `whollyUnknownRegs`.
  */
 export function analyzePtxRuntimeStride(body) {
   const tidRegs = new Set(['%tid.x']);
   const tyRegs = new Set(['%tid.y', '%tid.z']);
+  const uniformRegs = new Set(['%ctaid.x', '%ctaid.y', '%ctaid.z', '%ntid.x', '%ntid.y', '%ntid.z', '%nctaid.x', '%nctaid.y', '%nctaid.z']);
+  const uniformPreds = new Set();
+  const constRegs = new Map();   // reg -> literal constant string
   const paramRegs = new Map();   // reg -> paramSymbol
-  const stridedRegs = new Map(); // reg -> { kind, paramReg, paramName, mulInst }
+  const stridedRegs = new Map(); // reg -> { kind, paramReg, paramName, mulInst, narrow32Bit: boolean }
+  const whollyUnknownRegs = new Set();
   const modifiedSinceBranch = new Set();
-  let sawConditionalBranch = false;
+  let sawNonUniformBranch = false;
   const hits = [];
 
-  const killReg = (reg) => {
+  const isLiteralConst = (tok) => /^-?(?:0x[0-9a-fA-F]+|\d+)$/.test(String(tok || '').trim());
+  const isRegUniform = (tok) => isLiteralConst(tok) || uniformRegs.has(tok) || paramRegs.has(tok);
+
+  const killReg = (reg, markUnknown = false) => {
     if (!reg || reg === '%tid.x' || reg === '%tid.y' || reg === '%tid.z') return;
     tidRegs.delete(reg);
     tyRegs.delete(reg);
+    uniformRegs.delete(reg);
+    uniformPreds.delete(reg);
+    constRegs.delete(reg);
     paramRegs.delete(reg);
     stridedRegs.delete(reg);
+    if (markUnknown) whollyUnknownRegs.add(reg);
   };
 
   const clean = String(body || '')
     .replace(/\/\*[\s\S]*?\*\//g, ' ')
     .replace(/\/\/[^\n]*/g, '');
 
-  for (const rawStmt of clean.split(/[;\n]/)) {
-    const trimmed = rawStmt.trim();
+  const stmts = clean.split(/[;\n]/).map(s => s.trim()).filter(Boolean);
+
+  // Pre-scan labels and backward branches (loop headers) to collect registers modified inside each loop
+  const labelIdx = new Map();
+  for (let i = 0; i < stmts.length; i++) {
+    const s = stmts[i];
+    if (s.endsWith(':')) {
+      const lbl = s.slice(0, -1).trim();
+      if (lbl && !labelIdx.has(lbl)) labelIdx.set(lbl, i);
+    }
+  }
+  const loopModifiedByHeader = new Map(); // label -> Set<reg>
+  for (let i = 0; i < stmts.length; i++) {
+    const bm = stmts[i].match(/^(?:@!?%p\d+\s+)?bra(?:\.uni)?\s+(\$?[A-Za-z0-9_.$]+)$/);
+    if (!bm) continue;
+    const target = bm[1];
+    const startIdx = labelIdx.get(target);
+    if (startIdx == null || startIdx >= i) continue;
+    let modSet = loopModifiedByHeader.get(target);
+    if (!modSet) { modSet = new Set(); loopModifiedByHeader.set(target, modSet); }
+    for (let j = startIdx + 1; j < i; j++) {
+      const inner = stmts[j].replace(/^@!?%p\d+\s+/, '').trim();
+      if (!inner || inner.startsWith('.') || inner.endsWith(':')) continue;
+      for (const dst of extractPtxWriteTargets(inner)) {
+        modSet.add(dst);
+      }
+    }
+  }
+
+  for (const trimmed of stmts) {
     if (!trimmed || trimmed.startsWith('.')) continue;
 
-    // Conservative branch-merge invalidation: at a join label following a conditional branch,
-    // any register modified inside the branch arm cannot be proven to hold a single provenance.
+    // Label: loop-header invalidation (back-edge modified regs) + branch-merge invalidation
     if (trimmed.endsWith(':')) {
-      if (sawConditionalBranch && modifiedSinceBranch.size > 0) {
-        for (const r of modifiedSinceBranch) killReg(r);
+      const lbl = trimmed.slice(0, -1).trim();
+      const loopMods = loopModifiedByHeader.get(lbl);
+      if (loopMods && loopMods.size > 0) {
+        for (const r of loopMods) killReg(r, true);
+      }
+      if (sawNonUniformBranch && modifiedSinceBranch.size > 0) {
+        for (const r of modifiedSinceBranch) killReg(r, true);
         modifiedSinceBranch.clear();
       }
       continue;
     }
 
-    const predM = trimmed.match(/^@!?%p\d+\s+(.+)$/);
+    const predM = trimmed.match(/^@(!?)(%p\d+)\s+(.+)$/);
     const isPredicated = Boolean(predM);
-    const stmt = predM ? predM[1].trim() : trimmed;
+    const predReg = predM ? predM[2] : null;
+    const stmt = predM ? predM[3].trim() : trimmed;
     if (!stmt || stmt.startsWith('.')) continue;
 
     if (/^bra\b/.test(stmt)) {
-      if (isPredicated) sawConditionalBranch = true;
+      const isUniBra = /^bra\.uni\b/.test(stmt);
+      if (isPredicated && !isUniBra && !(predReg && uniformPreds.has(predReg))) {
+        sawNonUniformBranch = true;
+      }
+      continue;
+    }
+
+    // Track `setp`: predicate is uniform ONLY if all source operands are uniform
+    const setpM = stmt.match(/^setp(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (setpM) {
+      const ops = parsePtxOperands(setpM[1]);
+      if (ops.length >= 3) {
+        const dstPreds = ops[0].split('|').map(x => x.trim());
+        const srcs = ops.slice(1);
+        const allUni = !isPredicated && srcs.every(isRegUniform);
+        for (const p of dstPreds) {
+          uniformPreds.delete(p);
+          if (allUni) uniformPreds.add(p);
+        }
+      }
+      continue;
+    }
+
+    // `selp dst, a, b, %p`: preserve constant ONLY if a and b are identical constants;
+    // otherwise invalidate BOTH stride AND lane-uniformity when predicate is divergent or unknown.
+    const selpM = stmt.match(/^selp(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (selpM) {
+      const ops = parsePtxOperands(selpM[1]);
+      if (ops.length >= 4) {
+        const [dst, a, b, pReg] = ops;
+        const aVal = isLiteralConst(a) ? a : (constRegs.get(a) ?? null);
+        const bVal = isLiteralConst(b) ? b : (constRegs.get(b) ?? null);
+        const sameConst = aVal != null && bVal != null && aVal === bVal;
+        const predIsUni = !isPredicated && uniformPreds.has(pReg);
+        killReg(dst, !sameConst && !predIsUni);
+        if (sameConst) {
+          constRegs.set(dst, aVal);
+          uniformRegs.add(dst);
+        } else if (predIsUni && isRegUniform(a) && isRegUniform(b)) {
+          uniformRegs.add(dst);
+        }
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
+      }
       continue;
     }
 
@@ -326,18 +416,18 @@ export function analyzePtxRuntimeStride(body) {
       // If `ld.global` writes destination register(s), invalidate their prior provenance
       if (stmt.startsWith('ld.global')) {
         for (const dst of extractPtxWriteTargets(stmt)) {
-          killReg(dst);
-          if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+          killReg(dst, true);
+          if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
         }
       }
       continue;
     }
 
-    // Predicated register writes merge old and new values per-lane -> invalidate destination conservatively
+    // Predicated register writes merge old and new values per-lane -> invalidate BOTH stride and lane-uniformity
     if (isPredicated) {
       for (const dst of extractPtxWriteTargets(stmt)) {
-        killReg(dst);
-        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        killReg(dst, true);
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
@@ -348,35 +438,51 @@ export function analyzePtxRuntimeStride(body) {
       const dst = ldParamM[1];
       killReg(dst);
       paramRegs.set(dst, ldParamM[2].trim());
-      if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+      uniformRegs.add(dst);
+      if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       continue;
     }
 
-    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs (kill-before-write)
-    const movCvtM = stmt.match(/^(?:mov|cvt)(?:\.[a-z0-9]+)+\s+(.+)$/);
+    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs, uniformRegs (kill-before-write)
+    const movCvtM = stmt.match(/^(mov|cvt)(?:\.([a-z0-9.]+))?\s+(.+)$/);
     if (movCvtM) {
-      const ops = parsePtxOperands(movCvtM[1]);
+      const opKind = movCvtM[1];
+      const mods = movCvtM[2] || '';
+      const ops = parsePtxOperands(movCvtM[3]);
       if (ops.length >= 2) {
         const [dst, src] = ops;
         const srcTid = tidRegs.has(src);
         const srcTy = tyRegs.has(src);
         const srcParam = paramRegs.has(src) ? paramRegs.get(src) : null;
         const srcStrided = stridedRegs.has(src) ? stridedRegs.get(src) : null;
+        const srcUni = isRegUniform(src);
+        const srcConst = isLiteralConst(src) ? src : (constRegs.get(src) ?? null);
+        const isWidenFrom32 = opKind === 'cvt' && /(?:s64|u64)\.(?:s32|u32)/.test(mods);
         killReg(dst);
         if (srcTid) tidRegs.add(dst);
         if (srcTy) tyRegs.add(dst);
         if (srcParam != null) paramRegs.set(dst, srcParam);
-        if (srcStrided != null) stridedRegs.set(dst, srcStrided);
-        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        if (srcUni) uniformRegs.add(dst);
+        if (srcConst != null) constRegs.set(dst, srcConst);
+        if (srcStrided) {
+          stridedRegs.set(dst, {
+            ...srcStrided,
+            widenedFrom32: Boolean(srcStrided.widenedFrom32 || (isWidenFrom32 && srcStrided.narrow32Bit))
+          });
+        }
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
 
     // 4. `mul` / `mad` (including `mul.wide`, `mad.wide`, `mad.lo`): detect `tidReg * paramReg`
-    const mulMadM = stmt.match(/^(mul|mad)(?:\.[a-z0-9]+)+\s+(.+)$/);
+    const mulMadM = stmt.match(/^(mul|mad)(?:\.([a-z0-9.]+))?\s+(.+)$/);
     if (mulMadM) {
       const op = mulMadM[1];
-      const ops = parsePtxOperands(mulMadM[2]);
+      const mods = mulMadM[2] || '';
+      const isNarrow32 = /(?:^|\.)(?:lo|hi)\.(?:s32|u32|b32)\b/.test(mods);
+      const isWideFrom32 = /(?:^|\.)wide\.(?:s32|u32)\b/.test(mods);
+      const ops = parsePtxOperands(mulMadM[3]);
       if (ops.length >= 3) {
         const [dst, a, b, c] = ops;
         const aTid = tidRegs.has(a);
@@ -390,6 +496,7 @@ export function analyzePtxRuntimeStride(body) {
         const cStrided = (op === 'mad' && c) ? (stridedRegs.get(c) || null) : null;
         const pNameA = aParam ? paramRegs.get(a) : null;
         const pNameB = bParam ? paramRegs.get(b) : null;
+        const allUni = isRegUniform(a) && isRegUniform(b) && (!c || isRegUniform(c));
 
         killReg(dst);
         if ((aTid && bParam) || (bTid && aParam)) {
@@ -400,7 +507,9 @@ export function analyzePtxRuntimeStride(body) {
             kind: hasUnitTy ? 'definite-uncoalesced' : 'parametric-stride',
             paramReg: pReg,
             paramName: pName,
-            mulInst: stmt
+            mulInst: stmt,
+            narrow32Bit: isNarrow32,
+            widenedFrom32: false
           });
         } else if (op === 'mad' && cTid && !aTid && !bTid && !aStrided && !bStrided) {
           // Standard global thread ID: `mad.lo.s32 %r_gid, %ctaid.x, %ntid.x, %r_tx`
@@ -409,12 +518,16 @@ export function analyzePtxRuntimeStride(body) {
           tyRegs.add(dst);
         } else if (aStrided || bStrided || cStrided) {
           const base = aStrided || bStrided || cStrided;
-          const upgraded = (op === 'mad' && cTy)
-            ? { ...base, kind: 'definite-uncoalesced' }
-            : base;
+          const upgraded = {
+            ...base,
+            kind: (op === 'mad' && cTy) ? 'definite-uncoalesced' : base.kind,
+            widenedFrom32: Boolean(base.widenedFrom32 || (isWideFrom32 && base.narrow32Bit))
+          };
           stridedRegs.set(dst, upgraded);
+        } else if (allUni) {
+          uniformRegs.add(dst);
         }
-        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
@@ -424,15 +537,17 @@ export function analyzePtxRuntimeStride(body) {
     if (shlM) {
       const ops = parsePtxOperands(shlM[1]);
       if (ops.length >= 3) {
-        const [dst, src] = ops;
+        const [dst, src, amt] = ops;
         const srcStrided = stridedRegs.get(src) || null;
         const srcParam = paramRegs.has(src) ? paramRegs.get(src) : null;
         const srcTid = tidRegs.has(src);
+        const allUni = isRegUniform(src) && isRegUniform(amt);
         killReg(dst);
         if (srcStrided) stridedRegs.set(dst, srcStrided);
-        else if (srcParam != null) paramRegs.set(dst, srcParam);
+        else if (srcParam != null) { paramRegs.set(dst, srcParam); uniformRegs.add(dst); }
         else if (srcTid) tidRegs.add(dst);
-        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        else if (allUni) uniformRegs.add(dst);
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
@@ -449,6 +564,7 @@ export function analyzePtxRuntimeStride(body) {
         const bTid = tidRegs.has(b);
         const aTy = tyRegs.has(a);
         const bTy = tyRegs.has(b);
+        const allUni = isRegUniform(a) && isRegUniform(b);
         killReg(dst);
         if (aStrided || bStrided) {
           const base = aStrided || bStrided;
@@ -461,31 +577,44 @@ export function analyzePtxRuntimeStride(body) {
           tidRegs.add(dst);
         } else if (aTy || bTy) {
           tyRegs.add(dst);
+        } else if (allUni) {
+          uniformRegs.add(dst);
         }
-        if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }
       continue;
     }
 
     // 7. Any other instruction writing a destination register kills its old provenance
     for (const dst of extractPtxWriteTargets(stmt)) {
-      killReg(dst);
-      if (sawConditionalBranch) modifiedSinceBranch.add(dst);
+      killReg(dst, true);
+      if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
     }
   }
 
   if (hits.length === 0) return null;
   const anyDefinite = hits.some(h => h.kind === 'definite-uncoalesced');
+  const any32BitWrap = hits.some(h => h.widenedFrom32 || h.narrow32Bit);
   const instructions = [];
   for (const h of hits) {
     if (h.mulInst && !instructions.includes(h.mulInst)) instructions.push(h.mulInst);
     if (h.memInst && !instructions.includes(h.memInst)) instructions.push(h.memInst);
     if (instructions.length >= 6) break;
   }
+  const overflowStatus = any32BitWrap ? 'unproven_32bit_wrap' : 'none';
+  const warpContiguity = anyDefinite ? 'definite_strided' : 'unknown_block_dim_or_pitch';
+  const partialUnknowns = [];
+  if (overflowStatus !== 'none') partialUnknowns.push(overflowStatus);
+  if (warpContiguity !== 'definite_strided') partialUnknowns.push(warpContiguity);
+
   return {
     kind: anyDefinite ? 'definite-uncoalesced' : 'parametric-stride',
     paramReg: hits[0].paramReg,
     paramName: hits[0].paramName,
+    overflowStatus,
+    warpContiguity,
+    partialUnknowns,
+    whollyUnknownRegCount: whollyUnknownRegs.size,
     instructions
   };
 }

@@ -218,8 +218,8 @@
         "hotContext": { "minLoopDepth": 1, "methodNames": ["forward"] }
       },
       "confirmedBy": ["aten::clone", "aten::copy_"],
-      "explanation": "`.clone()` triggers full VRAM allocation and D2D copy on every iteration.",
-      "fixPattern": "Eliminate defensive `.clone()` calls unless required by autograd in-place version checks."
+      "explanation": "`.clone()` triggers full tensor allocation and copy when executed inside a hot loop.",
+      "fixPattern": "Remove `.clone()` ONLY if neither the clone nor source is mutated in-place while the other remains live or belongs to caller inputs (verify with `verify_equivalence(..., check_input_immutability=True)`)."
     },
     {
       "id": "torch.tensor_copy_ctor",

@@ -29,20 +29,25 @@ Use MouseTrap via CLI (`mousetrap check` / `mousetrap analyze` / `mousetrap diff
    ```
    *(For Python: `mousetrap analyze <script.py> --profile-cpu --out .mousetrap/baseline.json` or attach `--kineto` / `--scalene` / `--dynamo-log`.)*
 
-## Phase 3 — Single-Target Loop & Deterministic Stop Condition
-Repeat until `agentPlan.status === "TARGET_MET"`:
+## Phase 3 — Single-Target Loop & Objective-Aware Verification
+Interpret `agentPlan.status` mechanically and evaluate stop conditions against your own latency/throughput/cost objective:
 
-1. **Read `agentPlan`**:
-   - If `status === "VERIFY_SCHEMA"`: re-capture profiler output with required columns/stacks (`ncu --csv --page raw`, `with_stack=True`) before making code edits.
-   - If `status === "TARGET_MET"`: **STOP immediately** (do not introduce premature complexity).
+1. **Read `agentPlan` (`schemaVersion: 2`)**:
+   - `CONTRACT_FAILED`: semantic equivalence failed (`SEMANTIC_DRIFT`); **revert immediately** before further edits.
+   - `VERIFY_SCHEMA` / `NO_USABLE_EVIDENCE`: missing profiler columns/stacks or empty evidence; re-capture (`ncu --csv --page raw`, `with_stack=True`, `--profile-cpu`) before making edits.
+   - `VERIFY_CAUSE`: hot location or topology/coalescing is unresolved; run the single clarifying probe in `verificationSteps` before editing code.
+   - `STATIC_CLEAN`: static scan found zero defects, but runtime profiling is still required before claiming a workload meets your objective.
+   - `NO_ACTIONABLE_FINDINGS`: verified runtime evidence shows no remaining ranked mechanical bottlenecks within MouseTrap heuristics; check whether your own performance objective is met before stopping.
+   - `ACTION_REQUIRED`: confirmed bottleneck with a single `primaryTarget`.
 2. **One-Change-At-A-Time Rule**:
    - Edit **ONLY** `agentPlan.primaryTarget`.
-   - **NEVER touch** any item listed in `agentPlan.doNotTouch` (`<5%` cold stages, non-critical waiting threads, or `BLOCK_LIVE_OUT_ALIAS` / `BLOCK_SHARED_BOUNDARY_ESCAPE` op-chains).
+   - **NEVER violate** `agentPlan.safetyBlocks` (`BLOCK_LIVE_OUT_ALIAS`, `BLOCK_SHARED_BOUNDARY_ESCAPE`, `BLOCK_LOOP_SLOT_CLOBBER`, `BLOCK_DEFENSIVE_COPY`, `RUNTIME_LOOP_SLOT_CLOBBER`, `RUNTIME_PTR_STABILITY_VIOLATION`), and avoid wasting effort on `agentPlan.lowRoiWarnings` (`<5%` cold stages, `NON_CRITICAL_IDLE`, `PY_NON_CRITICAL_COLD`).
    - Satisfy every item in `primaryTarget.requiredContractChecks`.
 3. **Gate Every Edit**:
    ```bash
    mousetrap check <src_or_dir> --bin <built_smoke_exe> --baseline .mousetrap/baseline.json --out .mousetrap/candidate.json
    ```
+   - `exit 1`: schema incomplete, incompatible measurements, or runtime safety block.
    - `exit 2` (`SEMANTIC_DRIFT` or wall/vectorization regression): **revert immediately** and diagnose before retrying.
    - `exit 3` (high-severity arch defect introduced): fix architectural defect before continuing.
    - `exit 0` with measurable improvement: promote `.mousetrap/candidate.json` to `.mousetrap/baseline.json` and re-read `agentPlan`.
