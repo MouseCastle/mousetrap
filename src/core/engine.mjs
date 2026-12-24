@@ -952,7 +952,7 @@ export function runAnalysis({
       ? analyzePtxFile({
           sourcePath: absSource,
           ptxasLogPath: ptxasLogPath ? path.resolve(ptxasLogPath) : null,
-          arch: targetArch,
+          arch: arch || null,
           blockDim,
           dynamicSmemBytes
         })

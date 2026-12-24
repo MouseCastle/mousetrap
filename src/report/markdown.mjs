@@ -477,7 +477,8 @@ export function formatPythonMarkdown(report) {
     out.push('| Location | Pattern | Route / Lineage | Static In-place Safety | Runtime Gate |');
     out.push('|---|---|---|---|---|');
     for (const ch of chains) {
-      const route = ch.domains?.length ? ch.domains.join(' -> ') : ch.steps.map(st => st.callee).join(' -> ');
+      const stepsRoute = (ch.steps || []).map(st => st?.callee || st?.ruleId || '').filter(Boolean).join(' -> ');
+      const route = ch.domains?.length ? ch.domains.join(' -> ') : (stepsRoute || ch.ruleId || '-');
       out.push(`| \`${ch.target}\` | **${ch.pattern}** | \`${route}\` | **${ch.staticSafety}** | \`verify_equivalence\` |`);
     }
     out.push('');
@@ -485,7 +486,10 @@ export function formatPythonMarkdown(report) {
       const ch = chains[i];
       out.push(`${i + 1}. **[${ch.pattern}] \`${ch.target}\`** (Safety: \`${ch.staticSafety}\`)`);
       out.push(`   - **Chain**: ${ch.explanation}`);
-      out.push(`   - **Safety Pre-Check**: ${ch.safetyReasons.join(' ')}`);
+      const reasonsText = Array.isArray(ch.safetyReasons) && ch.safetyReasons.length > 0
+        ? ch.safetyReasons.join(' ')
+        : (ch.explanation || '-');
+      out.push(`   - **Safety Pre-Check**: ${reasonsText}`);
       out.push(`   - **Action**: ${ch.action}`);
     }
     out.push('');

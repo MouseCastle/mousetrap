@@ -411,7 +411,12 @@ export function diagnosePython({
 
     // DEF-B3-03: AST parameter-mutation & live-out safety gate for standalone defensive/snapshot copy rules
     const isStandaloneCopy = Boolean(
-      (c.effect === 'alloc_copy' || /\.(?:clone|copy|deepcopy)$/.test(c.callee || '')) &&
+      c.trait !== 'LOOP_ALLOC_DISPATCH' &&
+      (
+        /\.(?:clone|copy|deepcopy)$/.test(c.callee || '') ||
+        /^(?:copy\.copy|copy\.deepcopy)$/.test(c.callee || '') ||
+        (c.effect === 'alloc_copy' && /clone|copy/i.test(`${c.ruleId || ''} ${c.callee || ''}`))
+      ) &&
       c.domainTransition !== 'host->device' &&
       c.domainTransition !== 'device->host'
     );
@@ -426,22 +431,29 @@ export function diagnosePython({
           const a = String(call?.attr || '');
           return (a.length > 1 && a.endsWith('_') && !a.startsWith('__')) || STDLIB_MUTATORS.has(a);
         };
-        const isVarMutatedAfter = (vn, afterLine) => {
+        const isVarMutatedAfter = (vn, afterLine, stepLoopDepth = 0) => {
           if (!vn) return false;
+          const escVn = vn.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const augAssignRe = new RegExp(`^\\s*${escVn}\\s*(?:\\+=|-=|\\*=|\\/=|\\/\\/=|%=|&=|\\|=|\\^=|<<=|>>=|@=)`);
+          const subWriteRe = new RegExp(`\\b${escVn}\\s*\\[`);
           for (const s of (df.steps || [])) {
-            if (s.line <= afterLine) continue;
-            if ((s.calls || []).some(call => call.owner === vn && isInPlaceMutCall(call))) return true;
-            if (s.writesExternal && (s.code || '').includes(`${vn}[`)) return true;
+            // Inside a loop (stepLoopDepth >= 1), an earlier loop-body mutation executes on the next iteration!
+            const reachableAfter = s.line > afterLine || (stepLoopDepth >= 1 && (s.loopDepth || 0) >= 1 && s.line !== afterLine);
+            if (!reachableAfter) continue;
+            if ((s.calls || []).some(call => (call.owner === vn || (call.owner && call.owner.startsWith(`${vn}.`))) && isInPlaceMutCall(call))) return true;
+            if (s.writesExternal && subWriteRe.test(s.code || '')) return true;
+            if (s.targetVar === vn && augAssignRe.test(s.code || '')) return true;
           }
           return false;
         };
         const varUses = df.varUses || {};
         const targetVar = step.targetVar;
         const inputVars = Array.isArray(step.inputVars) ? step.inputVars : [];
+        const stepLoopDepth = Number(step.loopDepth || c.loopDepth || 0);
         let blockReason = null;
 
         // Case 1: Target is mutated in-place later while source is a function parameter, read later, or escapes
-        if (targetVar && isVarMutatedAfter(targetVar, c.line)) {
+        if (targetVar && isVarMutatedAfter(targetVar, c.line, stepLoopDepth)) {
           for (const iv of inputVars) {
             const ivInfo = varUses[iv];
             if (!ivInfo) continue;
@@ -452,13 +464,14 @@ export function diagnosePython({
             }
           }
         }
-        // Case 2: Source is mutated in-place later while snapshot target is read later or escapes
+        // Case 2: Source (parameter OR local var) is mutated in-place later (or on next loop iter / AugAssign)
+        // while snapshot target is read later or escapes (returned, stored on self, appended)
         if (!blockReason && targetVar) {
           const tvInfo = varUses[targetVar];
           const tvLiveOrEscapes = Boolean(tvInfo && (tvInfo.escaped || (tvInfo.readLines || []).some(ln => ln > c.line)));
           if (tvLiveOrEscapes) {
             for (const iv of inputVars) {
-              if (isVarMutatedAfter(iv, c.line)) {
+              if (isVarMutatedAfter(iv, c.line, stepLoopDepth)) {
                 blockReason = `Live-out snapshot copy \`${targetVar} = ${c.callee}()\` at L${c.line} preserves pre-mutation state of \`${iv}\` before later in-place mutation; removing it would corrupt \`${targetVar}\`.`;
                 break;
               }
@@ -474,6 +487,8 @@ export function diagnosePython({
             target: `${baseName}:L${c.line} (${c.func})`,
             startLine: c.line,
             endLine: c.line,
+            steps: [{ line: c.line, callee: c.callee || c.ruleId || 'copy', ruleId: c.ruleId || null }],
+            domains: c.domain ? [c.domain] : [],
             dataflowRole: 'state-retention',
             staticSafety: 'BLOCK_DEFENSIVE_COPY',
             safeForInplace: false,
@@ -505,7 +520,8 @@ export function diagnosePython({
       uncertainty.push('Runtime layout/pointer-alias sniffing was disabled (`sniff_layouts=False`); non-contiguous views, return aliases, and runtime slot clobbers were not observed.');
     }
     if (cpuProf.summary?.importDiluted) {
-      uncertainty.push(`Import/module bootstrap accounted for ${cpuProf.summary.importBootstrapSharePct}% of profiled wall time (>50%); steady-state shares were normalized excluding import bootstrap frames — increase benchmark iterations or warm up imports before profiling.`);
+      const impPct = Math.max(Number(cpuProf.summary.importBootstrapSharePct || 0), Number(cpuProf.summary.importBootstrapCumPct || 0));
+      uncertainty.push(`Import/module bootstrap accounted for ${impPct}% of profiled wall time (self ${cpuProf.summary.importBootstrapSharePct}% / inclusive ${cpuProf.summary.importBootstrapCumPct ?? cpuProf.summary.importBootstrapSharePct}%); steady-state shares were normalized excluding import bootstrap frames — increase benchmark iterations or warm up imports before profiling.`);
     }
   }
 
@@ -520,6 +536,7 @@ export function diagnosePython({
         ...c,
         verdict: traitToVerdict(c.trait),
         confidence: 'static-heuristic',
+        causeConfirmed: false,
         wallSharePct: null,
         wastedEffort: false,
         evidence: `${c.explanation} (loopDepth=${c.loopDepth}, inForward=${c.inForward})`,
@@ -604,7 +621,7 @@ export function diagnosePython({
     return null;
   };
 
-  const findLoopEvidence = (matchedFn, loc, profilerName) => {
+  const findLoopEvidence = (matchedFn, loc, profilerName, cpuSummary = null) => {
     const empty = { hasAnyLoop: false, hasConfirmedHotLoop: false, hasColdGuardedOnly: false, loopKind: null };
     if (!matchedFn || !Array.isArray(scanResult?.sites)) return empty;
     const loopTypes = new Set(['for_loop', 'while_loop', 'comprehension']);
@@ -635,25 +652,37 @@ export function diagnosePython({
     }
 
     // Function/stack profiler (cProfile / py-spy):
-    // Require substantial Python SELF time (not inclusive time delegated to callees or native C ops).
-    // If a specific line inside the function was sampled (line > startLine), require it to lie in a loop span.
+    // Require substantial Python SELF time (not inclusive time delegated to callees or native C ops),
+    // OR high-fanout micro-dispatch inside an unguarded Python loop (e.g. 63k pixel iterations calling
+    // a tiny <20 us/call dispatcher 190k times where Python share dominates >=45% and selfPct >= 10%).
     const selfDominatesOwnFrame = selfPct >= 15 && (incPct <= 0 || selfPct >= incPct * 0.35);
+    const pyShareOfCpu = Number(cpuSummary?.pythonShareOfCpuPct || 0);
+    const natShareOfCpu = Number(cpuSummary?.nativeShareOfCpuPct || 0);
+    const maxMicroCalls = Number(cpuSummary?.maxMicroDispatchCalls || 0);
+    const highFanoutPyLoop = Boolean(
+      unguardedLoops.length > 0 &&
+      pyShareOfCpu >= 45 &&
+      natShareOfCpu < 75 &&
+      selfPct >= 10 &&
+      maxMicroCalls >= 1000
+    );
     const hasSpecificInnerLine = line > matchedFn.startLine && line <= matchedFn.endLine;
     if (hasSpecificInnerLine) {
       const hitLoop = unguardedLoops.find(s => line >= s.line && line <= (s.endLine || s.line)) ||
         fnLoops.find(s => line >= s.line && line <= (s.endLine || s.line));
       return {
         hasAnyLoop: true,
-        hasConfirmedHotLoop: Boolean(hitLoop && selfDominatesOwnFrame && pyPct >= natPct),
+        hasConfirmedHotLoop: Boolean(hitLoop && ((selfDominatesOwnFrame && pyPct >= natPct) || highFanoutPyLoop)),
         hasColdGuardedOnly: unguardedLoops.length === 0,
         loopKind: hitLoop?.nodeType || fnLoops[0].nodeType
       };
     }
 
     const confirmed = Boolean(
-      unguardedLoops.length > 0 &&
-      selfDominatesOwnFrame &&
-      selfPct >= (Number(loc?.nativePct || 0) * 0.5)
+      unguardedLoops.length > 0 && (
+        (selfDominatesOwnFrame && selfPct >= (Number(loc?.nativePct || 0) * 0.5)) ||
+        highFanoutPyLoop
+      )
     );
     return {
       hasAnyLoop: true,
@@ -797,6 +826,7 @@ export function diagnosePython({
         memcpyUs: loc.memcpyUs,
         pageableMemcpyUs: loc.pageableMemcpyUs,
         ruleId: lutFirst?.ruleId || null,
+        ...(lutFirst?.provenance ? { provenance: lutFirst.provenance } : {}),
         trait: lutFirst?.trait || null,
         code: lutFirst?.code || null,
         topKernels: loc.topKernels || [],
@@ -928,7 +958,7 @@ export function diagnosePython({
       let nextProbe = null;
 
       const matchedFn = matchAstFunction(loc);
-      const loopEv = findLoopEvidence(matchedFn, loc, cpuProf.profiler);
+      const loopEv = findLoopEvidence(matchedFn, loc, cpuProf.profiler, cs);
 
       const matchedLayouts = (cpuProf.tensorLayouts || []).filter(tl =>
         tl.func === loc.func && sameSourceFile(tl.file, tl.basename, loc.file)

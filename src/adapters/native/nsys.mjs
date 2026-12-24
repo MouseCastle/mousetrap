@@ -183,11 +183,14 @@ export function parseNsysStatsCsv(csvText) {
   if (recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
   }
-  // Compare host synchronize waits against combined GPU work (kernels + transfers), not kernels alone:
-  // a small number of sync calls (<= 4) whose wait does not exceed GPU work + transfers can simply be
-  // covering useful overlapped GPU execution / async transfers rather than an exposed stall.
-  const hostWaitLikelyCoversGpuWork = gpuTotalUs > 0 && syncCallCount > 0 && syncCallCount <= 4 && syncApiUs <= gpuTotalUs * 1.1;
-  const highSyncSignal = effSyncSharePct >= 30 || (gpuTotalUs > 0 && syncApiUs > gpuTotalUs * 0.5);
+  // G7b: On summary-only CSV without event intervals, any host synchronize wait that does not exceed
+  // combined GPU kernel+transfer work (<= 1.15x) cannot be proven as an exposed stall regardless of call count.
+  const hostWaitLikelyCoversGpuWork = gpuTotalUs > 0 && syncCallCount > 0 && syncApiUs <= gpuTotalUs * 1.15;
+  // G2: Gate ratio branch with minimum steady API share (>= 10%) and non-trivial wait (>= 500 us) so
+  // tiny sync calls (e.g. 41 us, 0.4% API) on CUDA-Graph workloads (where gpu_kern_sum omits graph kernels)
+  // do not falsely trigger GPU_SYNC_STALL.
+  const ratioSyncSignal = gpuTotalUs > 0 && effSyncSharePct >= 10 && syncApiUs >= 500 && syncApiUs > gpuTotalUs * 0.5;
+  const highSyncSignal = effSyncSharePct >= 30 || ratioSyncSignal;
   if (highSyncSignal) {
     const ratioNote = gpuTotalUs > 0 ? `, ${(syncApiUs / gpuTotalUs).toFixed(1)}x GPU kernel+transfer sum` : '';
     if (hostWaitLikelyCoversGpuWork || !hasGpuWorkSection) {
@@ -225,13 +228,13 @@ export function parseNsysStatsCsv(csvText) {
   } else if (isTinyKernelLaunchBound) {
     verdict = 'GPU_LAUNCH_BOUND';
     action = 'Capture steady-state token-decode step in a CUDA Graph or fuse adjacent small kernels (norm/RoPE/elementwise).';
-  } else if (effSyncSharePct >= 35 || (gpuTotalUs > 0 && syncApiUs > gpuTotalUs * 0.5)) {
+  } else if (effSyncSharePct >= 35 || ratioSyncSignal) {
     if (hostWaitLikelyCoversGpuWork || !hasGpuWorkSection) {
       verdict = 'GPU_VERIFY_OVERLAP';
       causeConfirmed = false;
       action = !hasGpuWorkSection
         ? 'API-only Nsight Systems CSV lacks GPU kernel/transfer sections; capture `cuda_gpu_kern_sum` + `cuda_gpu_trace` before rewriting synchronization.'
-        : 'Host synchronize wait covers GPU kernel+transfer work with very few calls; capture stream timeline (`nsys stats --report cuda_gpu_trace`) to verify whether GPU was actually idle before rewriting sync logic.';
+        : 'Host synchronize wait does not exceed combined GPU kernel+transfer work; summary CSV cannot prove exposed GPU idle bubbles — capture stream timeline (`nsys stats --report cuda_gpu_trace`) before rewriting sync logic.';
     } else {
       verdict = 'GPU_SYNC_STALL';
       action = 'Remove unnecessary cudaStreamSynchronize/cudaDeviceSynchronize barriers between ops and convert synchronous copies to pinned async streams (verify exposed bubbles on timeline).';

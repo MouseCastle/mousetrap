@@ -354,7 +354,8 @@ function selectPrimaryTarget(report) {
     );
     const p = comparableConfirmed || topCandidate;
     if (p) {
-      const unresolvedCause = p.verdict === 'PY_HOT_FUNCTION' || p.causeConfirmed === false;
+      const isStaticHeuristic = p.confidence === 'static-heuristic' && !PYTHON_SAFETY_BLOCK_VERDICTS.has(p.verdict);
+      const unresolvedCause = p.verdict === 'PY_HOT_FUNCTION' || p.causeConfirmed === false || isStaticHeuristic;
       return {
         kind: 'python-hotspot',
         target: p.target || `${report.sourceFile}:L${p.line || 0} (${p.func || '<unknown>'})`,
@@ -368,7 +369,9 @@ function selectPrimaryTarget(report) {
         ...(p.nextProbe ? { nextProbe: p.nextProbe } : {}),
         action: p.action,
         requiredContractChecks: unresolvedCause
-          ? ['Do NOT edit code yet; run the single clarifying probe first to confirm root cause.']
+          ? [isStaticHeuristic
+            ? 'Static scan only: run a runtime profiler (`--profile-cpu`, `--kineto`, `--scalene`, or `--pyspy`) to confirm hotness and device before editing.'
+            : 'Do NOT edit code yet; run the single clarifying probe first to confirm root cause.']
           : ['Gate rewrite with mousetrap_probe.verify_equivalence() (output contract, numeric rtol/atol, input immutability).']
       };
     }
@@ -378,7 +381,8 @@ function selectPrimaryTarget(report) {
     const ch = pyObj.opChains.find(c =>
       (c.dataflowRole || 'compute-spine') === 'compute-spine' &&
       c.staticSafety !== 'RETENTION_SNAPSHOT_PROTECTED' &&
-      c.staticSafety !== 'BLOCK_DEFENSIVE_COPY'
+      c.staticSafety !== 'BLOCK_SIDE_EFFECT' &&
+      !SAFETY_BLOCK_OPCHAIN_STATES.has(c.staticSafety)
     );
     if (ch) {
       return {
@@ -719,9 +723,10 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
     };
   }
 
-  // Check 1A: Missing/invalid profiler schema or incompatible measurements must not yield a clean pass -> exit 1
+  // Check 1A: Missing/invalid profiler schema, incompatible measurements, or empty/unusable evidence -> exit 1
   const incompatibleRun = runs.find(r => r?.measurementValid === false);
-  if ((report?.schemaHealth && report.schemaHealth.status !== 'ok') || incompatibleRun) {
+  const noUsableEvidence = agentPlan.status === 'NO_USABLE_EVIDENCE';
+  if ((report?.schemaHealth && report.schemaHealth.status !== 'ok') || incompatibleRun || noUsableEvidence) {
     if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
       reasons.push(
         `INCOMPLETE_EVIDENCE: profiler \`${report.schemaHealth.profiler || 'unknown'}\` reported schemaHealth=${report.schemaHealth.status} (missing: ${(report.schemaHealth.missingCoreFields || []).join(', ') || 'core metrics'}).`
@@ -730,6 +735,11 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
     if (incompatibleRun) {
       reasons.push(
         `INCOMPATIBLE_MEASUREMENT: run \`${incompatibleRun.id}\` failed timer/dependency consistency check.`
+      );
+    }
+    if (noUsableEvidence) {
+      reasons.push(
+        'NO_USABLE_EVIDENCE: report contains no analyzed workload runs, kernels, profiler entries, or source findings.'
       );
     }
     return {

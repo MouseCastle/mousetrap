@@ -761,3 +761,365 @@ test('D03 & D06: PTX loop-header & selp/predication invalidation + partial unkno
     assert.equal(diag.priorities[0].provenance, 'local-pinned');
   });
 });
+
+// =========================================================================
+// Prompt 1C: Candidate 2 Regressions (1-3) & Remaining Edge Cases (4-9)
+// =========================================================================
+
+test('1C-1 (REG-C2-01): DEFENSIVE_COPY_PROTECTED populates opChain steps/domains and never crashes CLI --json, Markdown, or HTML', () => {
+  withTmpDir('mt-1c-reg-c2-01-', (tmp) => {
+    const srcPy = path.join(tmp, 'b3_snapshot_clone.py');
+    fs.writeFileSync(srcPy, [
+      'import torch',
+      'import torch.nn as nn',
+      'class SnapshotMod(nn.Module):',
+      '    def forward(self, init_state):',
+      '        state = init_state.clone()',
+      '        for _ in range(10):',
+      '            state.mul_(0.95)',
+      '        return state',
+      ''
+    ].join('\n'), 'utf8');
+
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const htmlOut = path.join(tmp, 'out.html');
+    const staticCli = spawnSync(
+      process.execPath,
+      [cliPath, 'analyze', srcPy, '--static', '--lut', TPL_PYTORCH, '--json', '--export-html', htmlOut],
+      { encoding: 'utf8' }
+    );
+    assert.equal(staticCli.status, 0, `CLI --static --json crashed:\n${staticCli.stderr}`);
+    const parsed = JSON.parse(staticCli.stdout);
+    const defChain = (parsed.opChains || []).find(c => c.pattern === 'DEFENSIVE_COPY_PROTECTED');
+    assert.ok(defChain, 'Expected DEFENSIVE_COPY_PROTECTED opChain');
+    assert.ok(Array.isArray(defChain.steps) && defChain.steps.length > 0, 'DEFENSIVE_COPY_PROTECTED must populate steps[]');
+    assert.ok(Array.isArray(defChain.safetyReasons) && defChain.safetyReasons.length > 0);
+    assert.ok(fs.existsSync(htmlOut), 'HTML export must succeed');
+
+    // Direct Markdown/HTML guard even if a synthetic opChain lacks steps/safetyReasons
+    const md = formatFullReportMarkdown({
+      schema: 'mousetrap-ir/0.4',
+      mode: 'python',
+      sourceFile: 'b3_snapshot_clone.py',
+      verdict: 'PY_STATIC_CLEAN',
+      confidence: 'static-heuristic',
+      summary: { parser: 'python-ast' },
+      priorities: [],
+      opChains: [{ pattern: 'DEFENSIVE_COPY_PROTECTED', target: 'b3.py:L5 (forward)', staticSafety: 'BLOCK_DEFENSIVE_COPY', explanation: 'guarded', action: 'keep' }],
+      uncertainty: []
+    });
+    assert.match(md, /DEFENSIVE_COPY_PROTECTED/);
+    const html = renderExportHtml(parsed);
+    assert.match(html, /Agent Next-Step Plan/);
+  });
+});
+
+test('1C-2 (REG-A2-01): High-fanout Python pixel loop (190k micro-calls, 56.6% Python, 14.3% self) emits PY_INTERPRETER_LOOP_BOUND while neg_ctrl_b & neg_ctrl_c stay clean', () => {
+  withTmpDir('mt-1c-reg-a2-01-', (tmp) => {
+    const srcPy = path.join(tmp, 'gaussian_cases.py');
+    fs.writeFileSync(srcPy, [
+      'def gaussian_filter(img, kernel):',
+      '    out = []',
+      '    for y in range(len(img)):',
+      '        for x in range(len(img[0])):',
+      '            out.append(img[y][x])',
+      '    return out',
+      '',
+      'def neg_ctrl_b(a, b):',
+      '    acc = 0',
+      '    for i in range(4):',
+      '        acc += i',
+      '    return acc',
+      '',
+      'def neg_ctrl_c_driver(img):',
+      '    res = None',
+      '    for _ in range(10):',
+      '        res = img',
+      '    return res',
+      ''
+    ].join('\n'), 'utf8');
+    const scanResult = scanPythonFile({ sourcePath: srcPy });
+
+    // A. Flagship gaussian_filter: 63,504-iter pixel loop calling _ArrayFunctionDispatcher (ravel) 190,515 times
+    // Python share = 56.6%, native = 43.4%, gaussian_filter selfPct = 14.3% (< 35% of incPct), tiny avg callee time (~2 us/call)
+    const gaussProf = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 1000000,
+      entries: [
+        { file: srcPy, line: 1, func: 'gaussian_filter', calls: 1, selfUs: 143000, cumUs: 950000, isNative: false },
+        { file: '/venv/site-packages/arraylib/core.py', line: 50, func: 'ravel', calls: 190515, selfUs: 423000, cumUs: 807000, isNative: false },
+        { file: '~', line: 0, func: '{built-in method _ArrayFunctionDispatcher}', calls: 190515, selfUs: 434000, cumUs: 434000, isNative: true }
+      ]
+    });
+    const gaussDiag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: gaussProf });
+    assert.equal(gaussDiag.verdict, 'PY_INTERPRETER_LOOP_BOUND',
+      `Expected PY_INTERPRETER_LOOP_BOUND for high-fanout pixel loop, got ${gaussDiag.verdict}: ${JSON.stringify(gaussDiag.priorities[0])}`);
+    const gaussPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'gaussian_cases.py', ...gaussDiag });
+    assert.equal(gaussPlan.status, 'ACTION_REQUIRED');
+
+    // B. neg_ctrl_b: 98.5% native (30 big dot calls, ~32ms/call) -> stays PY_NATIVE_KERNEL_HANDOFF
+    const negBProf = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 1000000,
+      entries: [
+        { file: srcPy, line: 8, func: 'neg_ctrl_b', calls: 1, selfUs: 15000, cumUs: 995000, isNative: false },
+        { file: '~', line: 0, func: '{built-in method _ArrayFunctionDispatcher.dot}', calls: 30, selfUs: 985000, cumUs: 985000, isNative: true }
+      ]
+    });
+    const negBDiag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: negBProf });
+    assert.equal(negBDiag.verdict, 'PY_NATIVE_KERNEL_HANDOFF');
+
+    // C. neg_ctrl_c: driver loop calling 10 outer vectorized frames (low selfPct=3%, low call count=10) -> stays PY_HOT_FUNCTION (VERIFY_CAUSE)
+    const negCProf = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 1000000,
+      entries: [
+        { file: srcPy, line: 14, func: 'neg_ctrl_c_driver', calls: 1, selfUs: 30000, cumUs: 980000, isNative: false },
+        { file: '/venv/site-packages/arraylib/ops.py', line: 10, func: 'vectorized_step', calls: 10, selfUs: 470000, cumUs: 950000, isNative: false },
+        { file: '~', line: 0, func: '{built-in method _vec_kernel}', calls: 10, selfUs: 500000, cumUs: 500000, isNative: true }
+      ]
+    });
+    const negCDiag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: negCProf });
+    assert.equal(negCDiag.verdict, 'PY_HOT_FUNCTION');
+  });
+});
+
+test('1C-3 (G2 regression): tiny_graph_once (550 cudaGraphLaunch_v10000, 1 instantiate, 41 us sync, 50 us gpuTotal) returns GPU_COMPUTE_ACTIVE', () => {
+  const tinyGraphOnceCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '99.1,11390000,550,20709,20000,18000,30000,1000,cudaGraphLaunch_v10000',
+    '0.5,60000,1,60000,60000,60000,60000,0,cudaGraphInstantiateWithFlags_v11040',
+    '0.4,41030,1,41030,41030,41030,41030,0,cudaStreamSynchronize',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,50000,2,25000,25000,25000,25000,0,warmup_kernel'
+  ].join('\n');
+  const res = parseNsysStatsCsv(tinyGraphOnceCsv);
+  assert.equal(res.verdict, 'GPU_COMPUTE_ACTIVE',
+    `Expected GPU_COMPUTE_ACTIVE for tiny_graph_once, got ${res.verdict} (findings=${JSON.stringify(res.findings)})`);
+  assert.notEqual(res.verdict, 'GPU_SYNC_STALL');
+  assert.notEqual(res.verdict, 'CUDA_GRAPH_REINSTANTIATE');
+});
+
+test('1C-4 (D04-C1/C2): evaluateCheckGate fails with exitCode=1 on NO_USABLE_EVIDENCE (empty {} and empty schemaHealth=ok)', () => {
+  const g1 = evaluateCheckGate({ report: {} });
+  assert.equal(g1.pass, false);
+  assert.equal(g1.exitCode, 1);
+  assert.equal(g1.agentPlan.status, 'NO_USABLE_EVIDENCE');
+  assert.ok(g1.reasons.some(r => /NO_USABLE_EVIDENCE/.test(r)));
+
+  const g2 = evaluateCheckGate({
+    report: {
+      schema: 'mousetrap-ir/0.4',
+      mode: 'runtime',
+      schemaHealth: { status: 'ok', profiler: 'runtime' },
+      runs: [],
+      priorities: []
+    }
+  });
+  assert.equal(g2.pass, false);
+  assert.equal(g2.exitCode, 1);
+  assert.equal(g2.agentPlan.status, 'NO_USABLE_EVIDENCE');
+});
+
+test('1C-5 (G6): --gpu-preset l4 preserves .ptx .target sm_80 header so fusePtxAndNcu abstains with arch_mismatch against sm_89 NCU', () => {
+  withTmpDir('mt-1c-g6-preset-', (tmp) => {
+    const ptxPath = path.join(tmp, 'stale_sm80.ptx');
+    fs.writeFileSync(ptxPath, [
+      '.version 7.5',
+      '.target sm_80',
+      '.address_size 64',
+      '.visible .entry vec_add(.param .u64 a, .param .u64 b) {',
+      '  .reg .f32 %f<4>;',
+      '  .reg .b64 %rd<4>;',
+      '  ld.param.u64 %rd1, [a];',
+      '  ld.global.f32 %f1, [%rd1];',
+      '  ret;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    const ncuPath = path.join(tmp, 'l4_sm89.csv');
+    fs.writeFileSync(ncuPath, [
+      '"ID","Kernel Name","CC","Block Size","Grid Size","gpu__time_duration.sum","sm__throughput.avg.pct_of_peak_sustained_elapsed","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed"',
+      '"","","","(256,1,1)","(1024,1,1)","us","%","%"',
+      '"0","vec_add(float*, float*)","8.9","(256,1,1)","(1024,1,1)","120.0","40.0","60.0"'
+    ].join('\n'), 'utf8');
+
+    const { report } = runAnalysis({
+      sourcePath: ptxPath,
+      ncuCsvPath: ncuPath,
+      gpuPreset: 'l4',
+      noLiveHw: true
+    });
+    assert.equal(report.toolchain.arch, 'sm_80', `PTX header .target sm_80 must NOT be overwritten by --gpu-preset l4; got ${report.toolchain.arch}`);
+    assert.equal(report.kernels[0].arch, 'sm_80');
+    assert.equal(report.ncu.kernels[0].staticPtx, null);
+    assert.equal(report.ncu.kernels[0].staticPtxJoin.status, 'arch_mismatch');
+    assert.equal(report.ncu.kernels.filter(k => k.staticPtx != null).length, 0);
+  });
+});
+
+test('1C-6 (G7b): pinned_2stream_overlap (11 sync calls covering 73.1 ms GPU kernel+transfer work) returns GPU_VERIFY_OVERLAP (VERIFY_CAUSE)', () => {
+  const overlap11Csv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+    '92.0,38200000,11,3472727,cudaStreamSynchronize',
+    '8.0,3300000,44,75000,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+    '100.0,45100000,44,1025000,pipeline_gemm_f16',
+    '',
+    'Time (%),Total Time (ns),Count,Avg (ns),Operation',
+    '100.0,28000000,22,1272727,[CUDA memcpy Host to Device (Pinned)]'
+  ].join('\n');
+  const res = parseNsysStatsCsv(overlap11Csv);
+  assert.equal(res.verdict, 'GPU_VERIFY_OVERLAP',
+    `11 overlapped sync calls (38.2ms <= 1.15 * 73.1ms) must return GPU_VERIFY_OVERLAP, got ${res.verdict}`);
+  assert.equal(res.causeConfirmed, false);
+  const plan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'overlap11.csv', ...res });
+  assert.equal(plan.status, 'VERIFY_CAUSE');
+
+  // Genuine exposed sync stall where sync wait materially exceeds total GPU kernel+transfer work (>1.15x) still returns GPU_SYNC_STALL
+  const exposedCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+    '90.0,90000000,100,900000,cudaStreamSynchronize',
+    '10.0,10000000,100,100000,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+    '100.0,40000000,100,400000,short_kernel_f16'
+  ].join('\n');
+  const expRes = parseNsysStatsCsv(exposedCsv);
+  assert.equal(expRes.verdict, 'GPU_SYNC_STALL');
+  assert.equal(expRes.causeConfirmed, true);
+});
+
+test('1C-7 (DEF-B3-03 live-out return copy): local/loop/AugAssign live-out saved_mid = x.clone() stays in safetyBlocks, never ACTION_REQUIRED', () => {
+  withTmpDir('mt-1c-b3-03-liveout-', (tmp) => {
+    const srcPy = path.join(tmp, 'liveout_clone.py');
+    fs.writeFileSync(srcPy, [
+      'import torch',
+      'import torch.nn as nn',
+      'class LiveOutMod(nn.Module):',
+      '    def forward(self, init_state):',
+      '        x = init_state.clone()',
+      '        saved_mid = None',
+      '        for i in range(10):',
+      '            x.mul_(0.95)',
+      '            if i == 5:',
+      '                saved_mid = x.clone()',
+      '        return x, saved_mid',
+      '    def forward_aug(self, a):',
+      '        saved_mid = None',
+      '        for _ in range(2):',
+      '            saved_mid = a.clone()',
+      '            a *= 2.0',
+      '        return a, saved_mid',
+      ''
+    ].join('\n'), 'utf8');
+
+    const scanResult = scanPythonFile({ sourcePath: srcPy });
+    const loaded = loadLutRules({ lutPaths: [TPL_PYTORCH], sourcePath: srcPy });
+    const lutResult = matchPythonLut(scanResult, loaded);
+    const diag = diagnosePython({ sourcePath: srcPy, scanResult, lutResult });
+    const report = { schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'liveout_clone.py', ...diag };
+    const plan = buildAgentPlan(report);
+
+    assert.ok(
+      !diag.priorities.some(p => p.ruleId === 'torch.clone_in_hot'),
+      `Live-out/defensive .clone() must not remain in actionable priorities: ${JSON.stringify(diag.priorities)}`
+    );
+    assert.ok(plan.safetyBlocks.some(b => /:L10\b/.test(b.target)),
+      `Loop-interior live-out snapshot at L10 must be in safetyBlocks: ${JSON.stringify(plan.safetyBlocks)}`);
+    assert.ok(plan.safetyBlocks.some(b => /:L15\b/.test(b.target)),
+      `AugAssign-mutated live-out snapshot at L15 must be in safetyBlocks: ${JSON.stringify(plan.safetyBlocks)}`);
+    assert.notEqual(plan.status, 'ACTION_REQUIRED',
+      `Protected defensive/live-out clones must NOT promote plan to ACTION_REQUIRED; got ${JSON.stringify(plan)}`);
+  });
+});
+
+test('1C-8 (DEF-B3-01/02 --static & Kineto provenance): Static-only Python LUT hits emit causeConfirmed=false + VERIFY_CAUSE; Kineto propagates provenance="local-pinned"', () => {
+  withTmpDir('mt-1c-static-prov-', (tmp) => {
+    const srcPy = path.join(tmp, 'static_lut.py');
+    fs.writeFileSync(srcPy, [
+      'import torch',
+      'import torch.nn as nn',
+      'class M(nn.Module):',
+      '    def forward(self, x):',
+      '        y = x.contiguous()',
+      '        s = 0.0',
+      '        for _ in range(10):',
+      '            s += y.sum().item()',
+      '        return s',
+      ''
+    ].join('\n'), 'utf8');
+
+    const scanResult = scanPythonFile({ sourcePath: srcPy });
+    const loaded = loadLutRules({ lutPaths: [TPL_PYTORCH], sourcePath: srcPy });
+    const lutResult = matchPythonLut(scanResult, loaded);
+
+    // A. Static-only scan: priorities visible for inspection, but causeConfirmed=false & agentPlan.status=VERIFY_CAUSE
+    const staticDiag = diagnosePython({ sourcePath: srcPy, scanResult, lutResult });
+    assert.ok(staticDiag.priorities.length > 0);
+    assert.ok(staticDiag.priorities.every(p => p.causeConfirmed === false),
+      `Static-heuristic priorities must have causeConfirmed=false: ${JSON.stringify(staticDiag.priorities)}`);
+    const staticPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'static_lut.py', ...staticDiag });
+    assert.equal(staticPlan.status, 'VERIFY_CAUSE');
+    assert.equal(staticPlan.primaryTarget.causeConfirmed, false);
+
+    // B. Kineto-fused explicit --lut propagates provenance="local-pinned"
+    const kineto = parseKinetoTrace({
+      traceEvents: [
+        { ph: 'X', cat: 'python_function', name: `${srcPy}(8): forward`, ts: 0, dur: 10000, tid: 1 },
+        { ph: 'X', cat: 'cuda_runtime', name: 'cudaStreamSynchronize', ts: 1000, dur: 6000, tid: 1 },
+        { ph: 'X', cat: 'kernel', name: 'void sum_kernel(float*)', ts: 500, dur: 2000, tid: 7 }
+      ]
+    });
+    const kinDiag = diagnosePython({ sourcePath: srcPy, scanResult, lutResult, kineto });
+    const kinItem = kinDiag.priorities.find(p => p.ruleId === 'torch.tensor.item');
+    assert.ok(kinItem, 'Expected Kineto-fused torch.tensor.item priority');
+    assert.equal(kinItem.provenance, 'local-pinned');
+  });
+});
+
+test('1C-9 (DEF-A2-03/B3-04): cProfile import dilution catches site-packages/inspect/typing helper frames and importlib cumUs >= 50%', () => {
+  withTmpDir('mt-1c-import-helpers-', (tmp) => {
+    const srcPy = path.join(tmp, 'heavy_import_app.py');
+    fs.writeFileSync(srcPy, [
+      'def run_work(vals):',
+      '    s = 0',
+      '    for v in vals:',
+      '        s += v * v',
+      '    return s',
+      ''
+    ].join('\n'), 'utf8');
+
+    // Simulates PEP 669 trace of `import <heavy_pkg>` (~10s) where frozen importlib selfUs is only 23.3%,
+    // while cumUs is 92% and site-packages/inspect/typing helper frames absorb the rest of import time,
+    // leaving user work at only 3.6% of raw total wall time.
+    const prof = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 10000000,
+      entries: [
+        { file: '<frozen importlib._bootstrap>', line: 1200, func: '_find_and_load', calls: 800, selfUs: 1330000, cumUs: 9200000, isNative: false },
+        { file: '<frozen importlib._bootstrap_external>', line: 900, func: 'exec_module', calls: 400, selfUs: 1000000, cumUs: 7800000, isNative: false },
+        { file: '/usr/lib/python3.12/inspect.py', line: 300, func: 'signature', calls: 1500, selfUs: 1800000, cumUs: 2000000, isNative: false },
+        { file: '/usr/lib/python3.12/typing.py', line: 500, func: '_eval_type', calls: 2000, selfUs: 1700000, cumUs: 1900000, isNative: false },
+        { file: '/venv/lib/python3.12/site-packages/heavy_pkg/_add_newdoc.py', line: 10, func: '_add_newdoc', calls: 900, selfUs: 3810000, cumUs: 3900000, isNative: false },
+        { file: srcPy, line: 1, func: 'run_work', calls: 1, selfUs: 360000, cumUs: 360000, isNative: false }
+      ]
+    });
+
+    assert.equal(prof.summary.importDiluted, true,
+      `Expected importDiluted=true when importlib cumUs=92% & helper frames dominate; got ${JSON.stringify(prof.summary)}`);
+    assert.ok(prof.summary.importBootstrapSharePct >= 30,
+      `Expected importBootstrapSharePct >= 30%, got ${prof.summary.importBootstrapSharePct}`);
+
+    const scanResult = scanPythonFile({ sourcePath: srcPy });
+    const diag = diagnosePython({ sourcePath: srcPy, scanResult, cpuProf: prof });
+    assert.notEqual(diag.verdict, 'PY_NON_CRITICAL_COLD');
+    assert.ok(diag.uncertainty.some(u => /import/i.test(u)), 'Expected import-dilution uncertainty warning');
+    assert.ok(diag.priorities.some(p => p.func === 'run_work' && p.wallSharePct >= 50),
+      `Expected run_work steady-state share to be rescued from import dilution; got ${JSON.stringify(diag.priorities)}`);
+  });
+});
+

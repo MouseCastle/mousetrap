@@ -591,7 +591,7 @@ try {
 
   // 14. nsys cold-init separation consistency between findings and verdict
   test('14. nsys cold cudaMalloc init does not mask steady-state GPU_SYNC_STALL / GPU_LAUNCH_BOUND verdicts', () => {
-    // Case A: cudaMalloc is 80% of raw API; steady-state sync is 80% of steady API (while syncApiUs < 0.5 * totalGpuKernelUs)
+    // Case A: cudaMalloc is 80% of raw API; steady-state sync is 80% of steady API and exceeds GPU kernel sum (16ms > 1.15 * 10ms)
     const coldSyncCsv = [
       'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
       '80.0,80000000,4,20000000,cudaMalloc',
@@ -599,7 +599,7 @@ try {
       '4.0,4000000,400,10000,cudaLaunchKernel',
       '',
       'Time (%),Total Time (ns),Instances,Avg (ns),Name',
-      '100.0,40000000,400,100000,heavy_kernel_f16'
+      '100.0,10000000,100,100000,heavy_kernel_f16'
     ].join('\n');
     const syncRes = parseNsysStatsCsv(coldSyncCsv);
     assert.equal(syncRes.verdict, 'GPU_SYNC_STALL');

@@ -316,10 +316,11 @@ export function parseCProfileJson(rawJsonOrObj) {
     throw new Error('Unrecognized cProfile JSON format (expected `schema: "mousetrap-cprofile/1"` and `entries`).');
   }
 
-  const isImportBootstrap = (file, func) => (
+  const isCoreImportBootstrap = (file, func) => (
     /^<frozen importlib/.test(file) ||
     /\/importlib\//.test(file) ||
     /^<frozen zipimport/.test(file) ||
+    /^<frozen abc/.test(file) ||
     func === '_find_and_load' ||
     func === '_find_and_load_unlocked' ||
     func === '_load_unlocked' ||
@@ -328,6 +329,11 @@ export function parseCProfileJson(rawJsonOrObj) {
     (func === '<module>' && /(?:^|\/)(?:site-packages|dist-packages|lib\/python\d|python\d+\/lib)(?:\/|$)/i.test(file)) ||
     /io\.open_code|marshal\.loads|_imp\.create_dynamic|_imp\.exec_dynamic|nt\.stat|posix\.stat|nt\.listdir|posix\.listdir/.test(func)
   );
+  const isImportHelperFrame = (file, func) => (
+    /^_?add_newdoc/i.test(func) ||
+    /(?:^|\/)(?:inspect|typing|pkgutil|sysconfig|site|abc|enum|dataclasses)\.py$/i.test(file) ||
+    (/(?:^|\/)(?:site-packages|dist-packages)\//i.test(file) && /(?:^|\/)_?(?:add_newdoc|typing|inspect|docstrings?)[^/]*\.py$/i.test(file))
+  );
 
   const rawEntries = data.entries.map(e => {
     const selfUs = Math.max(0, Number(e.selfUs || 0) || 0);
@@ -335,6 +341,7 @@ export function parseCProfileJson(rawJsonOrObj) {
     const file = normalizePyFilePath(e.file || '');
     const func = String(e.func || '<unknown>');
     const isNative = Boolean(e.isNative) || isNativeFrameFile(file, func) || file === '~';
+    const isCoreImport = isCoreImportBootstrap(file, func);
     return {
       file,
       basename: file && file !== '~' ? path.posix.basename(file) : '',
@@ -344,25 +351,46 @@ export function parseCProfileJson(rawJsonOrObj) {
       selfUs,
       cumUs,
       isNative,
-      isImport: isImportBootstrap(file, func)
+      isCoreImport,
+      isImport: isCoreImport
     };
   });
 
   const rawTotalSelfUs = rawEntries.reduce((s, e) => s + e.selfUs, 0);
+  const rawWallRef = Math.max(rawTotalSelfUs, Number(data.totalWallUs || 0) || 0);
+  const maxImportCumUs = rawEntries
+    .filter(e => e.isCoreImport && (/^<frozen importlib|\/importlib\//.test(e.file) || e.func === '_find_and_load' || e.func === '_find_and_load_unlocked' || e.func === 'exec_module'))
+    .reduce((m, e) => Math.max(m, e.cumUs), 0);
+  const maxImportCumPct = rawWallRef > 0 ? +((maxImportCumUs / rawWallRef) * 100).toFixed(1) : 0;
+
+  // When importlib inclusive time is non-trivial (>=25% of wall), transitive import-time helper frames
+  // (inspect, typing, _add_newdoc, etc.) belong to module import bootstrap rather than steady-state work.
+  if (maxImportCumPct >= 25) {
+    for (const e of rawEntries) {
+      if (!e.isImport && isImportHelperFrame(e.file, e.func)) {
+        e.isImport = true;
+      }
+    }
+  }
+
   const importSelfUs = rawEntries.filter(e => e.isImport).reduce((s, e) => s + e.selfUs, 0);
   const nonImportUs = Math.max(0, rawTotalSelfUs - importSelfUs);
-  const rawWallRef = Math.max(rawTotalSelfUs, Number(data.totalWallUs || 0) || 0);
   const importBootstrapSharePct = rawWallRef > 0 ? +((importSelfUs / rawWallRef) * 100).toFixed(1) : 0;
-  const importDiluted = importBootstrapSharePct > 50;
+  const hasNonImportEntries = rawEntries.some(e => !e.isImport && e.selfUs > 0);
+  const importDiluted = importBootstrapSharePct > 50 || (hasNonImportEntries && (importBootstrapSharePct >= 30 || maxImportCumPct >= 50));
   const entries = nonImportUs > 0 ? rawEntries.filter(e => !e.isImport) : rawEntries;
 
   let totalSelfUs = 0;
   let pythonSelfUs = 0;
   let nativeSelfUs = 0;
+  let maxMicroDispatchCalls = 0;
   for (const e of entries) {
     totalSelfUs += e.selfUs;
     if (e.isNative) nativeSelfUs += e.selfUs;
     else pythonSelfUs += e.selfUs;
+    if (e.calls >= 1000 && (e.selfUs / e.calls) < 20) {
+      if (e.calls > maxMicroDispatchCalls) maxMicroDispatchCalls = e.calls;
+    }
   }
 
   const denom = Math.max(1e-9, totalSelfUs || Number(data.totalWallUs || 0) || 1);
@@ -381,6 +409,8 @@ export function parseCProfileJson(rawJsonOrObj) {
           name: e.func,
           file: e.file,
           selfPct,
+          calls: e.calls,
+          avgUs: e.calls > 0 ? +(e.selfUs / e.calls).toFixed(2) : null,
           totalUs: +e.selfUs.toFixed(2)
         });
       }
@@ -530,7 +560,9 @@ export function parseCProfileJson(rawJsonOrObj) {
       threadsProfiled: Number(data.threadsProfiled || 1),
       sniffLayoutsEnabled: data.sniffLayoutsEnabled !== false,
       importBootstrapSharePct,
+      importBootstrapCumPct: maxImportCumPct,
       importDiluted,
+      maxMicroDispatchCalls,
       pythonPct: pythonShareOfCpuPct,
       nativePct: nativeShareOfCpuPct,
       pythonShareOfCpuPct,
