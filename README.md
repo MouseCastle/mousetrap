@@ -1,9 +1,8 @@
 # MouseTrap
 
-> Zero-dependency, cross-platform **mechanical bottleneck analysis engine** for engineers and AI coding agents (`CLI` + `MCP` + `--export-html`).  
-> Targets **C/C++, CUDA / PTX / Nsight (`ncu`/`nsys`), and Python (AST + declarative project LUT `mousetrap-lut/1` + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` + Op-Chain Fast-Route + Runtime Equivalence Gate)** through a unified IR (`mousetrap-ir/0.4`).
+**Find the bottleneck. Verify the improvement.**
 
-**MouseTrap** bridges the gap between raw compiler output and runtime measurements without installing heavyweight external profilers (VTune/Advisor/Tracy). It feeds compact, factual diagnosis directly to humans or coding agents so optimization stops guessing and targets the real bottleneck.
+MouseTrap is an evidence-driven CPU and GPU performance analysis engine for engineers and AI coding agents (`CLI` + `MCP` + `--export-html`). It combines compiler output, assembly, PTX, static analysis, and runtime profiling evidence across **C/C++, CUDA / PTX / Nsight (`ncu`/`nsys`), and Python** (AST + declarative project LUT `mousetrap-lut/1` + Kineto / `torch._dynamo` / Scalene / `py-spy` / stdlib `cProfile` + Op-Chain Fast-Route + Runtime Equivalence Gate) through a unified IR (`mousetrap-ir/0.4`) to investigate bottlenecks, identify optimization opportunities, and validate changes against caller-defined correctness and performance requirements.
 
 ---
 
@@ -193,8 +192,9 @@ MouseTrap's normalized IR (`mousetrap-ir/0.4`) decouples **language/toolchain/pr
 
 ## Related Projects
 
-- **[MousePeek](https://github.com/MouseCastle/mousepeek)** — Bounded 3-step code navigation, structural AST search, and symbol-diff CLI + MCP server for AI coding agents.
-- **[MousePad](https://github.com/MouseCastle/mousepad)** — SSOT document and diagram toolkit for coding agents.
+- **[MousePeek](https://github.com/MouseCastle/mousepeek)** — Lightweight code intelligence and Tree-sitter AST navigation (CLI + MCP) for exploring codebases, retrieving symbols, and verifying changes.
+- **[MouseLens](https://github.com/MouseCastle/mouselens)** — Inline CPU and GPU performance visualization (VS Code / Cursor + CLI) showing how C/C++, CUDA, and Python code maps to SIMD lanes, cache access, GPU warps, and profiler overlays.
+- **[MousePad](https://github.com/MouseCastle/mousepad)** — General-purpose knowledge authoring and interactive visualization toolkit for creating connected explanations, learning materials, SVG diagrams, and offline HTML simulations.
 
 ## License
 

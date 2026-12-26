@@ -20,7 +20,7 @@ try {
 export const TOOLS = [
   {
     name: 'mousetrap_analyze',
-    description: 'Analyze a C++ benchmark (.cpp), CUDA source (.cu), standalone PTX (.ptx), Nsight Compute/Systems CSV (.csv), or Python script/Kineto trace (.py/.json) and return compact mechanical bottleneck diagnosis.',
+    description: 'Diagnose CPU and GPU performance bottlenecks in C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Nsight Compute/Systems CSV (.csv), Python scripts/traces (.py/.json), or multi-file project directories. Use when investigating slow execution, high inference latency, low throughput, memory bandwidth limits, inefficient kernels, unexpected CPU/GPU data transfers, or synchronization stalls; correlates compiler output, assembly/PTX, Roofline analysis, and runtime profiling evidence into a compact Markdown diagnosis and agentPlan v2.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,7 +59,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_static_scan',
-    description: 'Static scan for C++ (.cpp), CUDA/PTX (.cu/.ptx), or Python (.py AST + Mechanical Trait LUT) returning vectorization remarks, root-cause lines, PTX occupancy, or Python static-heuristic candidates without executing.',
+    description: 'Run compile-only or static analysis on C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Python (.py AST + declarative project LUT), or project directories without executing the workload. Surfaces compiler vectorization remarks, root-cause lines, PTX register/occupancy facts, host-device sync/transfer anti-patterns, and Python static candidates (distinct from runtime-confirmed bottlenecks).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -78,7 +78,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_diff',
-    description: 'Compare two saved MouseTrap IR JSON reports (base vs head) to detect wall-time speedup, bottleneck shifts, and C5001 -> C5002 vectorization regressions.',
+    description: 'Compare two saved MouseTrap IR JSON snapshots (base vs head) to verify optimization results, measure wall-time speedup, detect bottleneck shifts or performance/vectorization regressions (including C5001 -> C5002 and silent fusion regressions), and check runtime semantic equivalence (SEMANTIC_DRIFT).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -90,7 +90,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_check',
-    description: 'Run Roofline & Host-Device Architecture Gate returning structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 1 = NO_USABLE_EVIDENCE/incomplete schema/safety block, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
+    description: 'Validate optimization candidates and architectural health against declared correctness and performance gates (Roofline, Host-Device defects, performance regressions, and runtime equivalence). Returns structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 1 = NO_USABLE_EVIDENCE/incomplete schema/safety block, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
     inputSchema: {
       type: 'object',
       properties: {

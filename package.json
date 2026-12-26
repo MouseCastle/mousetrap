@@ -1,7 +1,7 @@
 {
   "name": "mousetrap",
   "version": "0.9.3",
-  "description": "Zero-dependency cross-platform mechanical bottleneck, zero-touch runtime stride/coalescing, and agentic roofline-gated optimization engine (CLI + MCP + HTML report)",
+  "description": "Evidence-driven CPU and GPU performance analysis engine for C/C++, CUDA, and Python — diagnose bottlenecks using compiler output, assembly, PTX, Roofline analysis, and runtime profiling, and validate optimizations via CLI and MCP.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -21,22 +21,24 @@
     "mcp": "node src/cli.mjs mcp"
   },
   "keywords": [
-    "performance",
-    "bottleneck",
-    "roofline",
+    "performance-engineering",
+    "performance-analysis",
+    "performance-optimization",
+    "bottleneck-analysis",
+    "profiling",
+    "roofline-model",
     "simd",
-    "mcp",
-    "compiler",
-    "cpp",
     "cuda",
+    "gpu-optimization",
     "ptx",
-    "ncu",
-    "nsys",
-    "nvlink",
-    "tensor-core",
+    "assembly",
+    "nsight",
+    "pytorch",
+    "inference-optimization",
+    "cpp",
     "python",
-    "msvc",
-    "clang",
-    "gcc"
+    "static-analysis",
+    "mcp-server",
+    "agent-skills"
   ]
 }

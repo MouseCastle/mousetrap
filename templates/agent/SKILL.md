@@ -1,6 +1,7 @@
 ---
 name: mousetrap-workflow
-description: 3-Phase Roofline-Gated TDD optimization workflow using MouseTrap (CLI or MCP) for C++, CUDA, and Python performance engineering with semantic equivalence gating and deterministic stop conditions.
+description: >-
+  Diagnose CPU and GPU performance bottlenecks and validate optimizations in C/C++, CUDA, and Python workloads. Use when investigating slow execution, high latency, low throughput, memory bandwidth limitations, inefficient kernels, unexpected data transfers, synchronization overhead, or performance regressions. Correlate compiler output, assembly, PTX, Roofline analysis, Nsight, and Python profiling evidence. Verify runtime improvements and semantic equivalence against caller-defined requirements.
 ---
 
 # MouseTrap Roofline-Gated Optimization Workflow
