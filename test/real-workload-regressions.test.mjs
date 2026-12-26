@@ -1123,3 +1123,180 @@ test('1C-9 (DEF-A2-03/B3-04): cProfile import dilution catches site-packages/ins
   });
 });
 
+// =========================================================================
+// Prompt 1D: Final Surgical Polish (1 P2 + 2 P3)
+// =========================================================================
+
+test('1D-1 (DEF-B3-03 escaping param clone & cProfile copy-share inflation): AliasSafeMLP stays in safetyBlocks; cProfile copy share bounded by native copy frame', () => {
+  withTmpDir('mt-1d-alias-safe-', (tmp) => {
+    const srcPy = path.join(tmp, 'alias_safe_mlp.py');
+    fs.writeFileSync(srcPy, [
+      'import torch',
+      'import torch.nn as nn',
+      'import torch.nn.functional as F',
+      'class AliasSafeMLP(nn.Module):',
+      '    def forward(self, x):',
+      '        saved_mid = x.clone()',
+      '        h = F.relu(self.fc1(saved_mid))',
+      '        h = F.relu(self.fc2(h))',
+      '        out = self.fc3(h)',
+      '        return out, saved_mid',
+      ''
+    ].join('\n'), 'utf8');
+
+    const scanResult = scanPythonFile({ sourcePath: srcPy });
+    const loaded = loadLutRules({ lutPaths: [TPL_PYTORCH], sourcePath: srcPy });
+    const lutResult = matchPythonLut(scanResult, loaded);
+
+    // A. Static scan: saved_mid = x.clone() escapes & x is param -> DEFENSIVE_COPY_PROTECTED in safetyBlocks, not ACTION_REQUIRED
+    const staticDiag = diagnosePython({ sourcePath: srcPy, scanResult, lutResult });
+    const staticPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'alias_safe_mlp.py', ...staticDiag });
+    assert.ok(!staticDiag.priorities.some(p => p.ruleId === 'torch.clone_in_hot'),
+      `Escaping param clone must not be emitted as actionable copy removal: ${JSON.stringify(staticDiag.priorities)}`);
+    assert.ok(staticPlan.safetyBlocks.some(b => /:L6\b/.test(b.target) && /BLOCK_DEFENSIVE_COPY/.test(b.reason)),
+      `Expected L6 escaping param clone in safetyBlocks: ${JSON.stringify(staticPlan.safetyBlocks)}`);
+    assert.notEqual(staticPlan.status, 'ACTION_REQUIRED');
+
+    // B. cProfile fusion: forward=94.3% inclusive (linear 58.3%, relu 7.3%, TensorBase.clone 5.2%) -> still protected in safetyBlocks, never PY_PAGEABLE_OR_HIDDEN_COPY
+    const cprof = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: srcPy, line: 5, func: 'forward', calls: 10, selfUs: 12000, cumUs: 94300, isNative: false },
+        { file: '~', line: 0, func: "{built-in method torch._C._nn.linear}", calls: 30, selfUs: 58300, cumUs: 58300, isNative: true },
+        { file: '~', line: 0, func: "{built-in method torch.relu}", calls: 20, selfUs: 7300, cumUs: 7300, isNative: true },
+        { file: '~', line: 0, func: "{method 'TensorBase.clone'}", calls: 10, selfUs: 5200, cumUs: 5200, isNative: true },
+        { file: '/venv/site-packages/mod.py', line: 1, func: '__call__', calls: 30, selfUs: 17200, cumUs: 82300, isNative: false }
+      ]
+    });
+    const profDiag = diagnosePython({ sourcePath: srcPy, scanResult, lutResult, cpuProf: cprof });
+    const profPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'alias_safe_mlp.py', ...profDiag });
+    assert.ok(!profDiag.priorities.some(p => p.verdict === 'PY_PAGEABLE_OR_HIDDEN_COPY'),
+      `Escaping param clone under cProfile must not emit PY_PAGEABLE_OR_HIDDEN_COPY: ${JSON.stringify(profDiag.priorities)}`);
+    assert.ok(profPlan.safetyBlocks.some(b => /:L6\b/.test(b.target)));
+    assert.notEqual(profPlan.primaryTarget?.verdict, 'PY_PAGEABLE_OR_HIDDEN_COPY');
+    assert.equal(profPlan.primaryTarget?.verdict, 'PY_NATIVE_KERNEL_HANDOFF');
+
+    // C. Defense-in-depth: non-escaping local clone under cProfile must NOT inflate enclosing 94.3% share into confirmed copy bottleneck
+    const localPy = path.join(tmp, 'local_clone.py');
+    fs.writeFileSync(localPy, [
+      'import torch',
+      'import torch.nn as nn',
+      'class LocalClone(nn.Module):',
+      '    def forward(self, x):',
+      '        local_buf = x + 1.0',
+      '        tmp = local_buf.clone()',
+      '        return self.fc1(tmp)',
+      ''
+    ].join('\n'), 'utf8');
+    const lScan = scanPythonFile({ sourcePath: localPy });
+    const lLut = matchPythonLut(lScan, loadLutRules({ lutPaths: [TPL_PYTORCH], sourcePath: localPy }));
+    const lProfLowCopy = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: localPy, line: 4, func: 'forward', calls: 10, selfUs: 15000, cumUs: 94300, isNative: false },
+        { file: '~', line: 0, func: "{built-in method torch._C._nn.linear}", calls: 10, selfUs: 58000, cumUs: 58000, isNative: true },
+        { file: '~', line: 0, func: "{method 'TensorBase.clone'}", calls: 10, selfUs: 2500, cumUs: 2500, isNative: true },
+        { file: '/venv/site-packages/mod.py', line: 1, func: 'wrap', calls: 10, selfUs: 24500, cumUs: 79300, isNative: false }
+      ]
+    });
+    const lDiagLow = diagnosePython({ sourcePath: localPy, scanResult: lScan, lutResult: lLut, cpuProf: lProfLowCopy });
+    const lPlanLow = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'python', sourceFile: 'local_clone.py', ...lDiagLow });
+    assert.equal(lDiagLow.priorities[0].causeConfirmed, false,
+      `cProfile clone frame <5% (2.5%) must NOT confirm 94.3% copy bottleneck: ${JSON.stringify(lDiagLow.priorities[0])}`);
+    assert.equal(lPlanLow.status, 'VERIFY_CAUSE');
+
+    // When native clone frame IS >=5% (e.g. 12%), reported wallSharePct is bounded by native copy frame (12%), not enclosing 94.3%
+    const lProfMedCopy = parseCProfileJson({
+      schema: 'mousetrap-cprofile/1',
+      totalWallUs: 100000,
+      entries: [
+        { file: localPy, line: 4, func: 'forward', calls: 10, selfUs: 15000, cumUs: 94300, isNative: false },
+        { file: '~', line: 0, func: "{built-in method torch._C._nn.linear}", calls: 10, selfUs: 48000, cumUs: 48000, isNative: true },
+        { file: '~', line: 0, func: "{method 'TensorBase.clone'}", calls: 10, selfUs: 12000, cumUs: 12000, isNative: true },
+        { file: '/venv/site-packages/mod.py', line: 1, func: 'wrap', calls: 10, selfUs: 25000, cumUs: 79300, isNative: false }
+      ]
+    });
+    const lDiagMed = diagnosePython({ sourcePath: localPy, scanResult: lScan, lutResult: lLut, cpuProf: lProfMedCopy });
+    assert.equal(lDiagMed.priorities[0].verdict, 'PY_PAGEABLE_OR_HIDDEN_COPY');
+    assert.ok(lDiagMed.priorities[0].wallSharePct <= 12.1,
+      `Copy wallSharePct must be bounded by native clone frame (12%), not inflated to 94.3%; got ${lDiagMed.priorities[0].wallSharePct}`);
+  });
+});
+
+test('1D-2 (P3 A4_tiny_graph_once): NSYS graph workload with 0 kernel sum and tiny 50.72 us setup/teardown copies returns GPU_COMPUTE_ACTIVE', () => {
+  const tinyGraphNoKernCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '99.1,11390000,550,20709,20000,18000,30000,1000,cudaGraphLaunch_v10000',
+    '0.5,60000,1,60000,60000,60000,60000,0,cudaGraphInstantiateWithFlags_v11040',
+    '0.4,41030,1,41030,41030,41030,41030,0,cudaStreamSynchronize',
+    '',
+    'Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation',
+    '53.5,27140,1,27140,27140,27140,27140,0,[CUDA memcpy Host-to-Device]',
+    '46.5,23580,1,23580,23580,23580,23580,0,[CUDA memcpy Device-to-Host]'
+  ].join('\n');
+  const res = parseNsysStatsCsv(tinyGraphNoKernCsv);
+  assert.equal(res.verdict, 'GPU_COMPUTE_ACTIVE',
+    `tiny_graph_once with 50.72 us setup/teardown copies must return GPU_COMPUTE_ACTIVE, got ${res.verdict}`);
+
+  // Real multi-ms async transfer pipeline still returns GPU_VERIFY_OVERLAP
+  const realTransferCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Name',
+    '95.0,2000000,200,10000,cudaLaunchKernel',
+    '5.0,100000,20,5000,cudaMemcpyAsync',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Name',
+    '100.0,40000000,200,200000,gemm_f16',
+    '',
+    'Time (%),Total Time (ns),Count,Avg (ns),Operation',
+    '100.0,25000000,20,1250000,[CUDA memcpy Host-to-Device (Pinned)]'
+  ].join('\n');
+  const xferRes = parseNsysStatsCsv(realTransferCsv);
+  assert.equal(xferRes.verdict, 'GPU_VERIFY_OVERLAP');
+  assert.equal(xferRes.causeConfirmed, false);
+});
+
+test('1D-3 (P3 import-dilution clamp <=100% & consistent <import-bootstrap> inclusive % display)', () => {
+  // A. Outer frame cumUs includes stripped import bootstrap children -> hotLocations must clamp <= 100%
+  const prof = parseCProfileJson({
+    schema: 'mousetrap-cprofile/1',
+    totalWallUs: 10000000,
+    entries: [
+      { file: '<frozen importlib._bootstrap>', line: 1200, func: '_find_and_load', calls: 500, selfUs: 2220000, cumUs: 9760000, isNative: false },
+      { file: '/usr/lib/python3.12/inspect.py', line: 100, func: 'signature', calls: 1000, selfUs: 4000000, cumUs: 4100000, isNative: false },
+      { file: '/app/script.py', line: 1, func: '<module>', calls: 1, selfUs: 200000, cumUs: 9900000, isNative: false },
+      { file: '/app/script.py', line: 20, func: 'outer_main', calls: 1, selfUs: 300000, cumUs: 9700000, isNative: false },
+      { file: '/app/script.py', line: 35, func: 'worker', calls: 1, selfUs: 3280000, cumUs: 3280000, isNative: false }
+    ]
+  });
+  assert.equal(prof.summary.importDiluted, true);
+  assert.ok(prof.hotLocations.length > 0);
+  for (const loc of prof.hotLocations) {
+    assert.ok(loc.wallSharePct <= 100, `wallSharePct must be <= 100%, got ${loc.wallSharePct} on ${loc.func}`);
+    assert.ok(loc.inclusivePct <= 100, `inclusivePct must be <= 100%, got ${loc.inclusivePct} on ${loc.func}`);
+  }
+
+  // B. Fallback <import-bootstrap> priority reports inclusive % (97.6%), never contradictory "22.2% (>50%)"
+  const profOnlyImport = parseCProfileJson({
+    schema: 'mousetrap-cprofile/1',
+    totalWallUs: 10000000,
+    entries: [
+      { file: '<frozen importlib._bootstrap>', line: 1200, func: '_find_and_load', calls: 500, selfUs: 2220000, cumUs: 9760000, isNative: false },
+      { file: '~', line: 0, func: '{built-in method _imp.exec_dynamic}', calls: 20, selfUs: 7770000, cumUs: 7770000, isNative: true }
+    ]
+  });
+  // Simulate self-only 22.2% vs inclusive 97.6% fallback when no steady-state user priority survives
+  profOnlyImport.summary.importBootstrapSharePct = 22.2;
+  profOnlyImport.summary.importBootstrapCumPct = 97.6;
+  profOnlyImport.summary.importDiluted = true;
+  profOnlyImport.hotLocations = [];
+  const diag = diagnosePython({ sourcePath: '/app/tiny.py', cpuProf: profOnlyImport });
+  const bootPrio = diag.priorities.find(p => p.func === '<import-bootstrap>');
+  assert.ok(bootPrio, `Expected <import-bootstrap> fallback priority, got: ${JSON.stringify(diag.priorities)}`);
+  assert.equal(bootPrio.wallSharePct, 97.6, `Expected inclusive 97.6% on <import-bootstrap>, got ${bootPrio.wallSharePct}`);
+  assert.match(bootPrio.evidence, /97\.6%/);
+  assert.doesNotMatch(bootPrio.evidence, /22\.2%.*\(>50%\)/);
+});
+
+

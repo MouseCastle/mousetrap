@@ -3954,7 +3954,7 @@ try {
     }
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '0.8.2');
+    assert.equal(pkg.version, '0.9.0');
   });
 
   // 51. v0.8.1 Adversarial Audit Fixes + Zero-Probe Runtime Pointer-Stability Violation + Check Gate Exit 1
@@ -4102,14 +4102,14 @@ try {
     assert.equal(cliCheck.status, 1,
       `CLI mousetrap check --profile-cpu must exit 1 on RUNTIME_LOOP_SLOT_CLOBBER; got status=${cliCheck.status}, stdout=${cliCheck.stdout}`);
 
-    // CLI `--help` prints exact `v0.8.2`
+    // CLI `--help` prints exact `v0.9.0`
     const cliHelp = spawnSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), '--help'], {
       cwd: ROOT,
       encoding: 'utf8'
     });
     assert.equal(cliHelp.status, 0);
-    assert.ok(cliHelp.stdout.includes('MouseTrap v0.8.2'),
-      `CLI usage must print exact MouseTrap v0.8.2; got: ${cliHelp.stdout.split('\n')[0]}`);
+    assert.ok(cliHelp.stdout.includes('MouseTrap v0.9.0'),
+      `CLI usage must print exact MouseTrap v0.9.0; got: ${cliHelp.stdout.split('\n')[0]}`);
   });
 
   // 52. v0.8.2 Inline Read-Only Fix, Object-Attribute Pointer Rebind, and diffRuns SILENT_FUSION_REGRESSION

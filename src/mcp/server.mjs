@@ -11,7 +11,7 @@ import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
 export { runAnalysis, runDiffFiles, runCheck };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let SERVER_VERSION = '0.8.2';
+let SERVER_VERSION = '0.9.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
   if (pkg?.version) SERVER_VERSION = pkg.version;
@@ -90,7 +90,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_check',
-    description: 'Run Roofline & Host-Device Architecture Gate returning structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
+    description: 'Run Roofline & Host-Device Architecture Gate returning structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 1 = NO_USABLE_EVIDENCE/incomplete schema/safety block, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
     inputSchema: {
       type: 'object',
       properties: {

@@ -401,8 +401,11 @@ export function parseCProfileJson(rawJsonOrObj) {
   const topNativeFrames = [];
 
   for (const e of entries) {
-    const selfPct = +((e.selfUs / denom) * 100).toFixed(1);
-    const cumPct = +((e.cumUs / denom) * 100).toFixed(1);
+    const selfPct = Math.min(100, +((e.selfUs / denom) * 100).toFixed(1));
+    const adjCumUs = (importDiluted && e.func === '<module>')
+      ? Math.max(e.selfUs, e.cumUs - importSelfUs)
+      : e.cumUs;
+    const cumPct = Math.min(100, +((adjCumUs / denom) * 100).toFixed(1));
     if (e.isNative) {
       if (selfPct >= 1) {
         topNativeFrames.push({

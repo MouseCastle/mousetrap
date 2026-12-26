@@ -18,7 +18,7 @@ import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
-let CLI_VERSION = '0.8.2';
+let CLI_VERSION = '0.9.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
   if (pkg?.version) CLI_VERSION = pkg.version;
@@ -69,7 +69,7 @@ Usage:
     --json                 Print IR JSON to stdout instead of Markdown
 
   node cli.mjs check <file_or_dir> [analyze options] [--baseline <base.json>] [--max-arch-defects <N=0>] [--json]
-    Exits: 0 = pass | 2 = SEMANTIC_DRIFT or regression vs --baseline | 3 = high-severity arch defect exceeded
+    Exits: 0 = pass | 1 = NO_USABLE_EVIDENCE / incomplete schema / safety block | 2 = SEMANTIC_DRIFT or regression vs --baseline | 3 = high-severity arch defect exceeded
   node cli.mjs diff <base.json> <head.json> [--json]
   node cli.mjs init-lut [outPath] [--template minimal|pytorch|data-etl] [--force]
   node cli.mjs init-agent [targetDir] [--domain cpp-cuda|python|mixed] [--with-bench] [--force]

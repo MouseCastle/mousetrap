@@ -478,6 +478,20 @@ export function diagnosePython({
             }
           }
         }
+        // Case 3: Escaping copy of a caller parameter (returned, stored on self, appended) —
+        // removing it breaks caller-to-output aliasing isolation unless interprocedural non-aliasing/immutability is proven
+        if (!blockReason && targetVar) {
+          const tvInfo = varUses[targetVar];
+          if (tvInfo?.escaped) {
+            for (const iv of inputVars) {
+              const ivInfo = varUses[iv];
+              if (ivInfo?.isParam) {
+                blockReason = `Escaping defensive copy \`${targetVar} = ${c.callee}()\` at L${c.line} isolates caller parameter \`${iv}\` from aliasing with escaping output \`${targetVar}\`; removing it breaks aliasing isolation unless interprocedural non-aliasing/immutability is proven.`;
+                break;
+              }
+            }
+          }
+        }
 
         if (blockReason) {
           const baseName = sourcePath ? path.basename(sourcePath) : 'source.py';
@@ -973,6 +987,7 @@ export function diagnosePython({
       const cpuProfHasGpu = (cpuProf.hotLocations || []).some(l => (l.gpuPct || 0) > 0) ||
         (cpuProf.tensorLayouts || []).some(tl => /cuda|gpu|mps|xpu/i.test(String(tl.device || '')));
       const isContiguousLut = Boolean(lutFirst && /contiguous/i.test(`${lutFirst.ruleId || ''} ${lutFirst.callee || ''}`));
+      let effectiveWallSharePct = loc.wallSharePct;
 
       if (nonContigLayout) {
         verdict = 'PY_RUNTIME_NON_CONTIGUOUS_VIEW';
@@ -1020,6 +1035,27 @@ export function diagnosePython({
         nextProbe = 'Run `--kineto` or `scalene --json` to confirm whether `.contiguous()` triggers actual memory copies or is a zero-copy no-op on already-contiguous inputs.';
         evidence = `${cpuProf.profiler} matched \`${lutFirst.ruleId}\`, but neither non-contiguous layout nor significant copy traffic was observed; refusing false PY_PAGEABLE_OR_HIDDEN_COPY.`;
         action = `Verify actual copy cost before refactoring — ${nextProbe}`;
+      } else if (lutFirst && cpuProf.profiler === 'cprofile' && lutFirst.trait === 'HIDDEN_COPY_LAYOUT' && (loc.copyMbS || 0) < 50) {
+        const calleeLeaf = String(lutFirst.callee || '').split('.').pop();
+        const copyTokenRe = calleeLeaf && /^(?:clone|copy|copy_|contiguous|deepcopy|ascontiguousarray|tensor|array)$/i.test(calleeLeaf)
+          ? new RegExp(`(?:^|[^a-z0-9_])${calleeLeaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:$|[^a-z0-9_])`, 'i')
+          : /clone|copy_|contiguous/i;
+        const matchedCopyFrames = (cpuProf.topNativeFrames || []).filter(nf => copyTokenRe.test(nf.name || ''));
+        const copySelfPct = matchedCopyFrames.length > 0
+          ? +matchedCopyFrames.reduce((s, nf) => s + Number(nf.selfPct || 0), 0).toFixed(1)
+          : null;
+        if (copySelfPct != null && copySelfPct >= HOT_SHARE_THRESHOLD_PCT) {
+          verdict = 'PY_PAGEABLE_OR_HIDDEN_COPY';
+          effectiveWallSharePct = Math.min(loc.wallSharePct, copySelfPct);
+          evidence = `${cpuProf.profiler} matched LUT \`${lutFirst.ruleId}\` (\`${lutFirst.callee}\`) with native copy frame \`${matchedCopyFrames[0].name}\` at ${copySelfPct}% CPU share (bounded from enclosing ${loc.wallSharePct}% frame).`;
+          action = lutFirst.fixPattern;
+        } else {
+          verdict = 'PY_HOT_FUNCTION';
+          causeConfirmed = false;
+          nextProbe = 'Run `--kineto` or `scalene --json` (line-level copy traffic) to measure actual copy/clone share before refactoring.';
+          evidence = `${cpuProf.profiler} matched \`${lutFirst.ruleId}\` inside \`${loc.func}\` (${loc.wallSharePct}% inclusive), but native copy frame share is ${copySelfPct != null ? `${copySelfPct}% (<${HOT_SHARE_THRESHOLD_PCT}%)` : 'unobserved'}; refusing to attribute full enclosing frame share to copy overhead.`;
+          action = `Do NOT assume copy overhead dominates enclosing frame — ${nextProbe}`;
+        }
       } else if (lutFirst) {
         verdict = traitToVerdict(lutFirst.trait);
         causeConfirmed = verdict !== 'PY_HOT_FUNCTION';
@@ -1053,7 +1089,7 @@ export function diagnosePython({
         line: reportLine,
         func: loc.func,
         ...(matchedFn ? { qualname: matchedFn.qualname } : {}),
-        wallSharePct: loc.wallSharePct,
+        wallSharePct: effectiveWallSharePct,
         ...(loc.selfPct != null ? { selfPct: loc.selfPct } : {}),
         pythonPct: loc.pythonPct,
         nativePct: loc.nativePct,
@@ -1410,6 +1446,10 @@ export function diagnosePython({
   // DEF-A2-03 / DEF-B3-04: If import bootstrap diluted >50% of profiled wall time and no confirmed
   // steady-state hotspot survived, mark cause unresolved (VERIFY_CAUSE) instead of PY_NON_CRITICAL_COLD/STATIC_CLEAN.
   if (cpuProf?.summary?.importDiluted && priorities.length === 0) {
+    const impPct = Math.max(
+      Number(cpuProf.summary.importBootstrapSharePct || 0),
+      Number(cpuProf.summary.importBootstrapCumPct || 0)
+    );
     const nextProbe = 'Re-run benchmark with warmup iterations (or isolate imports outside `cprofile_capture`) so steady-state workload dominates >50% of profiled wall time.';
     priorities.push({
       verdict: 'PY_HOT_FUNCTION',
@@ -1420,9 +1460,9 @@ export function diagnosePython({
       file: sourcePath,
       line: 0,
       func: '<import-bootstrap>',
-      wallSharePct: cpuProf.summary.importBootstrapSharePct,
+      wallSharePct: impPct,
       nextProbe,
-      evidence: `Import/module bootstrap consumed ${cpuProf.summary.importBootstrapSharePct}% of profiled wall time (>50%), diluting steady-state hot-path attribution.`,
+      evidence: `Import/module bootstrap consumed ${impPct}% of profiled wall time (self ${cpuProf.summary.importBootstrapSharePct}% / inclusive ${cpuProf.summary.importBootstrapCumPct ?? cpuProf.summary.importBootstrapSharePct}%), diluting steady-state hot-path attribution.`,
       action: nextProbe
     });
   }

@@ -214,7 +214,9 @@ export function parseNsysStatsCsv(csvText) {
   if (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 15) {
     findings.push(`Synchronous cudaMemcpy API spent ${syncMemcpyApiUs} us (${syncMemcpyShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncMemcpyShareOfSteadyApiPct}% steady-state` : ''}); switch to pinned host memory + cudaMemcpyAsync.`);
   }
-  if (transferShareOfGpuPct >= 20) {
+  const significantCrossTransfer = transferShareOfGpuPct >= 20 && hostCrossTransferUs >= 500 &&
+    !(totalGpuKernelUs === 0 && launchApiUs > 0 && hostCrossTransferUs < steadyApiUs * 0.1);
+  if (significantCrossTransfer) {
     findings.push(`Cross-bus GPU transfer sum is ${transferShareOfGpuPct}% of GPU work sum (H2D ${h2dUs} us / D2H ${d2hUs} us / P2P ${p2pUs} us; on-device D2D ${d2dUs} us); summary CSV cannot prove whether transfers overlapped with compute streams.`);
   }
 
@@ -243,7 +245,7 @@ export function parseNsysStatsCsv(csvText) {
     verdict = hasGpuWorkSection ? 'COMM_EXPOSED_BOUND' : 'GPU_VERIFY_OVERLAP';
     causeConfirmed = hasGpuWorkSection;
     action = 'Convert synchronous cudaMemcpy to pinned host memory + cudaMemcpyAsync on a dedicated non-blocking stream.';
-  } else if (transferShareOfGpuPct >= 20) {
+  } else if (significantCrossTransfer) {
     verdict = 'GPU_VERIFY_OVERLAP';
     causeConfirmed = false;
     action = 'Cross-bus transfer sum is >=20% of GPU work sum, but summary CSV cannot distinguish overlapped async transfers from serialized copies; inspect `nsys stats --report cuda_gpu_trace` to verify overlap before refactoring.';

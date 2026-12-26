@@ -105,13 +105,17 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `effect`: `"alloc_copy" | "view" | "inplace" | "sync"`
 - `domainTransition`: `"host->device" | "device->host" | "copy" | "view" | "inplace" | "sync"`
 - `channelRole`: `"send" | "recv"` — marks async/thread channel boundaries (`queue.put`/`get`, `asyncio.Queue`, `executor.submit`, internal MQ) to trace **Cross-Boundary Producer -> Channel -> Consumer** chains (`CHAIN_CROSS_BOUNDARY_PINGPONG`, `CHAIN_CROSS_BOUNDARY_COPY`) and automatically block unsafe in-place mutation on shared channel buffers (`BLOCK_SHARED_BOUNDARY_ESCAPE`).
+- **Context Enforcement & Provenance (`v0.9`)**:
+  - Op-Chain tagging enforces the same site-level context predicates (`minLoopDepth`, `maxLoopDepth`, `inMethodNames`, `inBranch`, `inAsyncFunc`, `hotContext`) as standalone LUT matching so top-level cold calls (`loopDepth=0`) do not emit false chains.
+  - Rules loaded from explicit `--lut <file.json>` flags are tagged with `provenance: "local-pinned"` across static, `cProfile`, and Kineto findings to distinguish project-pinned rules from built-in/profiler facts.
+  - Standalone defensive, live-out snapshot, and escaping caller-parameter copies (`.clone()` / `.copy()`) are automatically protected as `DEFENSIVE_COPY_PROTECTED` (`staticSafety: "BLOCK_DEFENSIVE_COPY"`) in `agentPlan.safetyBlocks` instead of recommending unsafe removal.
 
 ---
 
 ## Recommended Baseline Workflow
 
 1. **Measure first (no LUT edits required)**: Run `--profile-cpu` (merges main + `threading.Thread` / `ThreadPoolExecutor` worker threads automatically), `--kineto`, `--scalene`, `--pyspy`, or `mousetrap_probe.py` (`with` and `async with` stage scopes).
-2. **Add project rules & domain/effect/channel tags**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` to enable single-function and cross-channel **Op-Chain Fast-Route** detection plus **Static In-place Safety Pre-Check** (`BLOCK_SHARED_BOUNDARY_ESCAPE`, `BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
+2. **Add project rules & domain/effect/channel tags**: Put project/SDK-specific hot-path patterns in `.mousetrap.lut.json` to enable single-function and cross-channel **Op-Chain Fast-Route** detection plus **Static In-place Safety Pre-Check** (`BLOCK_SHARED_BOUNDARY_ESCAPE`, `BLOCK_SIDE_EFFECT`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_DEFENSIVE_COPY`, `WARN_PARAM_ALIAS`, `PASS_LOCAL_ONLY`).
 3. **Gate every fast-route / in-place / async rewrite with Runtime Equivalence + `mousetrap diff`**:
    ```python
    import mousetrap_probe as mt
