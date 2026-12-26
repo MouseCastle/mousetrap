@@ -2,6 +2,8 @@
 
 **Find the bottleneck. Verify the improvement.**
 
+English | [한국어](./README.ko.md)
+
 MouseTrap helps engineers and AI agents investigate CPU and GPU bottlenecks in C/C++, CUDA, and Python.
 
 It brings compiler diagnostics, generated code, and runtime measurements into one report. Use the CLI or MCP to inspect the evidence, then verify a proposed change against your workload’s correctness and performance requirements.
@@ -10,13 +12,16 @@ It brings compiler diagnostics, generated code, and runtime measurements into on
 
 ## A Real Diagnosis in One Run
 
-What changes in the diagnosis when a workload drops a stage?
+The two runs in [this example](./examples/pipeline_bench.cpp) perform different work. The first includes a running sum and a separate pass over an array of structures. The second runs only a scale-and-bias loop.
 
-[This example](./examples/pipeline_bench.cpp) runs two different workloads. The first computes a running sum that affects the output, then reads one field from each structure in a second pass. The second runs only a scale-and-bias loop.
+In the recorded Clang 18 run on x86-64, the first workload took 457.06 µs per iteration. Its two stages accounted for roughly half the time each.
 
-The timings below illustrate how the diagnosis changes with the workload. The two runs compute different results, so their time ratio cannot tell us how much vectorization alone helped.
+The second workload took 62.83 µs. The 7.27× time ratio includes both a change in computation and the removal of a stage. It cannot isolate the effect of vectorization.
 
-Selected results from Clang 18 on x86-64:
+The report also flags `CACHE_RESIDENT_WORKING_SET` because the 1.5 MB working set fits inside a 16 MB L2/LLC cache—so any conclusion about memory bandwidth still requires re-checking at production input sizes.
+
+<details>
+<summary>Selected results from Clang 18 on x86-64 (examples/pipeline_bench.cpp)</summary>
 
 ```text
 ## Run: `Blind_Before_ReductionAndAoS`
@@ -39,17 +44,19 @@ Action Priority:
 - Scale Warning: CACHE_RESIDENT_WORKING_SET (1.5 MB fits inside 16 MB L2/LLC; re-verify at production dimensions).
 ```
 
-The first run spent about half its time in each stage. The compiler also reported a vectorization limitation in the running sum.
+</details>
 
-The second run took 62.83 µs per iteration, compared with 457.06 µs for the first. The 7.27× ratio includes both the change in computation and the removal of an entire stage.
+### Comparing two implementations of the same work
 
-To measure the effect of vectorization, compare implementations that perform the same work, verify their outputs against the same contract, and time them under matching conditions. Repeat at production input sizes before drawing conclusions about memory bandwidth.
+For an A/B comparison where both implementations compute the exact same result (`dst[i] = src[i] * gain[i] + 0.5f` on a row-major 2D array), see [`examples/equivalent_traversal.cpp`](./examples/equivalent_traversal.cpp) and [`docs/equivalent-workload.md`](./docs/equivalent-workload.md).
+
+Across 10 alternating trials (`ab` / `ba`) on Clang 18 (x86-64 Xeon, L3 45 MiB), `verify_equivalence` passed with `maxAbsDiff = 0` (`rtol = 0, atol = 0`, input immutability checked; single-element drift injection exited `2` with `SEMANTIC_DRIFT`). Column-major vs. row-major median per-run wall time was `420.33 µs` vs. `72.06 µs` (`5.81×` median ratio at `1.53 MiB`, cache-resident) and `388.92 ms` vs. `8.89 ms` (`44.28×` median ratio at `96.16 MiB`). Generated assembly showed Clang emitted a `cols == 1` runtime guard on the column-major path, so both memory locality and active SIMD execution changed together and cannot be reduced to a single cause without hardware counters.
 
 ---
 
 ## Quick Start
 
-Requires **Node.js 18+** (zero npm dependencies). Live C++/CUDA compilation uses whatever supported compiler is installed (`clang++`, `g++`, `cl.exe`, or `nvcc`).
+Requires **Node.js 18+** with zero npm dependencies. Live C++/CUDA compilation uses an installed compiler (`clang++`, `g++`, `cl.exe`, or `nvcc`); external profiler analysis uses exported reports (`ncu`, `nsys`, Kineto, Scalene, `py-spy`) or Python 3 `cProfile`.
 
 ### 1. Run your first analysis
 
@@ -62,6 +69,9 @@ node src/cli.mjs analyze examples/pipeline_bench.cpp \
   --out build/ir.json \
   --export-html build/report.html
 
+# Compare two equivalent 2D traversal implementations with verify_equivalence()
+node src/cli.mjs analyze examples/equivalent_traversal.cpp
+
 # Compile-only static audit (no execution required; reports STATIC_CLEAN until profiled)
 node src/cli.mjs analyze examples/pipeline_bench.cpp --static
 ```
@@ -69,14 +79,15 @@ node src/cli.mjs analyze examples/pipeline_bench.cpp --static
 ### 2. Inspect CUDA / PTX, Nsight, Python, or CMake builds
 
 ```bash
-# CUDA kernel or standalone PTX
+# CUDA kernel or standalone PTX (requires nvcc for .cu, or a .ptx file)
 node src/cli.mjs analyze examples/kernels_cuda.cu --arch sm_86 --block-dim 256
 
-# Nsight Compute / Systems CSV fusion
+# Nsight Compute / Systems CSV fusion (requires exported CSV files)
 node src/cli.mjs analyze ncu_export.csv --ncu-source-csv ncu_source.csv --export-html build/ncu.html
 node src/cli.mjs analyze nsys_stats.csv --export-html build/nsys.html
 
-# Python with zero-dependency cProfile + optional project LUT (see docs/LUT_GUIDE.md)
+# Python: static AST + LUT scan (Python 3 only), or --profile-cpu (requires script's own deps, e.g. numpy)
+node src/cli.mjs analyze examples/python_pipeline_bench.py --static --lut templates/lut/pytorch.lut.json
 node src/cli.mjs analyze examples/python_pipeline_bench.py --profile-cpu --lut templates/lut/pytorch.lut.json
 
 # Gate an optimization candidate against a saved baseline (exit 2 on regression or SEMANTIC_DRIFT)
@@ -90,22 +101,37 @@ node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/bas
 npm test
 ```
 
-Runs all 96 tests across core engine, evidence pipeline, and real-workload regression suites (`52 + 8 + 36`).
+Runs 96 tests across core engine, evidence pipeline, and real-workload regression suites (`52 + 8 + 36`).
 
 ---
 
 ## Evidence Boundaries: What Each Layer Can Prove
 
-MouseTrap separates **static facts**, **runtime measurements**, **inferred candidates**, and **unverified hypotheses** instead of claiming guaranteed bottleneck identification from a single layer:
+MouseTrap separates **static facts**, **runtime measurements**, **inferred candidates**, and **unverified hypotheses** instead of claiming guaranteed bottleneck identification from a single layer.
 
-| Layer | What It Establishes | What Still Requires Another Layer |
-| :--- | :--- | :--- |
-| **Static C++ / CUDA / PTX** (`--static`, `nvcc`, `.ptx`) | Compiler vectorization remarks and blocking lines, `ptxas` registers/spills/static smem, 4-factor arch occupancy, conservative PTX stride provenance, host-device sync/allocation anti-patterns | Actual wall-time share, dynamic smem size (unless passed), real coalescing sectors/req, L1/L2 hit rates, warp stalls |
-| **Nsight Compute (`ncu`)** | SM/Tensor/DRAM throughput %, L1/L2 hit %, global load sectors/req, shared-memory bank conflicts, achieved occupancy, warp stall reasons, `--page source` line attribution | Host launch gaps, cross-stream sync barriers, CUDA Graph rebuilds, PCIe/NVLink overlap |
-| **Nsight Systems (`nsys`)** | Host CUDA API launch/sync/transfer breakdown (cold `cudaMalloc` and lazy-load spikes separated; CUDA Graph replay guarded; `GPU_VERIFY_OVERLAP` emitted instead of assuming sync stalls when overlap is unverified) | Stream timeline intervals (`cuda_gpu_trace`) to prove actual compute-transfer overlap; per-kernel microarchitectural stalls (`ncu`) |
-| **Python Static & LUT** (`.py --static`, `--lut`) | Library-agnostic AST + strictly validated declarative JSON LUT (`mousetrap-lut/1`) + static in-place safety blocks (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`). Static-only hits always keep `causeConfirmed: false` (`VERIFY_CAUSE`) | Actual wall-time share (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`) |
-| **Python + Profilers** | Profiler-confirmed hot lines (`>= 5%` wall), `< 5%` cold suppression, PEP 669 native attribution, import-bootstrap dilution exclusion, zero-touch tensor stride sniffing, Kineto sync/copy correlation | Native kernel microarchitecture (`ncu` / PTX) after handoff |
-| **Runtime Equivalence Gate** (`mousetrap_probe.h` / `.py` + `diff`) | Input immutability, output schema/shape/dtype/device contract, `rtol`/`atol`/`topk` numerical parity, downstream parity, repeat-run race checks (`SEMANTIC_DRIFT` → exit `2`) | Guarantees apply **only** to the declared contract and the test inputs supplied by the caller |
+- **Static C++ / CUDA / PTX (`--static`, `nvcc`, `.ptx`)**  
+  *What it establishes:* Compiler vectorization remarks and blocking lines, `ptxas` registers/spills/static smem, 4-factor arch occupancy, conservative PTX stride provenance, and host-device sync/allocation anti-patterns.  
+  *Additional evidence needed:* Actual wall-time share, dynamic smem size (unless passed), real coalescing sectors/request, L1/L2 hit rates, and warp stalls.
+
+- **Nsight Compute (`ncu`)**  
+  *What it establishes:* SM/Tensor/DRAM throughput %, L1/L2 hit %, global load sectors/request, shared-memory bank conflicts, achieved occupancy, top warp stall reasons, and `--page source` line attribution.  
+  *Additional evidence needed:* Host launch gaps, cross-stream sync barriers, CUDA Graph rebuilds, and PCIe/NVLink overlap.
+
+- **Nsight Systems (`nsys`)**  
+  *What it establishes:* Host CUDA API launch, sync, and transfer breakdown (cold `cudaMalloc` and lazy-load spikes separated; CUDA Graph replay guarded; emits `GPU_VERIFY_OVERLAP` instead of assuming sync stalls when overlap is unverified).  
+  *Additional evidence needed:* Stream timeline intervals (`cuda_gpu_trace`) to prove actual compute-transfer overlap, and per-kernel microarchitectural stalls (`ncu`).
+
+- **Python Static & LUT (`.py --static`, `--lut`)**  
+  *What it establishes:* Library-agnostic AST findings, strictly validated declarative JSON LUT matches (`mousetrap-lut/1`), and static in-place safety blocks (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`). Static-only hits always keep `causeConfirmed: false` (`VERIFY_CAUSE`).  
+  *Additional evidence needed:* Actual wall-time share (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`).
+
+- **Python + Profilers**  
+  *What it establishes:* Profiler-confirmed hot lines (`>= 5%` wall), `< 5%` cold suppression, PEP 669 native attribution, import-bootstrap dilution exclusion, zero-touch tensor stride sniffing, and Kineto sync/copy correlation.  
+  *Additional evidence needed:* Native kernel microarchitecture (`ncu` / PTX) after handoff.
+
+- **Runtime Equivalence Gate (`mousetrap_probe.h` / `.py` + `diff` / `check`)**  
+  *What it establishes:* Input immutability, output schema/shape/dtype/device contract, `rtol`/`atol`/`topk` numerical parity, downstream parity, and repeat-run race checks (`SEMANTIC_DRIFT` → exit `2`).  
+  *Additional evidence needed:* Guarantees apply **only** to the declared contract and the test inputs supplied by the caller.
 
 MouseTrap also distinguishes **latency vs. throughput**, **async launch submission vs. proven compute-transfer overlap**, and **memory allocation vs. data copy** (including protecting intentional frame-retention snapshots from false redundant-copy warnings). Whether a workload meets your latency, throughput, or cost target is always decided by the caller.
 
@@ -130,12 +156,10 @@ node src/cli.mjs mcp
 }
 ```
 
-| Tool | Purpose |
-| :--- | :--- |
-| `mousetrap_analyze` | Diagnose CPU/GPU bottlenecks from C++, CUDA/PTX, Nsight CSV, Python/profiler traces, or multi-file projects; returns Markdown + `agentPlan` v2 |
-| `mousetrap_static_scan` | Compile-only or static C++/CUDA/PTX/Python audit without executing the workload |
-| `mousetrap_diff` | Compare two IR snapshots for speedup, bottleneck shifts, vectorization/fusion regressions, and `SEMANTIC_DRIFT` |
-| `mousetrap_check` | Gate a candidate against Roofline, host-device defects, regressions, and equivalence contracts (`exit 0/1/2/3`) |
+- **`mousetrap_analyze`** — Diagnose CPU and GPU bottlenecks from C++, CUDA/PTX, Nsight CSV, Python/profiler traces, or multi-file projects, returning Markdown and `agentPlan` v2.
+- **`mousetrap_static_scan`** — Run a compile-only or static C++/CUDA/PTX/Python audit without executing the workload.
+- **`mousetrap_diff`** — Compare two IR snapshots for time ratios, bottleneck shifts, vectorization/fusion regressions, and `SEMANTIC_DRIFT`.
+- **`mousetrap_check`** — Gate a candidate against Roofline, host-device defects, regressions, and equivalence contracts (`exit 0/1/2/3`).
 
 To scaffold the bundled Agent Skill (`.agents/skills/mousetrap-workflow/SKILL.md`) into a target project:
 
@@ -147,6 +171,7 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 
 ## Further Reading
 
+- [**Equivalent-Workload Case Study (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) — Exact comparison contract, Clang 18 assembly analysis, negative drift control, and 20 alternating trial measurements.
 - [**Analysis Reference, Toolchains & Probe Guide (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) — Full cross-platform toolchain matrix, Nsight/PTX/Python hardening details, `agentPlan` v2 status taxonomy, `mousetrap_probe.h` instrumentation snippet, extended CLI recipes, and planned roadmap.
 - [**Declarative Python LUT Guide (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) — Writing and validating project-local `.mousetrap.lut.json` files (`mousetrap-lut/1`).
 - [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Detailed release notes (`v0.9.3` and earlier).
