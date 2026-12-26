@@ -2942,10 +2942,20 @@ try {
     assert.equal(b2.status, 0);
     const res2 = runAnalysis({ sourcePath: unprobedDir2, binPath: exe2, autoProfile: true, buildDir: path.join(TMP_BUILD, 'unprobed_plan_b') });
     assert.equal(res2.report.mode, 'binary-unprobed');
-    assert.equal(res2.report.agentPlan.status, 'VERIFY_CAUSE',
-      `autoProfile perf fallback must keep unprofiled CPU stride risk as VERIFY_CAUSE (not masked by VERIFY_SCHEMA, not kernel ACTION_REQUIRED); got: ${JSON.stringify(res2.report.agentPlan)}`);
+    assert.notEqual(res2.report.agentPlan.status, 'VERIFY_SCHEMA',
+      `autoProfile perf fallback must NOT mask static/affine primaryTarget with VERIFY_SCHEMA; got: ${JSON.stringify(res2.report.agentPlan)}`);
     assert.equal(res2.report.agentPlan.primaryTarget.kind, 'runtime-stage');
-    assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'RUNTIME_STRIDE_DEPENDENT');
+    assert.ok((res2.report.affineStrideFindings || []).some(f => f.verdict === 'RUNTIME_STRIDE_DEPENDENT'));
+    const hasBlockedC5002 = (res2.report.functions || []).some(f => !f.vectorized && f.vecRemark?.code === 'C5002');
+    if (hasBlockedC5002) {
+      // MSVC /Qvec-report:2 explicitly emits C5002:502 (non-unit induction step) on `i += step`
+      assert.equal(res2.report.agentPlan.status, 'ACTION_REQUIRED');
+      assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'SIMD_BLOCKED');
+    } else {
+      // Without compiler C5002 remark, unprofiled CPU stride risk stays VERIFY_CAUSE (never kernel ACTION_REQUIRED)
+      assert.equal(res2.report.agentPlan.status, 'VERIFY_CAUSE');
+      assert.equal(res2.report.agentPlan.primaryTarget.verdict, 'RUNTIME_STRIDE_DEPENDENT');
+    }
   });
 
   // 40. v0.6.0 Runtime Launch Geometry & Wave Quantization Cliff Detector (Kineto & NCU)

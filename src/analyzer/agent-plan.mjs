@@ -412,7 +412,7 @@ function selectPrimaryTarget(report) {
     if (affineHit) {
       return {
         kind: 'kernel',
-        target: `${affineHit.file ? affineHit.file.split('/').pop() : report.sourceFile}:L${affineHit.line} (${affineHit.func})`,
+        target: `${affineHit.file ? affineHit.file.split(/[\\/]/).pop() : report.sourceFile}:L${affineHit.line} (${affineHit.func})`,
         file: affineHit.file || report.sourceFile || null,
         line: affineHit.line || null,
         verdict: affineHit.verdict,
@@ -448,7 +448,7 @@ function selectPrimaryTarget(report) {
     if (cpuAffineHit) {
       return {
         kind: 'runtime-stage',
-        target: `${cpuAffineHit.file ? cpuAffineHit.file.split('/').pop() : report.sourceFile}:L${cpuAffineHit.line} (${cpuAffineHit.func})`,
+        target: `${cpuAffineHit.file ? cpuAffineHit.file.split(/[\\/]/).pop() : report.sourceFile}:L${cpuAffineHit.line} (${cpuAffineHit.func})`,
         file: cpuAffineHit.file || report.sourceFile || null,
         line: cpuAffineHit.line || null,
         verdict: cpuAffineHit.verdict,

@@ -27,7 +27,7 @@ import { classifyStage } from '../src/analyzer/roofline.mjs';
 import { buildAgentPlan, evaluateCheckGate } from '../src/analyzer/agent-plan.mjs';
 import { parseCProfileJson, parseScaleneJson } from '../src/adapters/python/cpu-prof.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
-import { scanPythonFile } from '../src/adapters/python/ast-scan.mjs';
+import { scanPythonFile, resolvePythonInterpreter } from '../src/adapters/python/ast-scan.mjs';
 import { loadLutRules, matchPythonLut } from '../src/adapters/python/lut.mjs';
 import { analyzeOpChains } from '../src/analyzer/python-chain.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
@@ -457,7 +457,9 @@ test('DEF-A2-01: PEP 669 attributes non-builtin C callable (functools.partial / 
       ''
     ].join('\n'), 'utf8');
 
-    const pyRes = spawnSync('python3', [script], { encoding: 'utf8' });
+    const py = resolvePythonInterpreter();
+    assert.ok(py, 'Expected a Python 3 interpreter to be available');
+    const pyRes = spawnSync(py.bin, [...py.prefixArgs, script], { encoding: 'utf8' });
     assert.equal(pyRes.status, 0, `Python workload failed:\n${pyRes.stderr}`);
     const profRaw = JSON.parse(fs.readFileSync(outJson, 'utf8'));
     const prof = parseCProfileJson(profRaw);
