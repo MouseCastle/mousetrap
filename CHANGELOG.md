@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.2 (2026-12-26)
+
+- **Live `ncu 2024.3.2` `--page source --print-source cuda,sass` Support (`src/adapters/native/ncu.mjs`)**:
+  - Recognized `"File Path"` and `"Function Name"` metadata preamble rows ahead of source-page tables, disambiguated duplicate `"Source"` columns (preferring the CUDA `"Source"` column adjacent to `"Line No"` over SASS `"Source"`), excluded `"L2 Theoretical Sectors Global Ideal"` from total-sector summing, and handled both CUDA-aggregated and SASS-subrow metric layouts cleanly without double-counting.
+  - Preserved strict schema classification: SASS-only `"Address","Source"` (no `"Line No"`) stays `"invalid"`, and metric-less `"Line No","Source"` stays `"partial"`.
+- **Standalone Invalid `--ncu-source-csv` Status Escalation (`src/analyzer/agent-plan.mjs`)**:
+  - Escalated `agentPlan.status` to `VERIFY_SCHEMA` (and `mousetrap check` to exit code `1`) when `--ncu-source-csv` is explicitly provided without a valid `--ncu-csv` and reports `sourceSchemaHealth === "invalid"`, preventing invalid profiler inputs from masquerading as `STATIC_CLEAN`.
+
 ## v0.9.1 (2026-12-26)
 
 - **Strict LUT `match` Key Validation (`src/adapters/python/lut.mjs`)**:

@@ -1518,5 +1518,108 @@ test('v0.9.1-3: PTX mul.wide.s32 + cvta.to.global propagates stride with unprove
   assert.equal(analyzePtxRuntimeStride(ptxNonUniMul), null, 'mul.wide.s32 by non-uniform register must conservatively invalidate linear stride');
 });
 
+test('v0.9.2-1: ncu 2024.3.2 --page source --print-source cuda,sass (File Path + Function Name + duplicate Source + L2 Excessive) parses cleanly; SASS-only invalid & metric-less partial', () => {
+  // Real ncu 2024.3.2 cuda,sass fixture covering:
+  //   - K1:L8 with metrics on CUDA row + SASS child sub-row (must NOT double count; must NOT add Ideal into total sectors)
+  //   - K2:L7 with blank metrics on CUDA row + metrics on SASS child sub-row
+  const ncu2024CudaSassCsv = [
+    '"File Path","/workspace/kernels/stride_bench.cu"',
+    '"Function Name","k1_strided(const float*, float*, int, int)"',
+    '"Line No","Source","Address","Source","Instructions Executed","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Ideal","L2 Theoretical Sectors Global Excessive"',
+    '"7","int idx = blockIdx.x * blockDim.x + threadIdx.x;","","","1048576","","",""',
+    '"8","out[idx] = in[idx * stride];","","","2097152","4718592","1048576","3670016"',
+    '"","","0x00000120","LDG.E.SYS R2, [R2.64]","1048576","4718592","1048576","3670016"',
+    '"File Path","/workspace/kernels/transpose_bench.cu"',
+    '"Function Name","k2_transpose_naive(const float*, float*, int)"',
+    '"Line No","Source","Address","Source","Instructions Executed","L2 Theoretical Sectors Global Excessive"',
+    '"7","out[x * N + y] = in[y * N + x];","","","1048576",""',
+    '"","","0x00000240","STG.E.SYS [R4.64], R3","1048576","2097152"'
+  ].join('\n');
 
+  assert.equal(isNcuSourceCsv(ncu2024CudaSassCsv), true, 'isNcuSourceCsv must detect File Path + Function Name + cuda,sass header');
+  const parsed = parseNcuSourceCsv(ncu2024CudaSassCsv);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.sourceSchemaHealth, 'ok');
+  assert.equal(parsed.uncoalescedLines.length, 2);
 
+  const k1Line = parsed.uncoalescedLines.find(l => l.basename === 'stride_bench.cu' && l.line === 8);
+  assert.ok(k1Line, `Expected K1:L8 in uncoalescedLines: ${JSON.stringify(parsed.uncoalescedLines)}`);
+  assert.equal(k1Line.kernelName, 'k1_strided(const float*, float*, int, int)');
+  assert.equal(k1Line.code, 'out[idx] = in[idx * stride];', 'Must prefer CUDA Source column over duplicate SASS Source column');
+  assert.equal(k1Line.sectors, 4718592, 'Must NOT inflate total sectors with Ideal column or SASS child row');
+  assert.equal(k1Line.excessiveSectors, 3670016);
+  assert.equal(k1Line.excessivePct, 77.8);
+
+  const k2Line = parsed.uncoalescedLines.find(l => l.basename === 'transpose_bench.cu' && l.line === 7);
+  assert.ok(k2Line, `Expected K2:L7 in uncoalescedLines: ${JSON.stringify(parsed.uncoalescedLines)}`);
+  assert.equal(k2Line.kernelName, 'k2_transpose_naive(const float*, float*, int)');
+  assert.equal(k2Line.code, 'out[x * N + y] = in[y * N + x];');
+  assert.equal(k2Line.excessiveSectors, 2097152);
+
+  // SASS-only ("Address","Source" with no "Line No") must stay "invalid"
+  const sassOnlyCsv = [
+    '"File Path","/workspace/kernels/stride_bench.cu"',
+    '"Function Name","k1_strided(const float*, float*, int, int)"',
+    '"Address","Source","L2 Theoretical Sectors Global Excessive"',
+    '"0x00000120","LDG.E.SYS R2, [R2.64]","3670016"'
+  ].join('\n');
+  const sassRes = parseNcuSourceCsv(sassOnlyCsv);
+  assert.equal(sassRes.ok, false);
+  assert.equal(sassRes.sourceSchemaHealth, 'invalid');
+
+  // Metric-less ("Line No","Source" without sector metrics) must stay "partial"
+  const metricLessWithPath = [
+    '"File Path","/workspace/kernels/clean.cu"',
+    '"Line No","Source"',
+    '"1","__global__ void clean(float* a) {}"'
+  ].join('\n');
+  const partialRes1 = parseNcuSourceCsv(metricLessWithPath);
+  assert.equal(partialRes1.ok, true);
+  assert.equal(partialRes1.sourceSchemaHealth, 'partial');
+
+  const metricLessBare = [
+    '"Line No","Source"',
+    '"1","__global__ void clean(float* a) {}"'
+  ].join('\n');
+  const partialRes2 = parseNcuSourceCsv(metricLessBare);
+  assert.equal(partialRes2.ok, true);
+  assert.equal(partialRes2.sourceSchemaHealth, 'partial');
+});
+
+test('v0.9.2-2: standalone invalid --ncu-source-csv escalates agentPlan.status to VERIFY_SCHEMA and fails check gate (exit 1)', () => {
+  withTmpDir('mt-092-src-escalate-', (tmp) => {
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const errCsv = path.join(tmp, 'bad_source.csv');
+    fs.writeFileSync(errCsv, '==ERROR== ERR_NVGPUCTRPERM - Permission denied for GPU performance counters.\n', 'utf8');
+
+    const ptxPath = path.join(tmp, 'clean.ptx');
+    fs.writeFileSync(ptxPath, [
+      '.version 8.0',
+      '.target sm_89',
+      '.address_size 64',
+      '.visible .entry clean_copy(.param .u64 a) {',
+      '  .reg .f32 %f<2>;',
+      '  .reg .b64 %rd<2>;',
+      '  ld.param.u64 %rd1, [a];',
+      '  ld.global.f32 %f1, [%rd1];',
+      '  ret;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    // Standalone invalid --ncu-source-csv on clean PTX must NEVER claim STATIC_CLEAN -> VERIFY_SCHEMA
+    const analyzeRes = spawnSync(process.execPath, [cliPath, 'analyze', ptxPath, '--ncu-source-csv', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(analyzeRes.status, 0, analyzeRes.stderr);
+    const ir = JSON.parse(analyzeRes.stdout);
+    assert.equal(ir.sourceSchemaHealth, 'invalid');
+    assert.equal(ir.agentPlan.status, 'VERIFY_SCHEMA',
+      `Standalone invalid --ncu-source-csv must escalate to VERIFY_SCHEMA (never STATIC_CLEAN); got ${JSON.stringify(ir.agentPlan)}`);
+
+    // `mousetrap check` on standalone invalid --ncu-source-csv must exit 1
+    const checkRes = spawnSync(process.execPath, [cliPath, 'check', ptxPath, '--ncu-source-csv', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(checkRes.status, 1, `mousetrap check must exit 1 on standalone invalid --ncu-source-csv; got ${checkRes.status}`);
+    const chk = JSON.parse(checkRes.stdout);
+    assert.equal(chk.pass, false);
+    assert.equal(chk.agentPlan.status, 'VERIFY_SCHEMA');
+  });
+});

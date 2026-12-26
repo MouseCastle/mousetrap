@@ -152,8 +152,13 @@ const METRIC_MAP = [
 const NCU_META_COL_RE = /^(?:id|process id|process name|host name|kernel name|context|stream|block size|grid size|device|cc|section name|rule name|rule type|rule description|estimated speedup type|estimated speedup|metric name|metric unit|metric value)$/i;
 
 function isNcuSourceFileMetaRow(r) {
-  return Array.isArray(r) && r.length >= 2 && /^(?:file name|source file)$/i.test(r[0]) && Boolean(r[1]) &&
+  return Array.isArray(r) && r.length >= 2 && /^(?:file name|file path|source file)$/i.test(r[0]) && Boolean(r[1]) &&
     !r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c));
+}
+
+function isNcuSourcePreambleMetaRow(r) {
+  return Array.isArray(r) && r.length >= 2 && /^(?:function name|kernel name)$/i.test(r[0]) &&
+    !r.some(c => /^metric name$/i.test(c)) && Boolean(r[1]);
 }
 
 function isNcuSourceTableHeaderRow(r) {
@@ -161,7 +166,7 @@ function isNcuSourceTableHeaderRow(r) {
     Array.isArray(r) &&
     r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c)) &&
     (
-      r.some(c => /^(?:source file|file name|file)$/i.test(c)) ||
+      r.some(c => /^(?:source file|file name|file path|file)$/i.test(c)) ||
       r.some(c => /^(?:source|code|instruction|address|sass|source line text)$/i.test(c)) ||
       r.some(c => /sector/i.test(c))
     )
@@ -171,7 +176,7 @@ function isNcuSourceTableHeaderRow(r) {
 function isNcuSourceHeaderRow(r) {
   return isNcuSourceFileMetaRow(r) || (
     Array.isArray(r) &&
-    r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+    r.some(c => /^(?:source file|file name|file path|file)$/i.test(c)) &&
     r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c))
   );
 }
@@ -892,13 +897,19 @@ export function isNcuSourceCsv(csvText) {
   for (let i = 0; i < rows.length; i++) {
     const r = rows[i];
     if (
-      r.some(c => /^(?:source file|file name|file)$/i.test(c)) &&
+      r.some(c => /^(?:source file|file name|file path|file)$/i.test(c)) &&
       r.some(c => /^(?:line|line no|source line|line number|#)$/i.test(c))
     ) {
       return true;
     }
-    if (isNcuSourceFileMetaRow(r) && i + 1 < rows.length && isNcuSourceTableHeaderRow(rows[i + 1])) {
-      return true;
+    if (isNcuSourceFileMetaRow(r) || isNcuSourcePreambleMetaRow(r)) {
+      for (let j = i + 1; j < Math.min(rows.length, i + 6); j++) {
+        const next = rows[j];
+        if (!next || next.every(c => !c) || (next[0] && /^==PROF==/i.test(next[0]))) continue;
+        if (isNcuSourceFileMetaRow(next) || isNcuSourcePreambleMetaRow(next)) continue;
+        if (isNcuSourceTableHeaderRow(next)) return true;
+        break;
+      }
     }
   }
   return false;
@@ -907,36 +918,64 @@ export function isNcuSourceCsv(csvText) {
 /**
  * Parse `ncu --csv --page source` exports containing per-line global load/store sectors
  * and excessive L2 global sectors, returning top uncoalesced `(file, line)` hotspots.
- * Supports both legacy single-header CSVs and NCU 2025.2 two-row block format:
- *   Row 1: `"File Name","/path/to/kernel.cu"`
- *   Row 2: `"Line No","Source","L2 Theoretical Sectors Global",...`
+ * Supports legacy single-header CSVs, NCU 2025.2 two-row block format (`"File Name"`),
+ * and NCU 2024.3.2 `--print-source cuda,sass` multi-row preamble format:
+ *   Row 1: `"File Path","/path/to/kernel.cu"`
+ *   Row 2: `"Function Name","kernel_sig(...)"`
+ *   Row 3: `"Line No","Source","Address","Source",...,"L2 Theoretical Sectors Global Excessive",...`
  */
 export function parseNcuSourceCsv(csvText) {
   const rows = parseCsvRows(csvText);
 
   const parseBlockHeader = (hdr) => {
     const colIdx = (re) => hdr.findIndex(c => re.test(c));
-    const fileCol = colIdx(/^(?:source file|file name|file)$/i);
+    const fileCol = colIdx(/^(?:source file|file name|file path|file)$/i);
     const lineCol = colIdx(/^(?:source line|line number|line no|line|#)$/i);
-    const codeCol = colIdx(/^(?:source|code|instruction|source line text)$/i);
-    const kernelCol = colIdx(/^kernel name$/i);
-    const sectorCols = [];
+    const addressCol = colIdx(/^address$/i);
+    // When `--print-source cuda,sass` emits duplicate "Source" columns
+    // (`"Line No","Source","Address","Source",...`), prefer the CUDA Source column
+    // adjacent to `"Line No"` (or preceding `"Address"`).
+    let codeCol = -1;
+    if (lineCol >= 0 && lineCol + 1 < hdr.length && /^(?:source|code|source line text)$/i.test(hdr[lineCol + 1])) {
+      codeCol = lineCol + 1;
+    } else {
+      for (let c = 0; c < hdr.length; c++) {
+        if (/^(?:source|code|instruction|source line text)$/i.test(hdr[c])) {
+          if (addressCol >= 0 && c > addressCol && codeCol >= 0) continue;
+          codeCol = c;
+          if (addressCol < 0 || c < addressCol) break;
+        }
+      }
+    }
+    const kernelCol = colIdx(/^(?:kernel name|function name)$/i);
+    const l2GlobalTotalCols = [];
+    const otherSectorCols = [];
+    const idealCols = [];
     const excessiveCols = [];
     for (let c = 0; c < hdr.length; c++) {
       const h = hdr[c];
-      if (/excessive/i.test(h) && /sector/i.test(h)) {
+      if (!/sector/i.test(h)) continue;
+      if (/excessive/i.test(h)) {
         excessiveCols.push(c);
-      } else if (/sector/i.test(h) && /(?:global|l2|l1tex|load|store)/i.test(h)) {
-        sectorCols.push(c);
+      } else if (/ideal/i.test(h)) {
+        idealCols.push(c);
+      } else if (/^l2 theoretical sectors global$/i.test(h) || /^memory_l2_theoretical_sectors_global$/i.test(h)) {
+        l2GlobalTotalCols.push(c);
+      } else if (/(?:global|l2|l1tex|load|store)/i.test(h) && !/\blocal\b/i.test(h)) {
+        otherSectorCols.push(c);
       }
     }
-    return { fileCol, lineCol, codeCol, kernelCol, sectorCols, excessiveCols };
+    const sectorCols = l2GlobalTotalCols.length > 0 ? l2GlobalTotalCols : otherSectorCols;
+    return { fileCol, lineCol, addressCol, codeCol, kernelCol, sectorCols, idealCols, excessiveCols };
   };
 
   let curFile = null;
   let curKernel = null;
   let curSpec = null;
   let curUnits = [];
+  let curLineNo = null;
+  let curLineCode = '';
+  let curLineHasDirectMetrics = false;
   let foundAnyHeader = false;
   const matchedFields = ['sourceFile', 'line'];
   const agg = new Map(); // `${kernelName}::${file}:${line}` -> stats
@@ -945,30 +984,40 @@ export function parseNcuSourceCsv(csvText) {
     const r = rows[i];
     if (r[0] && /^==PROF==/i.test(r[0])) continue;
 
-    // Optional kernel metadata row before a source block
-    if (r.length >= 2 && /^kernel name$/i.test(r[0]) && !r.some(c => /^metric name$/i.test(c)) && r[1]) {
+    // Optional kernel/function metadata row before a source block
+    if (isNcuSourcePreambleMetaRow(r)) {
       curKernel = String(r[1]).trim();
+      curLineNo = null;
+      curLineCode = '';
+      curLineHasDirectMetrics = false;
       continue;
     }
 
-    // Two-row block metadata: `"File Name","/path/to/file.cu"`
+    // Block file metadata: `"File Name","/path/to/file.cu"` or `"File Path","/path/to/file.cu"`
     if (isNcuSourceFileMetaRow(r)) {
       curFile = String(r[1] || '').replace(/\\/g, '/').trim();
       curUnits = [];
+      curLineNo = null;
+      curLineCode = '';
+      curLineHasDirectMetrics = false;
       continue;
     }
 
-    // Table header row (either legacy single-row with File+Line, or two-row block header with Line No + Source/sectors)
+    // Table header row (legacy single-row with File+Line, two-row/multi-row block header, or bare "Line No","Source")
     if (isNcuSourceTableHeaderRow(r)) {
       const spec = parseBlockHeader(r);
-      if (spec.lineCol >= 0 && (spec.fileCol >= 0 || curFile)) {
+      const isExplicitLineSourceHdr = spec.lineCol >= 0 && spec.codeCol >= 0 && /^(?:line no|source line|line number)$/i.test(r[spec.lineCol]);
+      if (spec.lineCol >= 0 && (spec.fileCol >= 0 || curFile || isExplicitLineSourceHdr)) {
         curSpec = spec;
         curUnits = [];
+        curLineNo = null;
+        curLineCode = '';
+        curLineHasDirectMetrics = false;
         foundAnyHeader = true;
         if (spec.excessiveCols.length > 0 && !matchedFields.includes('excessiveSectors')) {
           matchedFields.push('excessiveSectors');
         }
-        if (spec.sectorCols.length > 0 && !matchedFields.includes('sectors')) {
+        if ((spec.sectorCols.length > 0 || spec.idealCols.length > 0) && !matchedFields.includes('sectors')) {
           matchedFields.push('sectors');
         }
         // Check optional units row immediately after header
@@ -985,8 +1034,11 @@ export function parseNcuSourceCsv(csvText) {
     const rawFile = curSpec.fileCol >= 0
       ? String(r[curSpec.fileCol] || '').replace(/\\/g, '/').trim()
       : (curFile || '');
-    const lineNo = parseInt(r[curSpec.lineCol], 10);
-    if (!rawFile || !Number.isFinite(lineNo) || lineNo <= 0) continue;
+    const parsedLineNo = parseInt(r[curSpec.lineCol], 10);
+    const hasExplicitLine = Number.isFinite(parsedLineNo) && parsedLineNo > 0;
+    const isSassChildRow = !hasExplicitLine && curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim()) && curLineNo != null;
+
+    if (!rawFile || (!hasExplicitLine && !isSassChildRow)) continue;
 
     let sectors = 0;
     for (const c of curSpec.sectorCols) {
@@ -998,8 +1050,31 @@ export function parseNcuSourceCsv(csvText) {
       const v = toNum(r[c]);
       if (v != null) excessiveSectors += scaleCountFromSiUnit(v, curUnits[c] || '');
     }
+    if (curSpec.sectorCols.length === 0 && curSpec.idealCols.length > 0) {
+      let idealSectors = 0;
+      for (const c of curSpec.idealCols) {
+        const v = toNum(r[c]);
+        if (v != null) idealSectors += scaleCountFromSiUnit(v, curUnits[c] || '');
+      }
+      if (idealSectors > 0 || excessiveSectors > 0) sectors = idealSectors + excessiveSectors;
+    }
+
+    const hasAddress = curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim());
+    const rowCode = curSpec.codeCol >= 0 ? String(r[curSpec.codeCol] || '').trim() : '';
+    if (hasExplicitLine) {
+      curLineNo = parsedLineNo;
+      curLineCode = rowCode;
+      // Only treat the CUDA row as a pre-aggregated parent when it carries no SASS Address on the same row.
+      curLineHasDirectMetrics = !hasAddress && (sectors > 0 || excessiveSectors > 0);
+    } else if (curLineHasDirectMetrics) {
+      // CUDA source row already carried aggregated metrics; skip SASS child rows to avoid double counting
+      continue;
+    }
+
     if (sectors <= 0 && excessiveSectors <= 0) continue;
 
+    const lineNo = hasExplicitLine ? parsedLineNo : curLineNo;
+    const effectiveCode = hasExplicitLine ? rowCode : curLineCode;
     const kName = curSpec.kernelCol >= 0 ? (r[curSpec.kernelCol] || curKernel || null) : (curKernel || null);
     const key = `${kName || ''}::${rawFile}:${lineNo}`;
     let rec = agg.get(key);
@@ -1011,20 +1086,20 @@ export function parseNcuSourceCsv(csvText) {
         kernelName: kName,
         sectors: 0,
         excessiveSectors: 0,
-        code: curSpec.codeCol >= 0 ? String(r[curSpec.codeCol] || '').trim() : ''
+        code: effectiveCode
       };
       agg.set(key, rec);
     }
     rec.sectors += sectors;
     rec.excessiveSectors += excessiveSectors;
-    if (!rec.code && curSpec.codeCol >= 0 && r[curSpec.codeCol]) rec.code = String(r[curSpec.codeCol]).trim();
+    if (!rec.code && effectiveCode) rec.code = effectiveCode;
   }
 
   if (!foundAnyHeader) {
     const errorSnippet = detectNcuErrorPreamble(csvText);
     const diagnostic = errorSnippet
       ? `Nsight Compute --ncu-source-csv reported an error instead of source-page metrics: ${errorSnippet}`
-      : 'Unrecognized or malformed Nsight Compute --ncu-source-csv (expected "Source File"/"File Name" and "Line"/"Line No"/"Source Line" columns).';
+      : 'Unrecognized or malformed Nsight Compute --ncu-source-csv (expected "Source File"/"File Name"/"File Path" and "Line"/"Line No"/"Source Line" columns).';
     return {
       ok: false,
       profiler: 'ncu-source',

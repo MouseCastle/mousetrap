@@ -582,6 +582,23 @@ export function buildAgentPlan(report) {
     };
   }
 
+  // 2b. Standalone invalid --ncu-source-csv (no valid --ncu-csv override) must never masquerade as STATIC_CLEAN
+  const hasValidNcuSummary =
+    (report?.mode === 'ncu' && report?.schemaHealth?.status === 'ok') ||
+    (report?.ncu?.schemaHealth?.status === 'ok');
+  if (srcHealth === 'invalid' && !hasValidNcuSummary) {
+    return {
+      ...baseFields,
+      status: 'VERIFY_SCHEMA',
+      stopReason: null,
+      primaryTarget: null,
+      verificationSteps: [
+        ...planNotes,
+        'Re-capture Nsight Compute source metrics (`ncu --csv --page source --print-source cuda,sass`) before trusting static or per-line coalescing results.'
+      ]
+    };
+  }
+
   // 3. Empty or unpopulated report with zero usable evidence
   if (!hasUsableEvidence(report)) {
     return {
@@ -742,10 +759,17 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
   // Check 1A: Missing/invalid profiler schema, incompatible measurements, or empty/unusable evidence -> exit 1
   const incompatibleRun = runs.find(r => r?.measurementValid === false);
   const noUsableEvidence = agentPlan.status === 'NO_USABLE_EVIDENCE';
-  if ((report?.schemaHealth && report.schemaHealth.status !== 'ok') || incompatibleRun || noUsableEvidence) {
+  const invalidStandaloneSourceSchema = agentPlan.status === 'VERIFY_SCHEMA' &&
+    (report?.sourceSchemaHealth === 'invalid' || report?.ncu?.sourceSchemaHealth === 'invalid');
+  if ((report?.schemaHealth && report.schemaHealth.status !== 'ok') || invalidStandaloneSourceSchema || incompatibleRun || noUsableEvidence) {
     if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
       reasons.push(
         `INCOMPLETE_EVIDENCE: profiler \`${report.schemaHealth.profiler || 'unknown'}\` reported schemaHealth=${report.schemaHealth.status} (missing: ${(report.schemaHealth.missingCoreFields || []).join(', ') || 'core metrics'}).`
+      );
+    }
+    if (invalidStandaloneSourceSchema && !(report?.schemaHealth && report.schemaHealth.status !== 'ok')) {
+      reasons.push(
+        'INCOMPLETE_EVIDENCE: profiler `ncu-source` reported sourceSchemaHealth=invalid (standalone --ncu-source-csv failed schema validation).'
       );
     }
     if (incompatibleRun) {
