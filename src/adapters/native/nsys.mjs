@@ -64,11 +64,15 @@ function parseTableSection(sec) {
   const totCol = idxOf(/^total time/i);
   const cntCol = idxOf(/^(?:num calls|instances|count)$/i);
   const avgCol = idxOf(/^avg/i);
+  const medCol = idxOf(/^med/i);
+  const maxCol = idxOf(/^max/i);
   const nameCol = idxOf(/^(?:name|operation)$/i);
   if (totCol < 0 || nameCol < 0) return [];
 
   const totHdr = hdr[totCol];
   const avgHdr = avgCol >= 0 ? hdr[avgCol] : totHdr;
+  const medHdr = medCol >= 0 ? hdr[medCol] : totHdr;
+  const maxHdr = maxCol >= 0 ? hdr[maxCol] : totHdr;
   return sec.data.map(r => {
     const name = r[nameCol] || '';
     const totalUs = +headerUnitToUs(totHdr, toNum(r[totCol]) || 0).toFixed(2);
@@ -76,8 +80,12 @@ function parseTableSection(sec) {
     const avgUs = avgCol >= 0
       ? +headerUnitToUs(avgHdr, toNum(r[avgCol]) || 0).toFixed(2)
       : (count > 0 ? +(totalUs / count).toFixed(2) : 0);
+    const medRaw = medCol >= 0 ? toNum(r[medCol]) : null;
+    const maxRaw = maxCol >= 0 ? toNum(r[maxCol]) : null;
+    const medUs = medRaw != null ? +headerUnitToUs(medHdr, medRaw).toFixed(2) : null;
+    const maxUs = maxRaw != null ? +headerUnitToUs(maxHdr, maxRaw).toFixed(2) : null;
     const timePct = toNum(pctCol >= 0 ? r[pctCol] : null);
-    return { name, totalUs, count, avgUs, timePct };
+    return { name, totalUs, count, avgUs, medUs, maxUs, timePct };
   }).filter(x => x.name);
 }
 
@@ -103,9 +111,25 @@ export function parseNsysStatsCsv(csvText) {
   const syncApiUs = +syncRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const syncCallCount = syncRows.reduce((a, x) => a + x.count, 0);
 
-  const launchApiUs = +apiRows
-    .filter(x => /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?|cudaGraphLaunch|cuGraphLaunch)(?:_v\d+)?\b/i.test(x.name))
-    .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const eagerLaunchRows = apiRows.filter(x => /(?:cudaLaunchKernel(?:ExC?)?|cuLaunchKernel(?:Ex)?)(?:_v\d+)?\b/i.test(x.name));
+  const graphLaunchRows = apiRows.filter(x => /(?:cudaGraphLaunch|cuGraphLaunch)(?:_v\d+)?\b/i.test(x.name));
+  const eagerLaunchUs = +eagerLaunchRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const eagerLaunchCount = eagerLaunchRows.reduce((a, x) => a + x.count, 0);
+  const graphLaunchUs = +graphLaunchRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const graphLaunchCount = graphLaunchRows.reduce((a, x) => a + x.count, 0);
+  const launchApiUs = +(eagerLaunchUs + graphLaunchUs).toFixed(2);
+
+  // Detect extreme cold lazy-load launch tail (e.g. CUDA 12 lazy module loading on first kernel calls:
+  // Avg >= 10x Med with multi-ms Max) and separate excess cold init from steady-state launch cost.
+  let coldLaunchInitUs = 0;
+  for (const r of eagerLaunchRows) {
+    if (r.medUs != null && r.medUs > 0 && r.avgUs >= r.medUs * 10 && (r.maxUs == null || r.maxUs >= 5000)) {
+      coldLaunchInitUs += Math.max(0, r.totalUs - r.count * r.medUs * 3);
+    }
+  }
+  coldLaunchInitUs = +coldLaunchInitUs.toFixed(2);
+  const steadyLaunchApiUs = +Math.max(0, launchApiUs - coldLaunchInitUs).toFixed(2);
+
   const graphRebuildRows = apiRows.filter(x => /(?:cudaGraphInstantiate(?:WithFlags|WithParams)?|cudaGraphExecUpdate|cuGraphInstantiate(?:WithFlags|WithParams)?|cuGraphExecUpdate)(?:_v\d+)?\b/i.test(x.name));
   const graphRebuildUs = +graphRebuildRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const graphRebuildCount = graphRebuildRows.reduce((a, x) => a + x.count, 0);
@@ -114,7 +138,7 @@ export function parseNsysStatsCsv(csvText) {
     .filter(x => /^cudaMemcpy(?:2D|3D|Peer)?(?:_v\d+)?$/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
 
-  // Separate one-time setup allocations (low call count / context init) from recurring per-frame alloc/free churn
+  // Separate one-time setup allocations (low call count / context init / cold lazy-load launch tail) from recurring per-frame churn
   const ONE_TIME_ALLOC_CALL_LIMIT = 16;
   const allocRows = apiRows.filter(x => /^cuda(?:Malloc|Free|HostAlloc|MallocAsync|FreeAsync)|^cu(?:MemAlloc|MemFree|CtxCreate|LibraryLoad)/i.test(x.name));
   const oneTimeAllocRows = allocRows.filter(x =>
@@ -123,7 +147,8 @@ export function parseNsysStatsCsv(csvText) {
   const recurringAllocRows = allocRows.filter(x =>
     !/^cu(?:CtxCreate|LibraryLoad)/i.test(x.name) && x.count > ONE_TIME_ALLOC_CALL_LIMIT
   );
-  const allocInitUs = +oneTimeAllocRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const rawAllocInitUs = +oneTimeAllocRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
+  const allocInitUs = +(rawAllocInitUs + coldLaunchInitUs).toFixed(2);
   const recurringAllocUs = +recurringAllocRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const recurringAllocCalls = recurringAllocRows.reduce((a, x) => a + x.count, 0);
   const steadyApiUs = +Math.max(0, totalApiUs - allocInitUs).toFixed(2);
@@ -154,15 +179,19 @@ export function parseNsysStatsCsv(csvText) {
 
   const allocInitSharePct = totalApiUs > 0 ? +((allocInitUs / totalApiUs) * 100).toFixed(1) : 0;
   const syncShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncApiUs / steadyApiUs) * 100).toFixed(1) : syncShareOfApiPct;
-  const launchShareOfSteadyApiPct = steadyApiUs > 0 ? +((launchApiUs / steadyApiUs) * 100).toFixed(1) : launchShareOfApiPct;
+  const launchShareOfSteadyApiPct = steadyApiUs > 0
+    ? +((steadyLaunchApiUs / steadyApiUs) * 100).toFixed(1)
+    : (coldLaunchInitUs > 0 ? 0 : launchShareOfApiPct);
   const graphRebuildShareOfSteadyApiPct = steadyApiUs > 0 ? +((graphRebuildUs / steadyApiUs) * 100).toFixed(1) : graphRebuildSharePct;
   const syncMemcpyShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncMemcpyApiUs / steadyApiUs) * 100).toFixed(1) : syncMemcpyShareOfApiPct;
 
-  // Use steady-state API shares (excluding one-time cudaMalloc/ctx init) in both findings and verdict
-  // when steady-state API time is non-trivial relative to GPU kernel time (or in API-only traces).
+  // Use steady-state API shares (excluding one-time cudaMalloc/ctx init & cold lazy-load launch tail)
+  // in both findings and verdict when steady-state API time is non-trivial relative to GPU kernel time.
   const steadySignificant = steadyApiUs > 0 && (totalGpuKernelUs === 0 || steadyApiUs >= totalGpuKernelUs * 0.05);
   const effSyncSharePct = steadySignificant ? Math.max(syncShareOfApiPct, syncShareOfSteadyApiPct) : syncShareOfApiPct;
-  const effLaunchSharePct = steadySignificant ? Math.max(launchShareOfApiPct, launchShareOfSteadyApiPct) : launchShareOfApiPct;
+  const effLaunchSharePct = coldLaunchInitUs > 0
+    ? launchShareOfSteadyApiPct
+    : (steadySignificant ? Math.max(launchShareOfApiPct, launchShareOfSteadyApiPct) : launchShareOfApiPct);
   const effGraphRebuildSharePct = steadySignificant ? Math.max(graphRebuildSharePct, graphRebuildShareOfSteadyApiPct) : graphRebuildSharePct;
   const effSyncMemcpySharePct = steadySignificant ? Math.max(syncMemcpyShareOfApiPct, syncMemcpyShareOfSteadyApiPct) : syncMemcpyShareOfApiPct;
 
@@ -179,6 +208,9 @@ export function parseNsysStatsCsv(csvText) {
   const findings = [];
   if (allocInitSharePct >= 50 && allocInitUs > totalGpuKernelUs * 2) {
     findings.push(`Cold context/allocation init dominates raw API time: one-time cudaMalloc/Free/init took ${allocInitUs} us (${allocInitSharePct}% of API time); steady-state API (excl. one-time init) is ${steadyApiUs} us (sync ${syncShareOfSteadyApiPct}%, launch ${launchShareOfSteadyApiPct}%).`);
+  }
+  if (coldLaunchInitUs > 0) {
+    findings.push(`Separated cold lazy-load cudaLaunchKernel skew (${coldLaunchInitUs} us, Avg >> Med) from steady-state launch/graph replay (${steadyLaunchApiUs} us across ${eagerLaunchCount} eager / ${graphLaunchCount} graph launch calls).`);
   }
   if (recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
@@ -200,22 +232,27 @@ export function parseNsysStatsCsv(csvText) {
     }
   }
   const hasRepeatedGraphRebuild = graphRebuildCount >= 2 && graphRebuildUs > 0 &&
-    (effGraphRebuildSharePct >= 10 || (graphRebuildUs > launchApiUs && effGraphRebuildSharePct >= 5));
+    (effGraphRebuildSharePct >= 10 || (graphRebuildUs > steadyLaunchApiUs && effGraphRebuildSharePct >= 5));
   if (hasRepeatedGraphRebuild) {
     findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildCount} calls, ${graphRebuildSharePct}% of raw API${allocInitSharePct >= 50 ? ` / ${graphRebuildShareOfSteadyApiPct}% steady-state` : ''}); check dynamic shape/cluster-dim changes invalidating graph cache.`);
   }
-  const isTinyKernelLaunchBound = totalKernelInstances >= 32 && avgKernelUs != null && (
+  // When steady-state CUDA Graph replay already dominates (and graph launch cost is modest relative to cold init
+  // or steady API), do not misclassify warmup eager launches as GPU_LAUNCH_BOUND ("capture with CUDA Graphs").
+  const graphReplayDominates = graphLaunchCount >= 16 && graphRebuildCount <= 1 &&
+    graphLaunchCount >= eagerLaunchCount * 2 &&
+    (launchShareOfSteadyApiPct < 25 || (allocInitUs > 0 && graphLaunchUs < allocInitUs * 0.25));
+  const isTinyKernelLaunchBound = !graphReplayDominates && totalKernelInstances >= 32 && avgKernelUs != null && (
     (effLaunchSharePct >= 25 && avgKernelUs < 20) ||
-    (totalGpuKernelUs > 0 && avgKernelUs < 30 && launchApiUs > totalGpuKernelUs * 0.45)
+    (totalGpuKernelUs > 0 && avgKernelUs < 30 && steadyLaunchApiUs > totalGpuKernelUs * 0.45)
   );
   if (isTinyKernelLaunchBound) {
-    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${launchApiUs} us in cudaLaunchKernel/GraphLaunch, ${launchShareOfApiPct}% raw API${allocInitSharePct >= 50 ? ` / ${launchShareOfSteadyApiPct}% steady-state` : ''}); capture decode step with CUDA Graphs or fuse kernels.`);
+    findings.push(`Tiny-kernel launch bound: ${totalKernelInstances.toLocaleString()} launches averaging ${avgKernelUs ?? '?'} us/kernel (${steadyLaunchApiUs} us in steady cudaLaunchKernel/GraphLaunch, ${launchShareOfApiPct}% raw API${allocInitSharePct >= 50 ? ` / ${launchShareOfSteadyApiPct}% steady-state` : ''}); capture decode step with CUDA Graphs or fuse kernels.`);
   }
   if (syncMemcpyApiUs > 0 && effSyncMemcpySharePct >= 15) {
     findings.push(`Synchronous cudaMemcpy API spent ${syncMemcpyApiUs} us (${syncMemcpyShareOfApiPct}% of raw API${allocInitSharePct >= 50 ? ` / ${syncMemcpyShareOfSteadyApiPct}% steady-state` : ''}); switch to pinned host memory + cudaMemcpyAsync.`);
   }
   const significantCrossTransfer = transferShareOfGpuPct >= 20 && hostCrossTransferUs >= 500 &&
-    !(totalGpuKernelUs === 0 && launchApiUs > 0 && hostCrossTransferUs < steadyApiUs * 0.1);
+    !(totalGpuKernelUs === 0 && steadyLaunchApiUs > 0 && hostCrossTransferUs < steadyApiUs * 0.1);
   if (significantCrossTransfer) {
     findings.push(`Cross-bus GPU transfer sum is ${transferShareOfGpuPct}% of GPU work sum (H2D ${h2dUs} us / D2H ${d2hUs} us / P2P ${p2pUs} us; on-device D2D ${d2dUs} us); summary CSV cannot prove whether transfers overlapped with compute streams.`);
   }
@@ -223,7 +260,7 @@ export function parseNsysStatsCsv(csvText) {
   let verdict = 'GPU_COMPUTE_ACTIVE';
   let causeConfirmed = hasGpuWorkSection;
   let action = 'GPU summary shows low host launch/graph overhead; drill into top kernels via ncu or inspect stream timeline.';
-  if (graphRebuildCount >= 2 && graphRebuildUs > 0 && (effGraphRebuildSharePct >= 15 || (graphRebuildUs > launchApiUs * 1.5 && effGraphRebuildSharePct >= 5))) {
+  if (graphRebuildCount >= 2 && graphRebuildUs > 0 && (effGraphRebuildSharePct >= 15 || (graphRebuildUs > steadyLaunchApiUs * 1.5 && effGraphRebuildSharePct >= 5))) {
     verdict = 'CUDA_GRAPH_REINSTANTIATE';
     causeConfirmed = hasGpuWorkSection;
     action = 'Stabilize graph node parameters/bucketed shapes so cudaGraphExecUpdate succeeds without falling back to cudaGraphInstantiate.';
@@ -299,6 +336,7 @@ export function parseNsysStatsCsv(csvText) {
     apiSummary: {
       totalApiUs,
       allocInitUs,
+      coldLaunchInitUs,
       recurringAllocUs,
       recurringAllocCalls,
       steadyApiUs,
@@ -307,6 +345,11 @@ export function parseNsysStatsCsv(csvText) {
       syncShareOfApiPct,
       syncShareOfSteadyApiPct,
       launchApiUs,
+      steadyLaunchApiUs,
+      eagerLaunchUs,
+      eagerLaunchCount,
+      graphLaunchUs,
+      graphLaunchCount,
       launchShareOfApiPct,
       launchShareOfSteadyApiPct,
       graphRebuildUs,

@@ -545,6 +545,7 @@ export function diagnosePython({
   // Case 1: Static-only scan (no profiler attached) -> static-heuristic only, NEVER claim confirmed hotness
   if (!hasProfiler) {
     uncertainty.push('Static Python AST + LUT scan only: actual wall-time share and GPU idle gaps are unmeasured. Attach `--kineto <trace.json>`, `--dynamo-log <log>`, or `--scalene/--pyspy <prof.json>` (or run with `mousetrap_probe.py`) to confirm hot paths and filter <5% cold lines.');
+    const STATIC_SEV_RANK = { high: 3, medium: 2, low: 1 };
     const staticFindings = [
       ...candidates.map(c => ({
         ...c,
@@ -557,7 +558,16 @@ export function diagnosePython({
         action: c.fixPattern
       })),
       ...obsSyncFindings
-    ];
+    ].sort((a, b) => {
+      const sevDiff = (STATIC_SEV_RANK[b.severity] || 0) - (STATIC_SEV_RANK[a.severity] || 0);
+      if (sevDiff !== 0) return sevDiff;
+      const hotA = ((a.loopDepth || 0) > 0 || a.inForward) ? 1 : 0;
+      const hotB = ((b.loopDepth || 0) > 0 || b.inForward) ? 1 : 0;
+      if (hotB !== hotA) return hotB - hotA;
+      const depthDiff = (b.loopDepth || 0) - (a.loopDepth || 0);
+      if (depthDiff !== 0) return depthDiff;
+      return (a.line || 0) - (b.line || 0);
+    });
 
     const hasObsSyncOnly = staticFindings.length > 0 && staticFindings.every(f => f.verdict === 'PY_UNGUARDED_OBSERVABILITY_SYNC') && opChains.length === 0;
     const staticVerdict = hasObsSyncOnly

@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.3 (2026-12-26)
+
+- **NSYS Cold Lazy-Load Launch Skew Separation & CUDA Graph Replay Guard (`src/adapters/native/nsys.mjs`)**:
+  - Parsed optional `Med (...)` and `Max (...)` columns in `parseTableSection()` and separated eager kernel launches (`cudaLaunchKernel*` / `cuLaunchKernel*`) from steady-state CUDA Graph replays (`cudaGraphLaunch*` / `cuGraphLaunch*`).
+  - Detected extreme cold lazy-load launch skew (`Avg >= 10x Med` with multi-ms `Max`), accounting the excess cold tail (`coldLaunchInitUs`) separately from steady-state launch cost (`steadyLaunchApiUs`) and suppressing false `GPU_LAUNCH_BOUND` on workloads already dominated by steady-state CUDA Graph replay while preserving `GPU_LAUNCH_BOUND` on eager tiny-kernel traces.
+- **Deterministic Unprofiled Python Static Candidate Ordering (`src/analyzer/python-verdict.mjs`)**:
+  - Sorted unprofiled `--static` Python findings by `(severity desc, hotContext desc, loopDepth desc, line asc)` so `loopDepth >= 1` high-severity candidates surface ahead of `loopDepth = 0` medium decoys while retaining `confidence: "static-heuristic"`, `causeConfirmed: false`, and `agentPlan.status = "VERIFY_CAUSE"`.
+
 ## v0.9.2 (2026-12-26)
 
 - **Live `ncu 2024.3.2` `--page source --print-source cuda,sass` Support (`src/adapters/native/ncu.mjs`)**:

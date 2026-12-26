@@ -1623,3 +1623,132 @@ test('v0.9.2-2: standalone invalid --ncu-source-csv escalates agentPlan.status t
     assert.equal(chk.agentPlan.status, 'VERIFY_SCHEMA');
   });
 });
+
+test('v0.9.3-1: NSYS cold lazy-load cudaLaunchKernel spike on captured CUDA Graph resolves to GPU_COMPUTE_ACTIVE while eager tiny-kernel stays GPU_LAUNCH_BOUND', () => {
+  // Exact live NVIDIA L4 PyTorch 2.14.1+cu126 CUDA Graph trace (6.55x real speedup)
+  const pytorchCudaGraphCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '67.1,75431090,57,1323352.5,6880.0,3200,17997370,3821400.0,cudaLaunchKernel',
+    '19.0,21371490,4,5342872.5,4100000.0,1200000,11900000,4500000.0,cuLibraryLoadData',
+    '12.8,14390000,12,1199166.7,900000.0,100000,4000000,1100000.0,cudaMalloc',
+    '1.0,1111710,200,5558.6,4740.0,3900,28100,2400.0,cudaGraphLaunch_v10000',
+    '0.1,141200,1,141200.0,141200.0,141200,141200,0.0,cudaGraphInstantiateWithFlags_v11040',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,144160,52,2772.3,2650.0,1920,5120,640.0,void at::native::elementwise_kernel<float>(int)'
+  ].join('\n');
+
+  const graphRes = parseNsysStatsCsv(pytorchCudaGraphCsv);
+  assert.equal(graphRes.verdict, 'GPU_COMPUTE_ACTIVE',
+    `Captured CUDA Graph with cold lazy-load cudaLaunchKernel warmup must emit GPU_COMPUTE_ACTIVE; got ${graphRes.verdict} (${JSON.stringify(graphRes.findings)})`);
+  assert.equal(graphRes.apiSummary.graphLaunchCount, 200);
+  assert.equal(graphRes.apiSummary.eagerLaunchCount, 57);
+  assert.ok(graphRes.apiSummary.coldLaunchInitUs > 70000,
+    `Expected cold lazy-load skew > 70,000 us separated from launchApiUs; got ${graphRes.apiSummary.coldLaunchInitUs}`);
+  assert.ok(graphRes.findings.some(f => /cold lazy-load/i.test(f)),
+    `Expected informative cold lazy-load finding; got ${JSON.stringify(graphRes.findings)}`);
+
+  // Minimal 4-row CUDA Graph trace (no extra cudaMalloc rows) must ALSO resolve to GPU_COMPUTE_ACTIVE
+  const minimalGraphCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '76.9,75431090,57,1323352.5,6880.0,3200,17997370,3821400.0,cudaLaunchKernel',
+    '21.8,21371490,4,5342872.5,4100000.0,1200000,11900000,4500000.0,cuLibraryLoadData',
+    '1.1,1111710,200,5558.6,4740.0,3900,28100,2400.0,cudaGraphLaunch_v10000',
+    '0.1,141200,1,141200.0,141200.0,141200,141200,0.0,cudaGraphInstantiateWithFlags_v11040',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,144160,52,2772.3,2650.0,1920,5120,640.0,void at::native::elementwise_kernel<float>(int)'
+  ].join('\n');
+  const minGraphRes = parseNsysStatsCsv(minimalGraphCsv);
+  assert.equal(minGraphRes.verdict, 'GPU_COMPUTE_ACTIVE',
+    `Minimal 4-row CUDA Graph CSV must emit GPU_COMPUTE_ACTIVE; got ${minGraphRes.verdict}`);
+
+  // Live PyTorch L4 Eager trace (1,037 cudaLaunchKernel, 0 cudaGraphLaunch, avgKernelUs = 2.77 us) must stay GPU_LAUNCH_BOUND
+  const pytorchEagerCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '79.0,80886000,1037,78000.0,6880.0,3200,17997370,950000.0,cudaLaunchKernel',
+    '21.0,21371490,4,5342872.5,4100000.0,1200000,11900000,4500000.0,cuLibraryLoadData',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,2872490,1037,2770.0,2650.0,1920,5120,640.0,void at::native::elementwise_kernel<float>(int)'
+  ].join('\n');
+  const eagerRes = parseNsysStatsCsv(pytorchEagerCsv);
+  assert.equal(eagerRes.verdict, 'GPU_LAUNCH_BOUND',
+    `Live eager tiny-kernel trace must remain GPU_LAUNCH_BOUND; got ${eagerRes.verdict}`);
+});
+
+test('v0.9.3-2: unprofiled Python static candidates sort by (severity, hotContext, loopDepth, line) while keeping causeConfirmed=false and VERIFY_CAUSE', () => {
+  withTmpDir('mt-093-static-sort-', (tmp) => {
+    const pyPath = path.join(tmp, 'vision_pipeline.py');
+    const lines = [
+      'def preprocess_aux_channel_01(x):',
+      '    # cold/uncalled loopDepth=0 medium decoy',
+      '    y = x.dup_copy()',
+      '    return y',
+      ''
+    ];
+    while (lines.length < 36) lines.push('# filler');
+    lines.push(
+      'def run_inspection_batch(frames, dev):',
+      '    total = 0.0',
+      '    for frame in frames:',
+      '        t = frame.upload_sync(dev)',
+      '        total += t.read_scalar()',
+      '    return total',
+      ''
+    );
+    fs.writeFileSync(pyPath, lines.join('\n'), 'utf8');
+
+    const lutPath = path.join(tmp, 'custom.lut.json');
+    fs.writeFileSync(lutPath, JSON.stringify({
+      schema: 'mousetrap-lut/1',
+      name: 'h1-sort-test',
+      rules: [
+        {
+          id: 'h1.cold_copy',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          severity: 'medium',
+          match: { nodeType: 'call', attrIn: ['dup_copy'] },
+          explanation: 'Defensive or redundant copy outside loop.',
+          fixPattern: 'Verify whether copy is hot before eliminating.'
+        },
+        {
+          id: 'h1.loop_sync',
+          trait: 'IMPLICIT_GPU_SYNC',
+          severity: 'high',
+          match: { nodeType: 'call', attrIn: ['read_scalar'], minLoopDepth: 1 },
+          explanation: 'Host-device scalar sync inside hot loop.',
+          fixPattern: 'Batch scalar readouts outside the loop.'
+        },
+        {
+          id: 'h1.loop_h2d',
+          trait: 'HIDDEN_COPY_LAYOUT',
+          severity: 'high',
+          match: { nodeType: 'call', attrIn: ['upload_sync'], minLoopDepth: 1 },
+          explanation: 'Per-frame H2D upload inside hot loop.',
+          fixPattern: 'Use pinned async staging outside the loop.'
+        }
+      ]
+    }, null, 2), 'utf8');
+
+    const { report } = runAnalysis({
+      sourcePath: pyPath,
+      staticOnly: true,
+      lutPaths: [lutPath]
+    });
+
+    assert.equal(report.confidence, 'static-heuristic');
+    assert.ok(report.priorities.length >= 3);
+    assert.equal(report.priorities[0].severity, 'high',
+      `Expected high-severity hot-loop finding first, got: ${JSON.stringify(report.priorities.map(p => ({ line: p.line, sev: p.severity, depth: p.loopDepth })))}`);
+    assert.equal(report.priorities[0].line, 40,
+      `Expected loopDepth=1 high finding at L40 first, got L${report.priorities[0].line}`);
+    assert.equal(report.priorities[0].causeConfirmed, false);
+    assert.equal(report.agentPlan.status, 'VERIFY_CAUSE');
+    assert.equal(report.agentPlan.primaryTarget.line, 40);
+    assert.equal(report.agentPlan.primaryTarget.causeConfirmed, false);
+    // Medium loopDepth=0 decoy at L3 must rank after both L40 and L41 high-severity loop hits
+    assert.equal(report.priorities[report.priorities.length - 1].line, 3);
+  });
+});
+

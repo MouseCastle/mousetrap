@@ -18,7 +18,7 @@ import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const LUT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'lut');
 const AGENT_TEMPLATES_DIR = path.resolve(__dirname, '..', 'templates', 'agent');
-let CLI_VERSION = '0.9.2';
+let CLI_VERSION = '0.9.3';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
   if (pkg?.version) CLI_VERSION = pkg.version;
