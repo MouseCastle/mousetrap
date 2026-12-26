@@ -5,8 +5,10 @@
 - **NSYS Cold Lazy-Load Launch Skew Separation & CUDA Graph Replay Guard (`src/adapters/native/nsys.mjs`)**:
   - Parsed optional `Med (...)` and `Max (...)` columns in `parseTableSection()` and separated eager kernel launches (`cudaLaunchKernel*` / `cuLaunchKernel*`) from steady-state CUDA Graph replays (`cudaGraphLaunch*` / `cuGraphLaunch*`).
   - Detected extreme cold lazy-load launch skew (`Avg >= 10x Med` with multi-ms `Max`), accounting the excess cold tail (`coldLaunchInitUs`) separately from steady-state launch cost (`steadyLaunchApiUs`) and suppressing false `GPU_LAUNCH_BOUND` on workloads already dominated by steady-state CUDA Graph replay while preserving `GPU_LAUNCH_BOUND` on eager tiny-kernel traces.
+  - Guarded `ratioSyncSignal` under `!graphReplayDominates` so captured CUDA Graph traces (where `cuda_gpu_kern_sum` omits graph-replayed kernels without `--cuda-graph-trace=node`) do not falsely emit `GPU_SYNC_STALL` against warmup-only `gpuTotalUs`, while genuine `>= 35%` steady-state sync shares still flag sync stalls.
 - **Deterministic Unprofiled Python Static Candidate Ordering (`src/analyzer/python-verdict.mjs`)**:
   - Sorted unprofiled `--static` Python findings by `(severity desc, hotContext desc, loopDepth desc, line asc)` so `loopDepth >= 1` high-severity candidates surface ahead of `loopDepth = 0` medium decoys while retaining `confidence: "static-heuristic"`, `causeConfirmed: false`, and `agentPlan.status = "VERIFY_CAUSE"`.
+- **Verification**: Full `npm test` suite now runs **96/96** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 36).
 
 ## v0.9.2 (2026-12-26)
 

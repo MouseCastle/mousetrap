@@ -82,6 +82,7 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `wildcardCalleeIn`: `{ "lib": "<module>", "names": ["fn1", "fn2"] }` — matches bare calls when `from <module> import *` is present.
 - `attrIn` / `attrRegex`: Matches attribute name on a call/subscript/aug-assign (e.g., `"item"`, `"apply"`, `"iloc"`, `"+="`).
 - `argCount` / `minArgCount` / `maxArgCount`: Positional argument count constraints.
+- `hasKwargs` / `missingKwargs`: Arrays of keyword argument names that must be present / absent on a `call` site.
 - `minLoopDepth` / `maxLoopDepth`: Enclosing loop/comprehension depth (comprehension outermost iterables are evaluated at outer depth).
 - `inMethodNames` / `inMethodClassBases`: Restrict to methods with given names (and optional class bases).
 - `hotContext`: `{ "minLoopDepth": 1, "methodNames": ["forward"], "methodClassBases": ["Module"] }` — matches inside a loop OR inside a named hot method.
@@ -99,16 +100,19 @@ Instead, hardware/driver-level profilers (C++/CUDA/PTX/Nsight, Kineto, `torch._d
 - `posArg0CalledMethodInFunc`: Matches when the variable passed as `posArg0` (or RHS of `aug_assign`) had the specified method called in the same function.
 - `anyOf`: Array of sub-match objects (OR-combined).
 
+> **Strict `match` Validation (`v0.9.1+`)**: `validateLutDocument()` strictly validates every rule's `match` object (and nested `anyOf`, `hotContext`, `wildcardCalleeIn`, and `arg0OrKwargRegex` specs) against the exact supported key set (`VALID_MATCH_KEYS`). Unknown keys (such as `"method"`), empty `match: {}`, or ineffective matchers (e.g. `anyOf: []`) immediately throw a validation error instead of silently acting as wildcards.
+
 ### Op-Chain Fast-Route Metadata (Optional)
 
 - `domain`: `"host-py" | "host-native" | "device-gpu" | "serialized"`
 - `effect`: `"alloc_copy" | "view" | "inplace" | "sync"`
 - `domainTransition`: `"host->device" | "device->host" | "copy" | "view" | "inplace" | "sync"`
 - `channelRole`: `"send" | "recv"` — marks async/thread channel boundaries (`queue.put`/`get`, `asyncio.Queue`, `executor.submit`, internal MQ) to trace **Cross-Boundary Producer -> Channel -> Consumer** chains (`CHAIN_CROSS_BOUNDARY_PINGPONG`, `CHAIN_CROSS_BOUNDARY_COPY`) and automatically block unsafe in-place mutation on shared channel buffers (`BLOCK_SHARED_BOUNDARY_ESCAPE`).
-- **Context Enforcement & Provenance (`v0.9`)**:
+- **Context Enforcement, Provenance & Static Ordering (`v0.9.0`–`v0.9.3`)**:
   - Op-Chain tagging enforces the same site-level context predicates (`minLoopDepth`, `maxLoopDepth`, `inMethodNames`, `inBranch`, `inAsyncFunc`, `hotContext`) as standalone LUT matching so top-level cold calls (`loopDepth=0`) do not emit false chains.
   - Rules loaded from explicit `--lut <file.json>` flags are tagged with `provenance: "local-pinned"` across static, `cProfile`, and Kineto findings to distinguish project-pinned rules from built-in/profiler facts.
   - Standalone defensive, live-out snapshot, and escaping caller-parameter copies (`.clone()` / `.copy()`) are automatically protected as `DEFENSIVE_COPY_PROTECTED` (`staticSafety: "BLOCK_DEFENSIVE_COPY"`) in `agentPlan.safetyBlocks` instead of recommending unsafe removal.
+  - Unprofiled `--static` candidates are deterministically ordered by `(severity desc, hotContext desc, loopDepth desc, line asc)` while keeping `confidence: "static-heuristic"`, `causeConfirmed: false`, and `agentPlan.status = "VERIFY_CAUSE"`.
 
 ---
 

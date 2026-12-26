@@ -34,7 +34,7 @@ Interpret `agentPlan.status` mechanically and evaluate stop conditions against y
 
 1. **Read `agentPlan` (`schemaVersion: 2`)**:
    - `CONTRACT_FAILED`: semantic equivalence failed (`SEMANTIC_DRIFT`); **revert immediately** before further edits.
-   - `VERIFY_SCHEMA` / `NO_USABLE_EVIDENCE`: missing profiler columns/stacks or empty evidence; re-capture (`ncu --csv --page raw`, `with_stack=True`, `--profile-cpu`) before making edits.
+   - `VERIFY_SCHEMA` / `NO_USABLE_EVIDENCE`: missing/malformed profiler columns, counter permission errors (`ERR_NVGPUCTRPERM`), standalone invalid `--ncu-source-csv`, or empty evidence; inspect `agentPlan.notes` / `schemaHealth.warnings` and re-capture (`ncu --csv --page raw`, `ncu --csv --page source --print-source cuda,sass`, `with_stack=True`, `--profile-cpu`) before making edits.
    - `VERIFY_CAUSE`: hot location or topology/coalescing is unresolved; run the single clarifying probe in `verificationSteps` before editing code.
    - `STATIC_CLEAN`: static scan found zero defects, but runtime profiling is still required before claiming a workload meets your objective.
    - `NO_ACTIONABLE_FINDINGS`: verified runtime evidence shows no remaining ranked mechanical bottlenecks within MouseTrap heuristics; check whether your own performance objective is met before stopping.
