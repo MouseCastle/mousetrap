@@ -215,13 +215,18 @@ export function parseNsysStatsCsv(csvText) {
   if (recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
   }
+  // When steady-state CUDA Graph replay already dominates (and graph launch cost is modest relative to cold init
+  // or steady API), `cuda_gpu_kern_sum` omits graph-replayed kernels (without --cuda-graph-trace=node), so
+  // neither warmup eager launches nor ratios against warmup-only `gpuTotalUs` are valid stall/launch signals.
+  const graphReplayDominates = graphLaunchCount >= 16 && graphRebuildCount <= 1 &&
+    graphLaunchCount >= eagerLaunchCount * 2 &&
+    (launchShareOfSteadyApiPct < 25 || (allocInitUs > 0 && graphLaunchUs < allocInitUs * 0.25));
   // G7b: On summary-only CSV without event intervals, any host synchronize wait that does not exceed
   // combined GPU kernel+transfer work (<= 1.15x) cannot be proven as an exposed stall regardless of call count.
   const hostWaitLikelyCoversGpuWork = gpuTotalUs > 0 && syncCallCount > 0 && syncApiUs <= gpuTotalUs * 1.15;
-  // G2: Gate ratio branch with minimum steady API share (>= 10%) and non-trivial wait (>= 500 us) so
-  // tiny sync calls (e.g. 41 us, 0.4% API) on CUDA-Graph workloads (where gpu_kern_sum omits graph kernels)
-  // do not falsely trigger GPU_SYNC_STALL.
-  const ratioSyncSignal = gpuTotalUs > 0 && effSyncSharePct >= 10 && syncApiUs >= 500 && syncApiUs > gpuTotalUs * 0.5;
+  // G2: Gate ratio branch with !graphReplayDominates, minimum steady API share (>= 10%), and non-trivial wait (>= 500 us)
+  // so CUDA-Graph workloads (where gpu_kern_sum omits graph kernels) do not falsely trigger GPU_SYNC_STALL.
+  const ratioSyncSignal = !graphReplayDominates && gpuTotalUs > 0 && effSyncSharePct >= 10 && syncApiUs >= 500 && syncApiUs > gpuTotalUs * 0.5;
   const highSyncSignal = effSyncSharePct >= 30 || ratioSyncSignal;
   if (highSyncSignal) {
     const ratioNote = gpuTotalUs > 0 ? `, ${(syncApiUs / gpuTotalUs).toFixed(1)}x GPU kernel+transfer sum` : '';
@@ -236,11 +241,6 @@ export function parseNsysStatsCsv(csvText) {
   if (hasRepeatedGraphRebuild) {
     findings.push(`CUDA Graph re-instantiation hotspot: cudaGraphInstantiate/Update took ${graphRebuildUs} us (${graphRebuildCount} calls, ${graphRebuildSharePct}% of raw API${allocInitSharePct >= 50 ? ` / ${graphRebuildShareOfSteadyApiPct}% steady-state` : ''}); check dynamic shape/cluster-dim changes invalidating graph cache.`);
   }
-  // When steady-state CUDA Graph replay already dominates (and graph launch cost is modest relative to cold init
-  // or steady API), do not misclassify warmup eager launches as GPU_LAUNCH_BOUND ("capture with CUDA Graphs").
-  const graphReplayDominates = graphLaunchCount >= 16 && graphRebuildCount <= 1 &&
-    graphLaunchCount >= eagerLaunchCount * 2 &&
-    (launchShareOfSteadyApiPct < 25 || (allocInitUs > 0 && graphLaunchUs < allocInitUs * 0.25));
   const isTinyKernelLaunchBound = !graphReplayDominates && totalKernelInstances >= 32 && avgKernelUs != null && (
     (effLaunchSharePct >= 25 && avgKernelUs < 20) ||
     (totalGpuKernelUs > 0 && avgKernelUs < 30 && steadyLaunchApiUs > totalGpuKernelUs * 0.45)

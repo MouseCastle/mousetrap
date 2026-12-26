@@ -1752,3 +1752,52 @@ test('v0.9.3-2: unprofiled Python static candidates sort by (severity, hotContex
   });
 });
 
+test('v0.9.3-3: full live L4 PyTorch CUDA Graph trace suppresses invalid ratioSyncSignal against warmup-only gpuTotalUs while genuine >=35% sync still flags', () => {
+  const fullL4GraphCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '67.1,75431090,57,1323352.5,6880.0,3200,17997370,3821400.0,cudaLaunchKernel',
+    '19.0,21371490,4,5342872.5,4100000.0,1200000,11900000,4500000.0,cuLibraryLoadData',
+    '3.6,4071010,2,2035505.0,2035505.0,1500000,2571010,750000.0,cudaGetDeviceProperties_v2_v12000',
+    '2.3,2531870,1,2531870.0,2531870.0,2531870,2531870,0.0,cudaFree',
+    '2.1,2393490,128,18699.1,15000.0,5000,90000,12000.0,cudaStreamCreateWithPriority',
+    '1.1,1280400,1,1280400.0,1280400.0,1280400,1280400,0.0,cudaHostAlloc',
+    '1.1,1255440,4,313860.0,280000.0,100000,600000,180000.0,cudaDeviceSynchronize',
+    '1.0,1111710,200,5558.6,4740.0,3900,28100,2400.0,cudaGraphLaunch_v10000',
+    '0.8,934070,9,103785.6,90000.0,20000,250000,60000.0,cudaMalloc',
+    '0.1,141200,1,141200.0,141200.0,141200,141200,0.0,cudaGraphInstantiateWithFlags_v11040',
+    '0.1,75270,5,15054.0,14000.0,8000,25000,5000.0,cudaStreamSynchronize',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,144160,52,2772.3,2650.0,1920,5120,640.0,void at::native::elementwise_kernel<float>(int)',
+    '',
+    'Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation',
+    '93.9,47970,12,3997.5,3500.0,1200,9000,2000.0,[CUDA memcpy Host-to-Device]',
+    '3.7,1890,2,945.0,945.0,800,1090,205.0,[CUDA memcpy Device-to-Host]',
+    '2.4,1250,2,625.0,625.0,600,650,35.0,[CUDA memcpy Device-to-Device]'
+  ].join('\n');
+
+  const parsed = parseNsysStatsCsv(fullL4GraphCsv);
+  assert.equal(parsed.verdict, 'GPU_COMPUTE_ACTIVE',
+    `Full live L4 PyTorch CUDA Graph CSV must emit GPU_COMPUTE_ACTIVE (not GPU_SYNC_STALL); got ${parsed.verdict} (${JSON.stringify(parsed.findings)})`);
+  const plan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'b3_cuda_nsys_graph.csv', ...parsed });
+  assert.equal(plan.status, 'NO_ACTIONABLE_FINDINGS',
+    `Expected NO_ACTIONABLE_FINDINGS on healthy captured CUDA Graph trace; got ${JSON.stringify(plan)}`);
+
+  // Negative control: captured CUDA Graph with genuinely high steady-state sync share (>= 35%) MUST still flag sync stall
+  const syncHeavyGraphCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '60.0,75431090,57,1323352.5,6880.0,3200,17997370,3821400.0,cudaLaunchKernel',
+    '17.0,21371490,4,5342872.5,4100000.0,1200000,11900000,4500000.0,cuLibraryLoadData',
+    '18.0,20000000,200,100000.0,95000.0,40000,300000,20000.0,cudaStreamSynchronize',
+    '1.0,1111710,200,5558.6,4740.0,3900,28100,2400.0,cudaGraphLaunch_v10000',
+    '0.1,141200,1,141200.0,141200.0,141200,141200,0.0,cudaGraphInstantiateWithFlags_v11040',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,144160,52,2772.3,2650.0,1920,5120,640.0,void at::native::elementwise_kernel<float>(int)'
+  ].join('\n');
+  const syncHeavy = parseNsysStatsCsv(syncHeavyGraphCsv);
+  assert.equal(syncHeavy.verdict, 'GPU_SYNC_STALL',
+    `Graph workload with >=35% steady sync share must still flag GPU_SYNC_STALL; got ${syncHeavy.verdict}`);
+});
+
+
