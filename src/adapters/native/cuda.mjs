@@ -443,8 +443,8 @@ export function analyzePtxRuntimeStride(body) {
       continue;
     }
 
-    // 3. `mov` / `cvt`: propagate tidRegs, tyRegs, paramRegs, stridedRegs, uniformRegs (kill-before-write)
-    const movCvtM = stmt.match(/^(mov|cvt)(?:\.([a-z0-9.]+))?\s+(.+)$/);
+    // 3. `mov` / `cvt` / `cvta`: propagate tidRegs, tyRegs, paramRegs, stridedRegs, uniformRegs (kill-before-write)
+    const movCvtM = stmt.match(/^(mov|cvt|cvta)(?:\.([a-z0-9.]+))?\s+(.+)$/);
     if (movCvtM) {
       const opKind = movCvtM[1];
       const mods = movCvtM[2] || '';
@@ -475,7 +475,23 @@ export function analyzePtxRuntimeStride(body) {
       continue;
     }
 
-    // 4. `mul` / `mad` (including `mul.wide`, `mad.wide`, `mad.lo`): detect `tidReg * paramReg`
+    // 3b. `rem` (`rem.s32` / `rem.u32` / `rem.s64` / `rem.u64`): conservative modulo boundary (D03)
+    // Never claim linear contiguity or retain stale %tid/strided provenance across modulo wrap.
+    const remM = stmt.match(/^rem(?:\.[a-z0-9]+)+\s+(.+)$/);
+    if (remM) {
+      const ops = parsePtxOperands(remM[1]);
+      if (ops.length >= 3) {
+        const [dst, a, b] = ops;
+        const allUni = isRegUniform(a) && isRegUniform(b);
+        killReg(dst, !allUni);
+        if (allUni) uniformRegs.add(dst);
+        if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
+      }
+      continue;
+    }
+
+    // 4. `mul` / `mad` (including `mul.wide.s32`/`u32`, `mad.wide`, `mad.lo`): detect `tidReg * paramReg`
+    // and propagate 32-bit index * constant/uniform element-size byte offsets cleanly under D03 rules.
     const mulMadM = stmt.match(/^(mul|mad)(?:\.([a-z0-9.]+))?\s+(.+)$/);
     if (mulMadM) {
       const op = mulMadM[1];
@@ -496,7 +512,9 @@ export function analyzePtxRuntimeStride(body) {
         const cStrided = (op === 'mad' && c) ? (stridedRegs.get(c) || null) : null;
         const pNameA = aParam ? paramRegs.get(a) : null;
         const pNameB = bParam ? paramRegs.get(b) : null;
-        const allUni = isRegUniform(a) && isRegUniform(b) && (!c || isRegUniform(c));
+        const aUni = isRegUniform(a);
+        const bUni = isRegUniform(b);
+        const allUni = aUni && bUni && (!c || isRegUniform(c));
 
         killReg(dst);
         if ((aTid && bParam) || (bTid && aParam)) {
@@ -509,14 +527,15 @@ export function analyzePtxRuntimeStride(body) {
             paramName: pName,
             mulInst: stmt,
             narrow32Bit: isNarrow32,
-            widenedFrom32: false
+            widenedFrom32: isWideFrom32
           });
-        } else if (op === 'mad' && cTid && !aTid && !bTid && !aStrided && !bStrided) {
+        } else if (op === 'mad' && cTid && !aTid && !bTid && !aStrided && !bStrided && aUni && bUni) {
           // Standard global thread ID: `mad.lo.s32 %r_gid, %ctaid.x, %ntid.x, %r_tx`
           tidRegs.add(dst);
-        } else if (op === 'mad' && cTy && !aTid && !bTid && !aStrided && !bStrided) {
+        } else if (op === 'mad' && cTy && !aTid && !bTid && !aStrided && !bStrided && aUni && bUni) {
           tyRegs.add(dst);
-        } else if (aStrided || bStrided || cStrided) {
+        } else if ((aStrided && bUni) || (bStrided && aUni) || (cStrided && aUni && bUni)) {
+          // Linear scale (e.g. `mul.wide.s32 %rd2, %r4, 4` element-size byte offset) or uniform-scaled mad
           const base = aStrided || bStrided || cStrided;
           const upgraded = {
             ...base,
@@ -524,8 +543,13 @@ export function analyzePtxRuntimeStride(body) {
             widenedFrom32: Boolean(base.widenedFrom32 || (isWideFrom32 && base.narrow32Bit))
           };
           stridedRegs.set(dst, upgraded);
+        } else if (aStrided || bStrided || cStrided) {
+          // Multiplying a strided register by a non-uniform lane-varying register breaks linear stride -> invalidate
+          whollyUnknownRegs.add(dst);
         } else if (allUni) {
           uniformRegs.add(dst);
+        } else {
+          whollyUnknownRegs.add(dst);
         }
         if (sawNonUniformBranch) modifiedSinceBranch.add(dst);
       }

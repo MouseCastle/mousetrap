@@ -28,7 +28,7 @@ import { buildAgentPlan, evaluateCheckGate } from '../src/analyzer/agent-plan.mj
 import { parseCProfileJson, parseScaleneJson } from '../src/adapters/python/cpu-prof.mjs';
 import { parseKinetoTrace } from '../src/adapters/python/kineto.mjs';
 import { scanPythonFile, resolvePythonInterpreter } from '../src/adapters/python/ast-scan.mjs';
-import { loadLutRules, matchPythonLut } from '../src/adapters/python/lut.mjs';
+import { loadLutRules, matchPythonLut, validateLutDocument } from '../src/adapters/python/lut.mjs';
 import { analyzeOpChains } from '../src/analyzer/python-chain.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { runAnalysis } from '../src/core/engine.mjs';
@@ -1300,5 +1300,223 @@ test('1D-3 (P3 import-dilution clamp <=100% & consistent <import-bootstrap> incl
   assert.match(bootPrio.evidence, /97\.6%/);
   assert.doesNotMatch(bootPrio.evidence, /22\.2%.*\(>50%\)/);
 });
+
+// =========================================================================
+// v0.9.1 Micro-Patch: LUT Match Validation, Malformed NCU CSV, PTX mul.wide/rem
+// =========================================================================
+
+test('v0.9.1-1: validateLutDocument rejects unknown match keys, empty match {}, and empty/unknown anyOf while all templates pass', () => {
+  const mkDoc = (matchObj) => ({
+    schema: 'mousetrap-lut/1',
+    name: 'test-lut',
+    rules: [{
+      id: 'test.bad_rule',
+      trait: 'HIDDEN_COPY_LAYOUT',
+      match: matchObj,
+      explanation: 'test explanation',
+      fixPattern: 'test fix'
+    }]
+  });
+
+  // Unknown match key (e.g. "method") must throw instead of silently acting as a wildcard
+  assert.throws(
+    () => validateLutDocument(mkDoc({ nodeType: 'call', method: 'copy' }), 'bad.lut.json'),
+    /unknown.*match.*key|method/i
+  );
+
+  // Empty match: {} must throw
+  assert.throws(
+    () => validateLutDocument(mkDoc({}), 'empty.lut.json'),
+    /empty|predicate/i
+  );
+
+  // Ineffective matcher (anyOf: [] or null-only keys) must throw
+  assert.throws(
+    () => validateLutDocument(mkDoc({ anyOf: [] }), 'empty_anyof.lut.json'),
+    /empty|predicate|anyOf/i
+  );
+
+  // Unknown key nested inside anyOf must throw
+  assert.throws(
+    () => validateLutDocument(mkDoc({ nodeType: 'call', anyOf: [{ method: 'foo' }] }), 'nested_bad.lut.json'),
+    /unknown.*key|method/i
+  );
+
+  // Unknown key nested inside hotContext must throw
+  assert.throws(
+    () => validateLutDocument(mkDoc({ nodeType: 'call', attrIn: ['foo'], hotContext: { bogus: 1 } }), 'hc_bad.lut.json'),
+    /unknown.*hotContext|bogus/i
+  );
+
+  // All shipped templates under templates/lut/*.json must pass validation
+  const tplDir = path.join(ROOT, 'templates', 'lut');
+  const tplFiles = fs.readdirSync(tplDir).filter(f => f.endsWith('.json'));
+  assert.ok(tplFiles.length >= 3);
+  for (const f of tplFiles) {
+    const raw = JSON.parse(fs.readFileSync(path.join(tplDir, f), 'utf8'));
+    const validated = validateLutDocument(raw, f);
+    assert.ok(validated.rules.length > 0, `Template ${f} must validate cleanly`);
+  }
+});
+
+test('v0.9.1-2: ERR_NVGPUCTRPERM / malformed NCU CSV emits structured VERIFY_SCHEMA JSON (never 0-byte stdout) and --ncu-source-csv never silently swallows errors', () => {
+  withTmpDir('mt-091-ncu-err-', (tmp) => {
+    const cliPath = path.join(ROOT, 'src', 'cli.mjs');
+    const errText = [
+      '==PROF== Connected to process 12345 (/workspace/bench)',
+      '==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access NVIDIA GPU Performance Counters on the target device 0.',
+      '==ERROR== Profiling failed.'
+    ].join('\n');
+
+    const errCsv = path.join(tmp, 'ncu_perm_err.csv');
+    fs.writeFileSync(errCsv, errText, 'utf8');
+
+    const validNcuCsv = path.join(tmp, 'ncu_ok.csv');
+    fs.writeFileSync(validNcuCsv, [
+      '"ID","Kernel Name","CC","Block Size","Grid Size","gpu__time_duration.sum","sm__throughput.avg.pct_of_peak_sustained_elapsed","gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed"',
+      '"","","","(256,1,1)","(1024,1,1)","us","%","%"',
+      '"0","vec_add(float*, float*)","8.9","(256,1,1)","(1024,1,1)","120.0","40.0","65.0"'
+    ].join('\n'), 'utf8');
+
+    const ptxPath = path.join(tmp, 'sample.ptx');
+    fs.writeFileSync(ptxPath, [
+      '.version 8.0',
+      '.target sm_89',
+      '.address_size 64',
+      '.visible .entry vec_add(.param .u64 a) {',
+      '  .reg .f32 %f<2>;',
+      '  .reg .b64 %rd<2>;',
+      '  ld.param.u64 %rd1, [a];',
+      '  ld.global.f32 %f1, [%rd1];',
+      '  ret;',
+      '}',
+      ''
+    ].join('\n'), 'utf8');
+
+    // A. Direct malformed/error NCU CSV via CLI --json -> valid JSON (never 0 bytes), schemaHealth=invalid, agentPlan=VERIFY_SCHEMA
+    const directRes = spawnSync(process.execPath, [cliPath, 'analyze', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(directRes.status, 0, `Direct error NCU CSV --json must emit structured report, stderr:\n${directRes.stderr}`);
+    assert.ok(directRes.stdout.trim().length > 0, 'CLI --json stdout must NEVER be 0 bytes on NCU error CSV');
+    const directIr = JSON.parse(directRes.stdout);
+    assert.equal(directIr.schema, 'mousetrap-ir/0.4');
+    assert.equal(directIr.mode, 'ncu');
+    assert.equal(directIr.schemaHealth.status, 'invalid');
+    assert.equal(directIr.agentPlan.status, 'VERIFY_SCHEMA');
+    assert.match(JSON.stringify(directIr.schemaHealth.warnings), /ERR_NVGPUCTRPERM/);
+
+    // B. --ncu-csv attached to .ptx with ERR_NVGPUCTRPERM -> valid JSON, schemaHealth=invalid, agentPlan=VERIFY_SCHEMA
+    const attachedRes = spawnSync(process.execPath, [cliPath, 'analyze', ptxPath, '--ncu-csv', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(attachedRes.status, 0, `Attached --ncu-csv error must emit structured report, stderr:\n${attachedRes.stderr}`);
+    const attachedIr = JSON.parse(attachedRes.stdout);
+    assert.equal(attachedIr.schemaHealth.status, 'invalid');
+    assert.equal(attachedIr.agentPlan.status, 'VERIFY_SCHEMA');
+    assert.match(JSON.stringify(attachedIr.schemaHealth.warnings), /ERR_NVGPUCTRPERM/);
+
+    // C. --ncu-source-csv with ERR_NVGPUCTRPERM paired with valid NCU CSV -> never silently ignored; sourceSchemaHealth='invalid' + warnings + agentPlan notes
+    const srcPairRes = spawnSync(process.execPath, [cliPath, 'analyze', validNcuCsv, '--ncu-source-csv', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(srcPairRes.status, 0, srcPairRes.stderr);
+    const srcPairIr = JSON.parse(srcPairRes.stdout);
+    assert.equal(srcPairIr.sourceSchemaHealth, 'invalid');
+    assert.ok(
+      (srcPairIr.warnings || []).some(w => /ERR_NVGPUCTRPERM/i.test(w)) ||
+      (srcPairIr.uncertainty || []).some(u => /ERR_NVGPUCTRPERM/i.test(u)),
+      `Expected ERR_NVGPUCTRPERM warning on report: ${JSON.stringify(srcPairIr)}`
+    );
+    assert.ok(
+      (srcPairIr.agentPlan.notes || []).some(n => /ERR_NVGPUCTRPERM|ncu-source/i.test(n)),
+      `Expected source CSV error surfaced in agentPlan.notes: ${JSON.stringify(srcPairIr.agentPlan)}`
+    );
+
+    // D. --ncu-source-csv with ERR_NVGPUCTRPERM attached to .ptx WITHOUT --ncu-csv -> never silently swallowed
+    const srcOnlyRes = spawnSync(process.execPath, [cliPath, 'analyze', ptxPath, '--ncu-source-csv', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(srcOnlyRes.status, 0, srcOnlyRes.stderr);
+    const srcOnlyIr = JSON.parse(srcOnlyRes.stdout);
+    assert.equal(srcOnlyIr.sourceSchemaHealth, 'invalid');
+    assert.ok(
+      (srcOnlyIr.uncertainty || []).some(u => /ERR_NVGPUCTRPERM/i.test(u)) ||
+      (srcOnlyIr.warnings || []).some(w => /ERR_NVGPUCTRPERM/i.test(w)),
+      `Standalone --ncu-source-csv on .ptx must not silently swallow error: ${JSON.stringify(srcOnlyIr)}`
+    );
+    assert.ok((srcOnlyIr.agentPlan.notes || []).some(n => /ERR_NVGPUCTRPERM|ncu-source/i.test(n)));
+
+    // E. `mousetrap check` on ERR_NVGPUCTRPERM NCU CSV exits 1 with structured JSON
+    const chkRes = spawnSync(process.execPath, [cliPath, 'check', errCsv, '--json'], { encoding: 'utf8' });
+    assert.equal(chkRes.status, 1, `mousetrap check on ERR_NVGPUCTRPERM CSV must exit 1; got ${chkRes.status}`);
+    const chkIr = JSON.parse(chkRes.stdout);
+    assert.equal(chkIr.pass, false);
+    assert.equal(chkIr.agentPlan.status, 'VERIFY_SCHEMA');
+  });
+});
+
+test('v0.9.1-3: PTX mul.wide.s32 + cvta.to.global propagates stride with unproven_32bit_wrap; rem.s32 & non-uniform mul conservatively invalidate', () => {
+  // A. nvcc -O3 pattern: mul.lo.s32 -> mul.wide.s32 -> add.s64 -> cvta.to.global.u64 -> ld.global.nc.f32
+  const ptxWide = [
+    '.visible .entry strided_wide(.param .u64 p_in, .param .u32 p_s) {',
+    '  ld.param.u64 %rd1, [p_in];',
+    '  ld.param.u32 %r2, [p_s];',
+    '  mov.u32 %r1, %tid.x;',
+    '  mul.lo.s32 %r4, %r1, %r2;',
+    '  mul.wide.s32 %rd2, %r4, 4;',
+    '  add.s64 %rd3, %rd1, %rd2;',
+    '  cvta.to.global.u64 %rd4, %rd3;',
+    '  ld.global.nc.f32 %f1, [%rd4];',
+    '  ret;',
+    '}'
+  ].join('\n');
+  const wideRes = analyzePtxRuntimeStride(ptxWide);
+  assert.ok(wideRes && wideRes.kind === 'parametric-stride',
+    `Expected parametric-stride through mul.wide.s32 + cvta.to.global, got: ${JSON.stringify(wideRes)}`);
+  assert.equal(wideRes.overflowStatus, 'unproven_32bit_wrap');
+
+  // B. rem.s32 conservative boundary: mul.lo.s32 -> rem.s32 -> mul.wide.s32 -> ld.global.nc.f32 -> invalidated (null)
+  const ptxRem = [
+    '.visible .entry strided_rem(.param .u64 p_in, .param .u32 p_s, .param .u32 p_n) {',
+    '  ld.param.u64 %rd1, [p_in];',
+    '  ld.param.u32 %r2, [p_s];',
+    '  ld.param.u32 %r3, [p_n];',
+    '  mov.u32 %r1, %tid.x;',
+    '  mul.lo.s32 %r4, %r1, %r2;',
+    '  rem.s32 %r5, %r4, %r3;',
+    '  mul.wide.s32 %rd2, %r5, 4;',
+    '  add.s64 %rd3, %rd1, %rd2;',
+    '  ld.global.nc.f32 %f1, [%rd3];',
+    '  ret;',
+    '}'
+  ].join('\n');
+  assert.equal(analyzePtxRuntimeStride(ptxRem), null, 'rem.s32 must conservatively invalidate strided provenance');
+
+  // C. rem.s32 on %tid itself must invalidate %tid provenance (no stale leak into later mul.lo.s32)
+  const ptxRemTid = [
+    '.visible .entry rem_tid(.param .u64 p_in, .param .u32 p_s, .param .u32 p_n) {',
+    '  ld.param.u64 %rd1, [p_in];',
+    '  ld.param.u32 %r2, [p_s];',
+    '  ld.param.u32 %r3, [p_n];',
+    '  mov.u32 %r1, %tid.x;',
+    '  rem.s32 %r1, %r1, %r3;',
+    '  mul.lo.s32 %r4, %r1, %r2;',
+    '  mul.wide.s32 %rd2, %r4, 4;',
+    '  add.s64 %rd3, %rd1, %rd2;',
+    '  ld.global.nc.f32 %f1, [%rd3];',
+    '  ret;',
+    '}'
+  ].join('\n');
+  assert.equal(analyzePtxRuntimeStride(ptxRemTid), null, 'rem.s32 overwriting %tid reg must invalidate %tid provenance');
+
+  // D. mul.wide.s32 with non-uniform lane-varying multiplier must conservatively invalidate (not claim linear stride)
+  const ptxNonUniMul = [
+    '.visible .entry nonuni_mul(.param .u64 p_in, .param .u32 p_s) {',
+    '  ld.param.u64 %rd1, [p_in];',
+    '  ld.param.u32 %r2, [p_s];',
+    '  mov.u32 %r1, %tid.x;',
+    '  mul.lo.s32 %r4, %r1, %r2;',
+    '  mul.wide.s32 %rd2, %r4, %r1;',
+    '  add.s64 %rd3, %rd1, %rd2;',
+    '  ld.global.nc.f32 %f1, [%rd3];',
+    '  ret;',
+    '}'
+  ].join('\n');
+  assert.equal(analyzePtxRuntimeStride(ptxNonUniMul), null, 'mul.wide.s32 by non-uniform register must conservatively invalidate linear stride');
+});
+
 
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.9.1 (2026-12-26)
+
+- **Strict LUT `match` Key Validation (`src/adapters/python/lut.mjs`)**:
+  - Defined exact supported `match` keys (`VALID_MATCH_KEYS`, plus nested `hotContext`, `wildcardCalleeIn`, and `arg0OrKwargValueIn` schemas) matching `evaluateMatchSpec()`, and validated all rules recursively in `validateLutDocument()`. Unknown keys, empty `match: {}`, or ineffective match specs (e.g. `anyOf: []`) now throw clear validation errors instead of acting as silent wildcards.
+- **Structured Malformed/Error NCU CSV & `--ncu-source-csv` Handling (`src/adapters/native/ncu.mjs`, `src/core/engine.mjs`, `src/analyzer/agent-plan.mjs`, `src/report/markdown.mjs`)**:
+  - Detected Nsight Compute profiler error preambles (e.g. `==ERROR== ERR_NVGPUCTRPERM`) and unrecognized headers in both `parseNcuCsvDetailed` (`--ncu-csv`) and `parseNcuSourceCsv` (`--ncu-source-csv`).
+  - Direct and attached `--ncu-csv` runs now emit structured JSON IR with `schemaHealth.status = "invalid"` and `agentPlan.status = "VERIFY_SCHEMA"` (never 0-byte stdout), while `--ncu-source-csv` never silently swallows error/malformed files — attaching `sourceSchemaHealth = "invalid"`, `warnings`, `uncertainty`, and `agentPlan.notes`.
+- **PTX `mul.wide.s32` Stride Propagation & `rem.s32` Conservative Boundary (`src/adapters/native/cuda.mjs`)**:
+  - Propagated provable strided/axis dependencies across `mul.wide.s32`/`mul.wide.u32` (when multiplied by a constant/uniform operand, marking `overflowStatus: "unproven_32bit_wrap"`) and `cvta.to.global.u64`, while conservatively invalidating stride and `%tid` provenance across `rem.s32`/`rem.u32` and non-uniform multiplications.
+
 ## v0.9.0 (2026-12-26)
 
 - **Unified IR `mousetrap-ir/0.4` & Objective-Agnostic `agentPlan` v2 (`schemaVersion: 2`)**:

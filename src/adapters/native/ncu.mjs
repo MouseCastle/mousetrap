@@ -579,6 +579,22 @@ export function classifyNcuKernel(rec, opts = {}) {
   };
 }
 
+function detectNcuErrorPreamble(text) {
+  const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+  for (const raw of lines.slice(0, 60)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (/^==ERROR==\b/i.test(line) || /\bERR_NVGPU[A-Z0-9_]*\b/i.test(line) || /^==WARNING==.*(?:No kernels were profiled|failed|error)/i.test(line)) {
+      return line.length > 220 ? `${line.slice(0, 217)}...` : line;
+    }
+  }
+  return null;
+}
+
+export function isNcuErrorOutput(text) {
+  return Boolean(detectNcuErrorPreamble(text)) || /^==PROF==\s+(?:Connected to process|Profiling)/im.test(String(text || '').slice(0, 4096));
+}
+
 export function parseNcuCsvDetailed(csvText, opts = {}) {
   const rows = parseCsvRows(csvText);
   // Skip ncu preamble lines (`==PROF== ...`) until header row
@@ -590,7 +606,22 @@ export function parseNcuCsvDetailed(csvText, opts = {}) {
     )
   );
   if (hdrIdx < 0) {
-    throw new Error('Unrecognized Nsight Compute CSV format (expected "Kernel Name" + "Metric Name" or raw metric columns).');
+    const errorSnippet = detectNcuErrorPreamble(csvText);
+    const diagnostic = errorSnippet
+      ? `Nsight Compute (--ncu-csv) reported an error instead of metric rows: ${errorSnippet}`
+      : 'Unrecognized or malformed Nsight Compute CSV format (expected "Kernel Name" + "Metric Name" or raw metric columns).';
+    return {
+      kernels: [],
+      uncertainty: [diagnostic],
+      schemaHealth: {
+        status: 'invalid',
+        profiler: 'ncu',
+        matchedFields: [],
+        missingCoreFields: ['kernelName', 'durationUs', 'smThroughputPct', 'dramThroughputPct'],
+        warnings: [diagnostic],
+        ...(errorSnippet ? { errorSnippet } : {})
+      }
+    };
   }
 
   const hdr = rows[hdrIdx];
@@ -990,7 +1021,26 @@ export function parseNcuSourceCsv(csvText) {
   }
 
   if (!foundAnyHeader) {
-    throw new Error('Unrecognized Nsight Compute --page source CSV (expected "Source File"/"File Name" and "Line"/"Line No"/"Source Line" columns).');
+    const errorSnippet = detectNcuErrorPreamble(csvText);
+    const diagnostic = errorSnippet
+      ? `Nsight Compute --ncu-source-csv reported an error instead of source-page metrics: ${errorSnippet}`
+      : 'Unrecognized or malformed Nsight Compute --ncu-source-csv (expected "Source File"/"File Name" and "Line"/"Line No"/"Source Line" columns).';
+    return {
+      ok: false,
+      profiler: 'ncu-source',
+      uncoalescedLines: [],
+      sourceSchemaHealth: 'invalid',
+      warnings: [diagnostic],
+      uncertainty: [diagnostic],
+      schemaHealth: {
+        status: 'invalid',
+        profiler: 'ncu-source',
+        matchedFields: [],
+        missingCoreFields: ['sourceFile', 'line', 'sectors'],
+        warnings: [diagnostic],
+        ...(errorSnippet ? { errorSnippet } : {})
+      }
+    };
   }
 
   const uncoalescedLines = [...agg.values()]
@@ -1011,7 +1061,37 @@ export function parseNcuSourceCsv(csvText) {
     warnings: uncoalescedLines.length > 0 ? [] : ['NCU --page source CSV header matched, but zero global sector line metrics were parsed.']
   };
 
-  return { ok: true, profiler: 'ncu-source', uncoalescedLines, schemaHealth };
+  return {
+    ok: true,
+    profiler: 'ncu-source',
+    uncoalescedLines,
+    sourceSchemaHealth: schemaHealth.status,
+    warnings: schemaHealth.warnings,
+    schemaHealth
+  };
+}
+
+export function analyzeNcuSourceCsvFile(sourceCsvPath) {
+  if (!sourceCsvPath) return null;
+  if (!fs.existsSync(sourceCsvPath)) {
+    const diagnostic = `NCU --ncu-source-csv file not found: ${sourceCsvPath}`;
+    return {
+      ok: false,
+      profiler: 'ncu-source',
+      uncoalescedLines: [],
+      sourceSchemaHealth: 'invalid',
+      warnings: [diagnostic],
+      uncertainty: [diagnostic],
+      schemaHealth: {
+        status: 'invalid',
+        profiler: 'ncu-source',
+        matchedFields: [],
+        missingCoreFields: ['sourceFile', 'line', 'sectors'],
+        warnings: [diagnostic]
+      }
+    };
+  }
+  return parseNcuSourceCsv(fs.readFileSync(sourceCsvPath, 'utf8'));
 }
 
 function addToBucket(map, key, val) {
@@ -1179,14 +1259,15 @@ export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = nu
   const hasInlineSourcePage = isNcuSourceCsv(csvText);
 
   let sourcePage = null;
-  if (sourceCsvPath && fs.existsSync(sourceCsvPath)) {
-    sourcePage = parseNcuSourceCsv(fs.readFileSync(sourceCsvPath, 'utf8'));
+  if (sourceCsvPath) {
+    sourcePage = analyzeNcuSourceCsvFile(sourceCsvPath);
   } else if (hasInlineSourcePage) {
-    try { sourcePage = parseNcuSourceCsv(csvText); } catch { sourcePage = null; }
+    const inlineSrc = parseNcuSourceCsv(csvText);
+    sourcePage = inlineSrc.ok ? inlineSrc : null;
   }
 
   // Standalone `--page source` CSV without kernel summary table
-  if (!hasKernelHeader && sourcePage) {
+  if (!hasKernelHeader && sourcePage && sourcePage.ok) {
     const top = sourcePage.uncoalescedLines[0] || null;
     const syntheticKernel = top
       ? classifyNcuKernel({
@@ -1202,13 +1283,14 @@ export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = nu
       totalDurationUs: 0,
       kernels: syntheticKernel ? [syntheticKernel] : [],
       uncoalescedLines: sourcePage.uncoalescedLines,
+      sourceSchemaHealth: sourcePage.sourceSchemaHealth || sourcePage.schemaHealth?.status || 'ok',
       schemaHealth: sourcePage.schemaHealth
     };
   }
 
-  const { kernels: parsed, schemaHealth } = parseNcuCsvDetailed(csvText, { gpuPreset, arch, numSms });
+  const { kernels: parsed, schemaHealth, uncertainty: mainUnc = [] } = parseNcuCsvDetailed(csvText, { gpuPreset, arch, numSms });
   let kernels = ptxKernels.length > 0 ? fusePtxAndNcu(ptxKernels, parsed, { gpuPreset, arch, numSms }) : parsed;
-  const uncoalescedLines = sourcePage?.uncoalescedLines || [];
+  const uncoalescedLines = sourcePage?.ok ? (sourcePage.uncoalescedLines || []) : [];
   const totalDurationUs = +kernels.reduce((acc, k) => acc + (k.durationUs || 0), 0).toFixed(2);
 
   if (uncoalescedLines.length > 0 && kernels.length > 0) {
@@ -1237,12 +1319,20 @@ export function analyzeNcuCsvFile({ csvPath, ptxKernels = [], sourceCsvPath = nu
     });
   }
 
+  const sourceSchemaHealth = sourcePage ? (sourcePage.sourceSchemaHealth || sourcePage.schemaHealth?.status || 'ok') : null;
+  const sourceWarnings = sourcePage && sourceSchemaHealth === 'invalid' ? (sourcePage.warnings || []) : [];
+  const warnings = [...new Set([...(schemaHealth?.warnings || []), ...sourceWarnings])];
+  const uncertainty = [...new Set([...mainUnc, ...sourceWarnings])];
+
   return {
-    ok: true,
+    ok: schemaHealth.status !== 'invalid',
     profiler: 'ncu',
     totalDurationUs,
     kernels,
     ...(uncoalescedLines.length > 0 ? { uncoalescedLines } : {}),
+    ...(sourceSchemaHealth ? { sourceSchemaHealth } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
+    ...(uncertainty.length > 0 ? { uncertainty } : {}),
     schemaHealth
   };
 }

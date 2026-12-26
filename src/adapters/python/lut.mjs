@@ -41,13 +41,129 @@ export const VALID_HOP_KINDS = [
   'sink_copy'
 ];
 
+export const VALID_MATCH_KEYS = [
+  'nodeType',
+  'minLoopDepth',
+  'maxLoopDepth',
+  'inBranch',
+  'inAsyncFunc',
+  'isAwaited',
+  'inMethodNames',
+  'inMethodClassBases',
+  'hotContext',
+  'notInContexts',
+  'resolvedCalleeIn',
+  'resolvedCalleeRegex',
+  'rawCalleeIn',
+  'wildcardCalleeIn',
+  'attrIn',
+  'attrRegex',
+  'argCount',
+  'minArgCount',
+  'maxArgCount',
+  'hasKwargs',
+  'missingKwargs',
+  'sliceKind',
+  'isRangeLen',
+  'hasSubscriptArith',
+  'kwargRegex',
+  'kwargNotEquals',
+  'arg0OrKwargRegex',
+  'ownerCalledMethodInFunc',
+  'funcNotCallingMethod',
+  'posArg0CalledMethodInFunc',
+  'anyOf'
+];
+
 const VALID_TRAIT_SET = new Set(VALID_TRAITS);
 const VALID_HOP_KIND_SET = new Set(VALID_HOP_KINDS);
+const VALID_MATCH_KEY_SET = new Set(VALID_MATCH_KEYS);
+const VALID_HOT_CONTEXT_KEYS = new Set(['minLoopDepth', 'methodNames', 'methodClassBases']);
+const VALID_WILDCARD_KEYS = new Set(['lib', 'names']);
+const VALID_ARG0_OR_KWARG_KEYS = new Set(['kwarg', 'pattern']);
 const PROJECT_LUT_FILENAMES = ['.mousetrap.lut.json', 'mousetrap.lut.json'];
 
 function compileRegex(pattern, flags = '') {
   if (!pattern) return null;
   return new RegExp(pattern, flags);
+}
+
+function validateMatchSpec(spec, ruleId, sourceLabel, pathLabel = 'match') {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}" must be a non-empty object.`);
+  }
+  const keys = Object.keys(spec);
+  if (keys.length === 0) {
+    throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}" must not be empty (would act as a wildcard).`);
+  }
+  const unknownKeys = keys.filter(k => !VALID_MATCH_KEY_SET.has(k));
+  if (unknownKeys.length > 0) {
+    throw new Error(
+      `Invalid LUT rule "${ruleId}" in ${sourceLabel}: unknown ${pathLabel} key(s) ${unknownKeys.map(k => `"${k}"`).join(', ')} (supported: ${VALID_MATCH_KEYS.join(', ')}).`
+    );
+  }
+
+  let effectivePredicateCount = 0;
+  for (const k of keys) {
+    const v = spec[k];
+    if (v == null) continue;
+    if (k === 'anyOf') {
+      if (!Array.isArray(v) || v.length === 0) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}.anyOf" must be a non-empty array of match objects.`);
+      }
+      for (let j = 0; j < v.length; j++) {
+        validateMatchSpec(v[j], ruleId, sourceLabel, `${pathLabel}.anyOf[${j}]`);
+      }
+      effectivePredicateCount++;
+      continue;
+    }
+    if (k === 'hotContext') {
+      if (typeof v !== 'object' || Array.isArray(v)) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}.hotContext" must be an object.`);
+      }
+      const badHc = Object.keys(v).filter(hk => !VALID_HOT_CONTEXT_KEYS.has(hk));
+      if (badHc.length > 0) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: unknown ${pathLabel}.hotContext key(s) ${badHc.map(hk => `"${hk}"`).join(', ')} (supported: minLoopDepth, methodNames, methodClassBases).`);
+      }
+      if (Object.keys(v).length > 0) effectivePredicateCount++;
+      continue;
+    }
+    if (k === 'wildcardCalleeIn') {
+      if (typeof v !== 'object' || Array.isArray(v)) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}.wildcardCalleeIn" must be an object.`);
+      }
+      const badWc = Object.keys(v).filter(wk => !VALID_WILDCARD_KEYS.has(wk));
+      if (badWc.length > 0) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: unknown ${pathLabel}.wildcardCalleeIn key(s) ${badWc.map(wk => `"${wk}"`).join(', ')}.`);
+      }
+      effectivePredicateCount++;
+      continue;
+    }
+    if (k === 'arg0OrKwargRegex') {
+      if (typeof v !== 'object' || Array.isArray(v)) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}.arg0OrKwargRegex" must be an object.`);
+      }
+      const badArg = Object.keys(v).filter(ak => !VALID_ARG0_OR_KWARG_KEYS.has(ak));
+      if (badArg.length > 0) {
+        throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: unknown ${pathLabel}.arg0OrKwargRegex key(s) ${badArg.map(ak => `"${ak}"`).join(', ')}.`);
+      }
+      effectivePredicateCount++;
+      continue;
+    }
+    if (Array.isArray(v)) {
+      if (v.length > 0) effectivePredicateCount++;
+    } else if (typeof v === 'object') {
+      if (Object.keys(v).length > 0) effectivePredicateCount++;
+    } else if (typeof v === 'string') {
+      if (v.length > 0) effectivePredicateCount++;
+    } else {
+      effectivePredicateCount++;
+    }
+  }
+
+  if (effectivePredicateCount === 0) {
+    throw new Error(`Invalid LUT rule "${ruleId}" in ${sourceLabel}: "${pathLabel}" contains no effective matcher predicate.`);
+  }
 }
 
 export function validateLutDocument(doc, sourceLabel = '<inline>') {
@@ -72,9 +188,10 @@ export function validateLutDocument(doc, sourceLabel = '<inline>') {
     if (!VALID_TRAIT_SET.has(r.trait)) {
       throw new Error(`Invalid LUT rule "${r.id}" in ${sourceLabel}: unknown trait "${r.trait}" (valid: ${VALID_TRAITS.join(', ')}).`);
     }
-    if (!r.match || typeof r.match !== 'object') {
+    if (!r.match || typeof r.match !== 'object' || Array.isArray(r.match)) {
       throw new Error(`Invalid LUT rule "${r.id}" in ${sourceLabel}: missing "match" object.`);
     }
+    validateMatchSpec(r.match, r.id, sourceLabel, 'match');
     if (!r.explanation || typeof r.explanation !== 'string') {
       throw new Error(`Invalid LUT rule "${r.id}" in ${sourceLabel}: missing string "explanation".`);
     }

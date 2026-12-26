@@ -267,6 +267,7 @@ function renderAgentPlanSection(agentPlan) {
   const safetyItems = safetyBlocks.map(d => `<li><code>${esc(d.target)}</code>: ${esc(d.reason)}</li>`).join('\n');
   const lowRoiItems = lowRoiWarnings.map(d => `<li><code>${esc(d.target)}</code>: ${esc(d.reason)}</li>`).join('\n');
   const verifyItems = (agentPlan.verificationSteps || []).map(v => `<li>${esc(v)}</li>`).join('\n');
+  const noteItems = (agentPlan.notes || []).map(n => `<li>${esc(n)}</li>`).join('\n');
   return `
     <section class="card">
       <h2>Agent Next-Step Plan · <span class="badge ${badgeClass(agentPlan.status)}">${esc(agentPlan.status)}</span></h2>
@@ -275,6 +276,7 @@ function renderAgentPlanSection(agentPlan) {
       ${pt ? `<div class="prio-card"><div class="prio-head"><span class="badge ${badgeClass(pt.verdict)}">${esc(pt.verdict)}</span><strong>${esc(pt.target)}</strong><span class="muted">(${esc(pt.kind)}${pt.expectedMaxWallGainPct != null ? ` · max wall gain ~${pt.expectedMaxWallGainPct}%` : ''})</span></div><div class="prio-body"><strong>Action:</strong> ${esc(pt.action)}</div></div>` : ''}
       ${safetyItems ? `<div class="warn-box"><h3>Safety Blocks (Do NOT Violate)</h3><ul>${safetyItems}</ul></div>` : ''}
       ${lowRoiItems ? `<div class="warn-box"><h3>Low-ROI Warnings</h3><ul>${lowRoiItems}</ul></div>` : ''}
+      ${noteItems ? `<div class="warn-box"><h3>Diagnostics / Notes</h3><ul>${noteItems}</ul></div>` : ''}
       ${verifyItems ? `<h3>Verification Steps</h3><ul>${verifyItems}</ul>` : ''}
     </section>`;
 }

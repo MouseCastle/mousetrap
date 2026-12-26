@@ -8,7 +8,7 @@ import { compileMsvc, resolveMsvcToolchain } from './native/msvc.mjs';
 import { compileClang, resolveClangToolchain, parseClangRemarks, parseUnixAsmForFunction } from './native/clang.mjs';
 import { compileGcc, resolveGccToolchain, parseGccRemarks } from './native/gcc.mjs';
 import { compileCuda, analyzePtxFile, analyzePtxText } from './native/cuda.mjs';
-import { analyzeNcuCsvFile, parseNcuCsv, parseNcuCsvDetailed, parseNcuSourceCsv, isNcuSourceCsv, fusePtxAndNcu } from './native/ncu.mjs';
+import { analyzeNcuCsvFile, analyzeNcuSourceCsvFile, parseNcuCsv, parseNcuCsvDetailed, parseNcuSourceCsv, isNcuSourceCsv, isNcuErrorOutput, fusePtxAndNcu } from './native/ncu.mjs';
 import { analyzeNsysCsvFile, parseNsysStatsCsv } from './native/nsys.mjs';
 import { scanPythonFile, resolvePythonInterpreter, fallbackJsPythonScan } from './python/ast-scan.mjs';
 import {
@@ -17,7 +17,8 @@ import {
   validateLutDocument,
   discoverProjectLutFiles,
   LUT_SCHEMA_VERSION,
-  VALID_TRAITS
+  VALID_TRAITS,
+  VALID_MATCH_KEYS
 } from './python/lut.mjs';
 import { parseKinetoTrace, analyzeKinetoTraceFile, isKinetoTraceObject } from './python/kineto.mjs';
 import { parseDynamoLog, analyzeDynamoLogFile, isDynamoLogText } from './python/dynamo.mjs';
@@ -101,10 +102,12 @@ export {
   analyzePtxFile,
   analyzePtxText,
   analyzeNcuCsvFile,
+  analyzeNcuSourceCsvFile,
   parseNcuCsv,
   parseNcuCsvDetailed,
   parseNcuSourceCsv,
   isNcuSourceCsv,
+  isNcuErrorOutput,
   fusePtxAndNcu,
   analyzeNsysCsvFile,
   parseNsysStatsCsv,
@@ -117,6 +120,7 @@ export {
   discoverProjectLutFiles,
   LUT_SCHEMA_VERSION,
   VALID_TRAITS,
+  VALID_MATCH_KEYS,
   parseKinetoTrace,
   analyzeKinetoTraceFile,
   isKinetoTraceObject,

@@ -632,6 +632,9 @@ export function formatAgentPlanMarkdown(agentPlan) {
       out.push(`  - \`${d.target}\`: ${d.reason}`);
     }
   }
+  if (agentPlan.notes?.length > 0) {
+    out.push(`- **Notes**: ${agentPlan.notes.join(' | ')}`);
+  }
   if (agentPlan.verificationSteps?.length > 0) {
     out.push(`- **Verification**: ${agentPlan.verificationSteps.join(' -> ')}`);
   }

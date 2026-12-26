@@ -528,11 +528,27 @@ function computeCacheResidentScaleWarning(report) {
  */
 export function buildAgentPlan(report) {
   const { doNotTouch, safetyBlocks, lowRoiWarnings } = collectDoNotTouch(report);
+  const planNotes = [];
+  const srcHealth = report?.sourceSchemaHealth || report?.ncu?.sourceSchemaHealth || null;
+  if (srcHealth === 'invalid') {
+    const srcWarns = [
+      ...(Array.isArray(report?.warnings) ? report.warnings : []),
+      ...(Array.isArray(report?.ncu?.warnings) ? report.ncu.warnings : []),
+      ...(Array.isArray(report?.uncertainty) ? report.uncertainty : []),
+      ...(Array.isArray(report?.ncu?.uncertainty) ? report.ncu.uncertainty : [])
+    ].filter(w => /ncu-source|--ncu-source-csv|page source|ERR_NVGPU/i.test(String(w)));
+    if (srcWarns.length > 0) {
+      for (const w of new Set(srcWarns)) planNotes.push(w);
+    } else {
+      planNotes.push('NCU --ncu-source-csv was invalid or contained profiler errors (sourceSchemaHealth="invalid"); per-line attribution is unavailable.');
+    }
+  }
   const baseFields = {
     schemaVersion: AGENT_PLAN_SCHEMA_VERSION,
     safetyBlocks,
     lowRoiWarnings,
-    doNotTouch
+    doNotTouch,
+    ...(planNotes.length > 0 ? { notes: planNotes } : {})
   };
 
   const runs = Array.isArray(report?.runs) ? report.runs : [];

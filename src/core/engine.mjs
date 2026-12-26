@@ -19,7 +19,9 @@ import {
   compileCuda,
   analyzePtxFile,
   analyzeNcuCsvFile,
+  analyzeNcuSourceCsvFile,
   isNcuSourceCsv,
+  isNcuErrorOutput,
   analyzeNsysCsvFile,
   scanPythonFile,
   resolvePythonInterpreter,
@@ -427,6 +429,9 @@ export function runAnalysis({
             arch: arch || resolvedPreset?.arch || null
           })
         : null;
+      const ncuSourceOnly = (!ncuCsvPath && ncuSourceCsvPath)
+        ? analyzeNcuSourceCsvFile(path.resolve(ncuSourceCsvPath))
+        : null;
       const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
 
       let perfHotspots = [];
@@ -443,6 +448,15 @@ export function runAnalysis({
         ncuReport?.schemaHealth,
         nsysReport?.schemaHealth
       ]);
+      const sourceSchemaHealth = ncuReport?.sourceSchemaHealth || ncuSourceOnly?.sourceSchemaHealth || null;
+      const ncuWarnings = [
+        ...(Array.isArray(ncuReport?.warnings) ? ncuReport.warnings : []),
+        ...(Array.isArray(ncuSourceOnly?.warnings) ? ncuSourceOnly.warnings : [])
+      ];
+      const ncuUncertainty = [
+        ...(Array.isArray(ncuReport?.uncertainty) ? ncuReport.uncertainty : []),
+        ...(Array.isArray(ncuSourceOnly?.uncertainty) ? ncuSourceOnly.uncertainty : [])
+      ];
 
       const report = {
         schema: 'mousetrap-ir/0.4',
@@ -461,6 +475,10 @@ export function runAnalysis({
         summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
         affineStrideFindings,
         ...(ncuReport ? { ncu: ncuReport } : {}),
+        ...(ncuSourceOnly?.ok && ncuSourceOnly.uncoalescedLines?.length ? { uncoalescedLines: ncuSourceOnly.uncoalescedLines } : {}),
+        ...(sourceSchemaHealth ? { sourceSchemaHealth } : {}),
+        ...(ncuWarnings.length > 0 ? { warnings: ncuWarnings } : {}),
+        ...(ncuUncertainty.length > 0 ? { uncertainty: ncuUncertainty } : {}),
         ...(nsysReport ? { nsys: nsysReport } : {}),
         ...(perfHotspots.length > 0 ? { perfHotspots } : {}),
         ...(notes.length > 0 ? { notes } : {}),
@@ -906,6 +924,7 @@ export function runAnalysis({
       ? profiler
       : (
           isNcuSourceCsv(rawHead) ||
+          isNcuErrorOutput(rawHead) ||
           (/kernel name/i.test(rawHead) && (/metric name/i.test(rawHead) || /gpu__time_duration|sm__throughput|dram(?:__|_)?throughput|hbm__throughput|l1tex__|block size|grid size/i.test(rawHead)))
             ? 'ncu'
             : 'nsys'
@@ -927,6 +946,9 @@ export function runAnalysis({
         totalDurationUs: ncu.totalDurationUs,
         kernels: ncu.kernels,
         ...(ncu.uncoalescedLines ? { uncoalescedLines: ncu.uncoalescedLines } : {}),
+        ...(ncu.sourceSchemaHealth ? { sourceSchemaHealth: ncu.sourceSchemaHealth } : {}),
+        ...(Array.isArray(ncu.warnings) && ncu.warnings.length > 0 ? { warnings: ncu.warnings } : {}),
+        ...(Array.isArray(ncu.uncertainty) && ncu.uncertainty.length > 0 ? { uncertainty: ncu.uncertainty } : {}),
         schemaHealth: ncu.schemaHealth
       };
       return emitOutputs(report);
@@ -977,8 +999,20 @@ export function runAnalysis({
           arch: targetArch
         })
       : null;
+    const ncuSourceOnly = (!ncuCsvPath && ncuSourceCsvPath)
+      ? analyzeNcuSourceCsvFile(path.resolve(ncuSourceCsvPath))
+      : null;
     const nsysReport = nsysCsvPath ? analyzeNsysCsvFile({ csvPath: path.resolve(nsysCsvPath) }) : null;
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
+    const sourceSchemaHealth = ncuReport?.sourceSchemaHealth || ncuSourceOnly?.sourceSchemaHealth || null;
+    const ncuWarnings = [
+      ...(Array.isArray(ncuReport?.warnings) ? ncuReport.warnings : []),
+      ...(Array.isArray(ncuSourceOnly?.warnings) ? ncuSourceOnly.warnings : [])
+    ];
+    const ncuUncertainty = [
+      ...(Array.isArray(ncuReport?.uncertainty) ? ncuReport.uncertainty : []),
+      ...(Array.isArray(ncuSourceOnly?.uncertainty) ? ncuSourceOnly.uncertainty : [])
+    ];
     const cudaSrcText = isCudaSource(absSource) ? fs.readFileSync(absSource, 'utf8') : '';
     const hostFindings = isCudaSource(absSource)
       ? scanHostCudaSource({ sourceText: cudaSrcText, filePath: absSource, includeSinks })
@@ -1003,6 +1037,10 @@ export function runAnalysis({
       summary: { suppressedSinksCount: hostFindings.suppressedSinksCount || 0 },
       affineStrideFindings,
       ...(mergedHealth ? { schemaHealth: mergedHealth } : {}),
+      ...(sourceSchemaHealth ? { sourceSchemaHealth } : {}),
+      ...(ncuWarnings.length > 0 ? { warnings: ncuWarnings } : {}),
+      ...(ncuUncertainty.length > 0 ? { uncertainty: ncuUncertainty } : {}),
+      ...(ncuSourceOnly?.ok && ncuSourceOnly.uncoalescedLines?.length ? { uncoalescedLines: ncuSourceOnly.uncoalescedLines } : {}),
       ...(ncuReport ? { ncu: ncuReport } : {}),
       ...(nsysReport ? { nsys: nsysReport } : {})
     };
