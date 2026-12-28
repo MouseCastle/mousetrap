@@ -8,6 +8,28 @@ MouseTrap helps engineers and AI agents investigate CPU and GPU bottlenecks in C
 
 It brings compiler diagnostics, generated code, and runtime measurements into one report. Use the CLI or MCP to inspect the evidence, then verify a proposed change against your workload’s correctness and performance requirements.
 
+<p align="center">
+  <img src="./assets/mousetrap-overview.svg" alt="MouseTrap safety block and bottleneck analysis on PyTorch Decoder.forward: protects L6 x.clone() (BLOCK_DEFENSIVE_COPY), targets L9 .item() GPU-CPU sync (PY_IMPLICIT_GPU_SYNC), and verifies edits through mousetrap_check" width="100%">
+</p>
+
+---
+
+## Agent Closed-Loop Demo (MCP · PyTorch)
+
+On a PyTorch `Decoder.forward` loop, MouseTrap separates the defensive copy that **must not be removed** (`L6 x.clone()` — `BLOCK_DEFENSIVE_COPY`, protecting caller input `x` from in-place `mul_()`) from the real GPU stall (`L9 .item()` — `PY_IMPLICIT_GPU_SYNC` & `PY_GRAPH_BREAK`). If an agent drops `x.clone()`, `mousetrap_check` blocks the edit with `SEMANTIC_DRIFT (exit 2)`; keeping `L6` and replacing `L9` with branchless `torch.where` passes with `maxAbsDiff = 0` and `inputImmutability = OK (exit 0)`.
+
+<p align="center">
+  <img src="./assets/mousetrap-demo.gif" alt="MouseTrap MCP closed-loop demo on PyTorch Decoder.forward: protects L6 BLOCK_DEFENSIVE_COPY, blocks unsafe edit with INPUT_MUTATION_VIOLATION / SEMANTIC_DRIFT (exit 2), and verifies branchless L9 PY_IMPLICIT_GPU_SYNC fix with exit 0" width="100%">
+</p>
+
+### Real CLI Execution &amp; Measured Latency (`788 ms` total)
+
+Side-by-side live code edits and verbatim CLI / `mousetrap_probe.verify_equivalence()` output captured on Linux (Node.js 22, Python 3.12, zero npm dependencies): baseline static scan (`262 ms`), unsafe-edit block (`134 ms`, `exit 2`), safe-fix equivalence pass (`139 ms`, `exit 0`), and post-fix `STATIC_CLEAN` re-scan (`252 ms`).
+
+<p align="center">
+  <img src="./assets/mousetrap-cli-live.gif" alt="Split-pane live code edits and real MouseTrap CLI capture on Linux: 262ms analyze, 134ms INPUT_MUTATION_VIOLATION block (exit 2), 139ms equivalence pass (exit 0), 252ms STATIC_CLEAN re-scan (788ms total)" width="100%">
+</p>
+
 ---
 
 ## A Real Diagnosis in One Run

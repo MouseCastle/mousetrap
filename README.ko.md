@@ -14,6 +14,30 @@
 
 MouseTrap은 컴파일 결과와 실행 중에 수집한 측정값을 한 보고서에서 비교할 수 있도록 만든 성능 분석 도구입니다. C/C++, CUDA, Python으로 작성한 코드를 대상으로 하며, 터미널에서 직접 실행하거나 MCP를 통해 코딩 에이전트와 함께 사용할 수 있습니다.
 
+<p align="center">
+  <img src="./assets/mousetrap-overview.svg" alt="PyTorch Decoder.forward에서 L6 x.clone() 안전 차단(BLOCK_DEFENSIVE_COPY)과 L9 .item() GPU-CPU 동기화(PY_IMPLICIT_GPU_SYNC)를 구분하고 mousetrap_check로 검증하는 MouseTrap 개요" width="100%">
+</p>
+
+---
+
+## 에이전트 폐루프 데모 (MCP · PyTorch)
+
+PyTorch `Decoder.forward` 루프에서 MouseTrap은 **지우면 안 되는 방어적 복사**(`L6 x.clone()` — `BLOCK_DEFENSIVE_COPY`, 후속 `mul_()`로부터 호출자 입력 `x` 보호)와 **고쳐야 할 실제 병목**(`L9 .item()` — `PY_IMPLICIT_GPU_SYNC`, `PY_GRAPH_BREAK`)을 분리합니다. 에이전트가 `x.clone()`을 성급히 삭제하면 `mousetrap_check`가 `SEMANTIC_DRIFT (exit 2)`로 차단하고, `L6`을 유지한 채 `L9`만 분기 없는 `torch.where`로 바꾸면 `maxAbsDiff = 0`, `inputImmutability = OK (exit 0)`으로 통과합니다.
+
+<p align="center">
+  <img src="./assets/mousetrap-demo.gif" alt="MouseTrap MCP 에이전트 폐루프 데모(PyTorch Decoder.forward): L6 BLOCK_DEFENSIVE_COPY 보호, 위험한 수정 SEMANTIC_DRIFT(exit 2) 차단, L9 PY_IMPLICIT_GPU_SYNC 안전 수정 exit 0 검증 통과" width="100%">
+</p>
+
+### 실제 CLI 실행 및 실측 속도 (`총 788 ms`)
+
+리눅스 환경(Node.js 22, Python 3.12, 외부 npm 의존성 없음)에서 좌측 코드 수정 과정과 우측 실제 `mousetrap` CLI·`mousetrap_probe.verify_equivalence()` 출력을 함께 캡처한 화면입니다. 기준선 정적 분석(`262 ms`), 위험 수정 차단(`134 ms`, `exit 2`), 안전 수정 동치성 통과(`139 ms`, `exit 0`), 수정 후 `STATIC_CLEAN` 재스캔(`252 ms`)까지 총 **788 ms**가 소요됩니다.
+
+<p align="center">
+  <img src="./assets/mousetrap-cli-live.gif" alt="좌측 코드 수정과 우측 MouseTrap 실제 CLI 실행 병기 캡처: 기준선 분석 262ms, INPUT_MUTATION_VIOLATION 차단 134ms(exit 2), 동치성 통과 139ms(exit 0), STATIC_CLEAN 재스캔 252ms (총 788ms)" width="100%">
+</p>
+
+---
+
 ## 두 단계 중 어디에 시간이 더 걸렸을까?
 
 [첫 번째 예제](./examples/pipeline_bench.cpp)에는 서로 다른 두 작업이 들어 있습니다. 첫 번째 작업은 누적값을 계산해 출력에 반영한 뒤, 별도의 구조체 배열을 순회하며 각 원소에서 필요한 값을 읽습니다. 두 번째 작업은 입력값에 계수를 곱하고 상수를 더하는 연산만 수행합니다.
