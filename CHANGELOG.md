@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.9.5 (2026-12-28)
+
+- **Mechanical Equivalence Contract-Weakening Gate (`CONTRACT_WEAKENED`) (`src/analyzer/critical-path.mjs`, `src/analyzer/agent-plan.mjs`, `src/report/markdown.mjs`)**:
+  - Added 6 deterministic weakening checks in `diffRuns()` whenever `baseRun.equivalence` is present (preserving 100% backward compatibility when `baseRun.equivalence` is absent): removing `verify_equivalence()`, reducing `casesTested`, relaxing or setting non-finite `rtol` / `atol`, disabling `inputImmutabilityChecked`, lowering `repeatRuns`, or weakening `unordered: false -> true`.
+  - Emits `contractWeakened: true`, `contractWeakeningReasons`, and `CONTRACT_WEAKENED: ...` in `regressions` (failing `mousetrap diff` and `mousetrap check --baseline` with existing exit code `2` and `agentPlan.status = "CONTRACT_FAILED"`), suppresses contradictory `Equivalence gate PASSED` entries in `improvements[]`, and renders `FAIL (CONTRACT_WEAKENED)` in `formatDiffMarkdown()` even when `headRun.equivalence` was removed.
+  - Fixed `evaluateCheckGate()` to recompute `agentPlan` as `CONTRACT_FAILED` when `diff` detects `CONTRACT_WEAKENED` / `SEMANTIC_DRIFT` on pre-built `report.agentPlan` (`runCheck --baseline`), and removed redundant `REGRESSION:` double-prefixes on `CONTRACT_WEAKENED:` / `SEMANTIC_DRIFT:` reasons.
+- **Reference Discipline in Agent Skill (`templates/agent/SKILL.md`)**:
+  - Added concise Phase 2/3 guidance covering Reference-First & Freeze (pinning the baseline contract via self-check), edge-case test inputs (tail lengths, zero/negative/thresholds, non-contiguous strides), and strict no-tampering rules on `SEMANTIC_DRIFT` / `CONTRACT_WEAKENED (exit 2)`.
+- **Verification**: Full `npm test` suite runs **109/109** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 49).
+
 ## v0.9.4 (2026-12-28)
 
 - **NSYS Steady-State Pinned-Host & Sync Device Allocation Churn Detection (`src/adapters/native/nsys.mjs`)**:

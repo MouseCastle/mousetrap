@@ -197,7 +197,7 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 - [**동등 작업 A/B 비교 재현 문서 (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) (영문) — 비교 계약, Clang 18 어셈블리 확인, 드리프트 주입 음성 대조군, 20회 교대 측정 원자료
 - [**분석 레퍼런스 · 툴체인 · Probe 가이드 (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) (영문) — 플랫폼별 툴체인 표, Nsight/PTX/Python 세부 정규화, `agentPlan` v2 상태표, `mousetrap_probe.h` 코드 예시, 확장 CLI
 - [**선언형 Python LUT 가이드 (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) (영문) — 프로젝트별 `.mousetrap.lut.json`(`mousetrap-lut/1`) 작성 및 검증 방법
-- [**변경 이력 (`CHANGELOG.md`)**](./CHANGELOG.md) (영문) — 버전별 수정 내역 (`v0.9.4` 이하)
+- [**변경 이력 (`CHANGELOG.md`)**](./CHANGELOG.md) (영문) — 버전별 수정 내역 (`v0.9.5` 이하)
 
 ---
 

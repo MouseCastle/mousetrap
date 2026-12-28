@@ -551,7 +551,57 @@ export function diffRuns(baseRun, headRun) {
   const headTop = (headRun.priorities || [])[0];
 
   let semanticDrift = false;
+  let contractWeakened = false;
+  const contractWeakeningReasons = [];
+  const baseEq = baseRun.equivalence || null;
   const eq = headRun.equivalence || null;
+
+  if (baseEq) {
+    if (!eq) {
+      contractWeakened = true;
+      contractWeakeningReasons.push(
+        `equivalence check removed (base had casesTested=${baseEq.casesTested ?? '?'})`
+      );
+    } else {
+      if (typeof baseEq.casesTested === 'number' && typeof eq.casesTested === 'number' && eq.casesTested < baseEq.casesTested) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`casesTested ${baseEq.casesTested} -> ${eq.casesTested}`);
+      }
+      if (
+        typeof baseEq.rtol === 'number' && Number.isFinite(baseEq.rtol) &&
+        eq.rtol != null &&
+        (typeof eq.rtol !== 'number' || !Number.isFinite(eq.rtol) || eq.rtol > baseEq.rtol)
+      ) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`rtol ${baseEq.rtol} -> ${eq.rtol}`);
+      }
+      if (
+        typeof baseEq.atol === 'number' && Number.isFinite(baseEq.atol) &&
+        eq.atol != null &&
+        (typeof eq.atol !== 'number' || !Number.isFinite(eq.atol) || eq.atol > baseEq.atol)
+      ) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`atol ${baseEq.atol} -> ${eq.atol}`);
+      }
+      if (baseEq.inputImmutabilityChecked === true && eq.inputImmutabilityChecked === false) {
+        contractWeakened = true;
+        contractWeakeningReasons.push('inputImmutabilityChecked true -> false');
+      }
+      if (typeof baseEq.repeatRuns === 'number' && typeof eq.repeatRuns === 'number' && eq.repeatRuns < baseEq.repeatRuns) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`repeatRuns ${baseEq.repeatRuns} -> ${eq.repeatRuns}`);
+      }
+      if (baseEq.unordered === false && eq.unordered === true) {
+        contractWeakened = true;
+        contractWeakeningReasons.push('unordered false -> true');
+      }
+    }
+  }
+
+  if (contractWeakened) {
+    regressions.push(`CONTRACT_WEAKENED: Equivalence contract weakened vs baseline (${contractWeakeningReasons.join('; ')})`);
+  }
+
   if (eq && eq.pass === false) {
     semanticDrift = true;
     const summary = (eq.violations || []).slice(0, 3)
@@ -561,7 +611,7 @@ export function diffRuns(baseRun, headRun) {
   } else if (headRun.pass === false) {
     semanticDrift = true;
     regressions.push(`SEMANTIC_DRIFT: Candidate run "${headRun.id}" failed functional/equivalence check (pass=false).`);
-  } else if (eq && eq.pass === true) {
+  } else if (eq && eq.pass === true && !contractWeakened) {
     improvements.push(
       `Equivalence gate PASSED (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputImmutabilityChecked ? 'OK' : 'skipped'})`
     );
@@ -575,6 +625,8 @@ export function diffRuns(baseRun, headRun) {
     wallDeltaUs,
     speedup,
     semanticDrift,
+    contractWeakened,
+    ...(contractWeakeningReasons.length > 0 ? { contractWeakeningReasons } : {}),
     ...(eq ? { equivalence: eq } : {}),
     bottleneckShift: `${baseTop?.target || 'none'} [${baseTop?.verdict || '-'}] -> ${headTop?.target || 'none'} [${headTop?.verdict || '-'}]`,
     regressions,

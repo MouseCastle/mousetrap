@@ -167,12 +167,23 @@ export function formatDiffMarkdown(diff) {
     `- **Wall**: ${diff.baseWallUs} us -> **${diff.headWallUs} us** (${diff.wallDeltaUs >= 0 ? '+' : ''}${diff.wallDeltaUs} us, **${diff.speedup}x**)`
   );
   out.push(`- **Bottleneck Shift**: ${diff.bottleneckShift}`);
-  if (diff.equivalence) {
+  if (diff.equivalence || diff.contractWeakened) {
     const eq = diff.equivalence;
-    out.push(
-      `- **Equivalence Gate**: **${eq.pass ? 'PASS' : 'FAIL (SEMANTIC_DRIFT)'}**` +
-      ` (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputMutationViolations === 0 ? 'OK' : `${eq.inputMutationViolations} violation(s)`})`
-    );
+    const weakenDetail = (diff.contractWeakeningReasons || ['equivalence check removed']).join('; ');
+    if (!eq && diff.contractWeakened) {
+      out.push(`- **Equivalence Gate**: **FAIL (CONTRACT_WEAKENED)** — ${weakenDetail}`);
+    } else if (diff.contractWeakened) {
+      const label = eq.pass ? 'FAIL (CONTRACT_WEAKENED)' : 'FAIL (SEMANTIC_DRIFT + CONTRACT_WEAKENED)';
+      out.push(
+        `- **Equivalence Gate**: **${label}**` +
+        ` (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputMutationViolations === 0 ? 'OK' : `${eq.inputMutationViolations} violation(s)`}) — ${weakenDetail}`
+      );
+    } else {
+      out.push(
+        `- **Equivalence Gate**: **${eq.pass ? 'PASS' : 'FAIL (SEMANTIC_DRIFT)'}**` +
+        ` (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputMutationViolations === 0 ? 'OK' : `${eq.inputMutationViolations} violation(s)`})`
+      );
+    }
   }
   if (diff.improvements.length > 0) {
     for (const imp of diff.improvements) out.push(`- **Improved**: ${imp}`);

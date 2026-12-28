@@ -562,17 +562,33 @@ export function buildAgentPlan(report) {
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
 
-  // 1. Contract failure (SEMANTIC_DRIFT) ALWAYS takes precedence — NEVER report clean/no-actionable on drift!
+  // 1. Contract failure (SEMANTIC_DRIFT / CONTRACT_WEAKENED) ALWAYS takes precedence — NEVER report clean/no-actionable on drift or weakening!
   const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
-  if (failedEqRun || report?.diff?.equivalence?.pass === false) {
+  const diffDrift = report?.diff?.equivalence?.pass === false || report?.diff?.semanticDrift === true;
+  const diffWeakened = report?.diff?.contractWeakened === true;
+  if (failedEqRun || diffDrift || diffWeakened) {
+    const weakenDetail = (report?.diff?.contractWeakeningReasons || []).join('; ');
+    const isWeakenedOnly = diffWeakened && !failedEqRun && !diffDrift;
+    const stopReason = isWeakenedOnly
+      ? `Equivalence contract was weakened vs baseline (CONTRACT_WEAKENED: ${weakenDetail || 'contract parameters relaxed or check removed'}); restore the baseline contract before accepting candidate changes.`
+      : (diffWeakened
+          ? `Semantic equivalence contract failed AND was weakened vs baseline (SEMANTIC_DRIFT + CONTRACT_WEAKENED: ${weakenDetail || 'contract relaxed'}); revert candidate change and restore the baseline contract.`
+          : `Semantic equivalence contract failed (${failedEqRun ? `run \`${failedEqRun.id}\`` : 'diff equivalence gate'}: SEMANTIC_DRIFT); revert candidate change before further tuning.`);
+    const verificationSteps = isWeakenedOnly
+      ? [
+          'Restore the baseline `verify_equivalence()` parameters (`casesTested`, `rtol`, `atol`, `check_input_immutability`, `repeat_runs`, `unordered`) without relaxing the oracle.',
+          'If an intentional contract change (e.g., fp32 -> fp16) was explicitly authorized by the user, re-capture a fresh `baseline.json` under the new contract first.'
+        ]
+      : [
+          'Revert the last candidate edit and inspect numerical/contract/input-immutability drift in `verify_equivalence()` output.',
+          ...(diffWeakened ? ['Restore the baseline `verify_equivalence()` contract parameters before re-testing.'] : [])
+        ];
     return {
       ...baseFields,
       status: 'CONTRACT_FAILED',
-      stopReason: `Semantic equivalence contract failed (${failedEqRun ? `run \`${failedEqRun.id}\`` : 'diff equivalence gate'}: SEMANTIC_DRIFT); revert candidate change before further tuning.`,
+      stopReason,
       primaryTarget: null,
-      verificationSteps: [
-        'Revert the last candidate edit and inspect numerical/contract/input-immutability drift in `verify_equivalence()` output.'
-      ]
+      verificationSteps
     };
   }
 
@@ -736,10 +752,16 @@ export function buildAgentPlan(report) {
  *   3 = High-severity architectural defect budget exceeded (or critical GPU_REG_SPILL)
  */
 export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, allowSafetyBlocks = false }) {
-  const agentPlan = report?.agentPlan || buildAgentPlan(report);
+  let agentPlan = report?.agentPlan || buildAgentPlan(report);
+  if (
+    (diff?.contractWeakened === true || diff?.semanticDrift === true || diff?.equivalence?.pass === false) &&
+    agentPlan.status !== 'CONTRACT_FAILED'
+  ) {
+    agentPlan = buildAgentPlan({ ...report, diff });
+  }
   const reasons = [];
 
-  // Check 1: SEMANTIC_DRIFT (live run equivalence or diff equivalence) or baseline regressions -> exit 2
+  // Check 1: SEMANTIC_DRIFT / CONTRACT_WEAKENED (live run equivalence or diff) or baseline regressions -> exit 2
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
   if (failedEqRun) {
@@ -749,7 +771,13 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
     reasons.push('SEMANTIC_DRIFT: candidate failed equivalence gate vs baseline.');
   }
   if (Array.isArray(diff?.regressions) && diff.regressions.length > 0) {
-    for (const reg of diff.regressions) reasons.push(`REGRESSION: ${reg}`);
+    for (const reg of diff.regressions) {
+      reasons.push(
+        reg.startsWith('CONTRACT_WEAKENED:') || reg.startsWith('SEMANTIC_DRIFT:')
+          ? reg
+          : `REGRESSION: ${reg}`
+      );
+    }
   }
   // Ignore observability-guarded findings in gate checks even when --include-sinks is passed
   const activeHostFindings = (report?.hostFindings || []).filter(f => f.pathRole !== 'observability-guarded');

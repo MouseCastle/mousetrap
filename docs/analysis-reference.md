@@ -51,14 +51,14 @@ Every JSON IR, Markdown, and HTML report emits one `agentPlan` (`schemaVersion: 
 | `VERIFY_CAUSE` | Hot location, topology, or overlap is unresolved — run the single probe in `verificationSteps` first |
 | `VERIFY_SCHEMA` | Profiler CSV/trace schema is incomplete, malformed, or blocked by permissions (e.g., `ERR_NVGPUCTRPERM`) |
 | `NO_USABLE_EVIDENCE` | No usable evidence was supplied or extracted |
-| `CONTRACT_FAILED` | Semantic equivalence (`SEMANTIC_DRIFT`) or required safety contract failed |
+| `CONTRACT_FAILED` | Semantic equivalence (`SEMANTIC_DRIFT`), equivalence contract weakening (`CONTRACT_WEAKENED`), or required safety contract failed |
 | `STATIC_CLEAN` | Static scan found zero architectural defects; runtime profiling is still required |
 | `NO_ACTIONABLE_FINDINGS` | Verified runtime evidence shows no remaining ranked mechanical bottlenecks within MouseTrap heuristics; evaluate against your own objective |
 
 **`mousetrap check` exit codes**:
 - `0`: Pass
 - `1`: `NO_USABLE_EVIDENCE`, incomplete schema, or safety block
-- `2`: `SEMANTIC_DRIFT` or wall-time / vectorization regression
+- `2`: `SEMANTIC_DRIFT`, `CONTRACT_WEAKENED`, or wall-time / vectorization regression
 - `3`: High-severity host-device architecture defect exceeded (`--max-arch-defects`)
 
 ---

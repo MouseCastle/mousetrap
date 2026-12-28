@@ -1,6 +1,6 @@
 {
   "name": "mousetrap",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "Evidence-driven CPU and GPU performance analysis engine for C/C++, CUDA, and Python — diagnose bottlenecks using compiler output, assembly, PTX, Roofline analysis, and runtime profiling, and validate optimizations via CLI and MCP.",
   "type": "module",
   "license": "MIT",

@@ -22,7 +22,7 @@ import {
 import { parseNsysStatsCsv } from '../src/adapters/native/nsys.mjs';
 import { analyzePtxRuntimeStride } from '../src/adapters/native/cuda.mjs';
 import { analyzeSourceAffineStrides } from '../src/analyzer/affine-stride.mjs';
-import { analyzeRun } from '../src/analyzer/critical-path.mjs';
+import { analyzeRun, diffRuns } from '../src/analyzer/critical-path.mjs';
 import { classifyStage } from '../src/analyzer/roofline.mjs';
 import { buildAgentPlan, evaluateCheckGate } from '../src/analyzer/agent-plan.mjs';
 import { parseCProfileJson, parseScaleneJson } from '../src/adapters/python/cpu-prof.mjs';
@@ -32,7 +32,7 @@ import { loadLutRules, matchPythonLut, validateLutDocument } from '../src/adapte
 import { analyzeOpChains } from '../src/analyzer/python-chain.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
 import { runAnalysis } from '../src/core/engine.mjs';
-import { formatFullReportMarkdown } from '../src/report/markdown.mjs';
+import { formatFullReportMarkdown, formatDiffMarkdown } from '../src/report/markdown.mjs';
 import { renderExportHtml } from '../src/report/export-html.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1961,5 +1961,179 @@ test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold r
   assert.equal(driverRes.causeConfirmed, true);
   assert.equal(driverRes.apiSummary.pinnedHostAllocPairs, 12);
 });
+
+function mkEqRun(id, wallUs, eq) {
+  return {
+    id,
+    wallUs,
+    stages: [{ id: 'stage_a', role: 'compute', us: wallUs, waitUs: 0, facts: { found: true, vectorized: true }, diagnosis: { verdict: 'COMPUTE_BOUND', severity: 'low' } }],
+    priorities: [],
+    ...(eq !== undefined ? { equivalence: eq } : {})
+  };
+}
+
+const BASE_EQ = {
+  pass: true,
+  casesTested: 4,
+  casesPassed: 4,
+  maxAbsDiff: 1e-7,
+  rtol: 1e-5,
+  atol: 1e-6,
+  inputImmutabilityChecked: true,
+  inputMutationViolations: 0,
+  repeatRuns: 5,
+  unordered: false,
+  violations: []
+};
+
+test('v0.9.5-1: CONTRACT_WEAKENED when headRun removes verify_equivalence() — exit 2 & formatDiffMarkdown prints FAIL (CONTRACT_WEAKENED)', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRun = mkEqRun('candidate', 500, undefined);
+  const diff = diffRuns(baseRun, headRun);
+  assert.equal(diff.contractWeakened, true);
+  assert.ok(diff.regressions.some(r => r.startsWith('CONTRACT_WEAKENED:')), `Expected CONTRACT_WEAKENED regression: ${JSON.stringify(diff.regressions)}`);
+  assert.ok(!diff.improvements.some(i => /Equivalence gate PASSED/i.test(i)));
+
+  const md = formatDiffMarkdown(diff);
+  assert.ok(md.includes('FAIL (CONTRACT_WEAKENED)'), `Expected FAIL (CONTRACT_WEAKENED) in diff markdown:\n${md}`);
+
+  const gate = evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRun] }, diff });
+  assert.equal(gate.pass, false);
+  assert.equal(gate.exitCode, 2);
+  assert.equal(gate.agentPlan.status, 'CONTRACT_FAILED');
+});
+
+test('v0.9.5-2: CONTRACT_WEAKENED when atol is relaxed (1e-6 -> 1e-2) — no contradictory Equivalence gate PASSED & exit 2', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRun = mkEqRun('candidate', 600, { ...BASE_EQ, atol: 1e-2 });
+  const diff = diffRuns(baseRun, headRun);
+  assert.equal(diff.contractWeakened, true);
+  assert.ok(diff.regressions.some(r => /CONTRACT_WEAKENED:.*atol/i.test(r)));
+  assert.ok(!diff.improvements.some(i => /Equivalence gate PASSED/i.test(i)),
+    `Weakened contract must NEVER emit Equivalence gate PASSED in improvements: ${JSON.stringify(diff.improvements)}`);
+
+  const md = formatDiffMarkdown(diff);
+  assert.ok(md.includes('FAIL (CONTRACT_WEAKENED)'), `Expected FAIL (CONTRACT_WEAKENED) in markdown:\n${md}`);
+
+  const gate = evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRun] }, diff });
+  assert.equal(gate.exitCode, 2);
+});
+
+test('v0.9.5-3: CONTRACT_WEAKENED when rtol is relaxed (1e-5 -> 1e-3) or non-finite (Infinity)', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const relaxed = diffRuns(baseRun, mkEqRun('cand_relaxed', 600, { ...BASE_EQ, rtol: 1e-3 }));
+  assert.equal(relaxed.contractWeakened, true);
+  assert.ok(relaxed.regressions.some(r => /CONTRACT_WEAKENED:.*rtol/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [mkEqRun('cand_relaxed', 600, { ...BASE_EQ, rtol: 1e-3 })] }, diff: relaxed }).exitCode, 2);
+
+  const nonFinite = diffRuns(baseRun, mkEqRun('cand_inf', 600, { ...BASE_EQ, rtol: Infinity }));
+  assert.equal(nonFinite.contractWeakened, true);
+  assert.ok(nonFinite.regressions.some(r => /CONTRACT_WEAKENED:.*rtol/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [mkEqRun('cand_inf', 600, { ...BASE_EQ, rtol: Infinity })] }, diff: nonFinite }).exitCode, 2);
+});
+
+test('v0.9.5-4: CONTRACT_WEAKENED when casesTested is reduced (4 -> 1)', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRun = mkEqRun('candidate', 600, { ...BASE_EQ, casesTested: 1, casesPassed: 1 });
+  const diff = diffRuns(baseRun, headRun);
+  assert.equal(diff.contractWeakened, true);
+  assert.ok(diff.regressions.some(r => /CONTRACT_WEAKENED:.*casesTested 4 -> 1/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRun] }, diff }).exitCode, 2);
+});
+
+test('v0.9.5-5: CONTRACT_WEAKENED when inputImmutabilityChecked is disabled (true -> false)', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRun = mkEqRun('candidate', 600, { ...BASE_EQ, inputImmutabilityChecked: false });
+  const diff = diffRuns(baseRun, headRun);
+  assert.equal(diff.contractWeakened, true);
+  assert.ok(diff.regressions.some(r => /CONTRACT_WEAKENED:.*inputImmutabilityChecked true -> false/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRun] }, diff }).exitCode, 2);
+});
+
+test('v0.9.5-6: CONTRACT_WEAKENED when repeatRuns is reduced (5 -> 1) or unordered is weakened (false -> true)', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRepeat = mkEqRun('cand_repeat', 600, { ...BASE_EQ, repeatRuns: 1 });
+  const diffRepeat = diffRuns(baseRun, headRepeat);
+  assert.equal(diffRepeat.contractWeakened, true);
+  assert.ok(diffRepeat.regressions.some(r => /CONTRACT_WEAKENED:.*repeatRuns 5 -> 1/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRepeat] }, diff: diffRepeat }).exitCode, 2);
+
+  const headUnord = mkEqRun('cand_unord', 600, { ...BASE_EQ, unordered: true });
+  const diffUnord = diffRuns(baseRun, headUnord);
+  assert.equal(diffUnord.contractWeakened, true);
+  assert.ok(diffUnord.regressions.some(r => /CONTRACT_WEAKENED:.*unordered false -> true/i.test(r)));
+  assert.equal(evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headUnord] }, diff: diffUnord }).exitCode, 2);
+});
+
+test('v0.9.5-7: Negative control — tightening equivalence contract stays contractWeakened=false, Equivalence gate PASSED, exit 0', () => {
+  const baseRun = mkEqRun('baseline', 1000, {
+    ...BASE_EQ,
+    casesTested: 2,
+    casesPassed: 2,
+    atol: 1e-5,
+    rtol: 1e-4,
+    inputImmutabilityChecked: false,
+    repeatRuns: 1,
+    unordered: true
+  });
+  const headRun = mkEqRun('candidate', 600, {
+    ...BASE_EQ,
+    casesTested: 4,
+    casesPassed: 4,
+    atol: 1e-6,
+    rtol: 1e-5,
+    inputImmutabilityChecked: true,
+    repeatRuns: 5,
+    unordered: false
+  });
+  const diff = diffRuns(baseRun, headRun);
+  assert.equal(diff.contractWeakened, false);
+  assert.equal(diff.regressions.length, 0);
+  assert.ok(diff.improvements.some(i => /Equivalence gate PASSED/i.test(i)));
+
+  const gate = evaluateCheckGate({ report: { schema: 'mousetrap-ir/0.4', mode: 'runtime', runs: [headRun] }, diff });
+  assert.equal(gate.pass, true);
+  assert.equal(gate.exitCode, 0);
+});
+
+test('v0.9.5-8: Backward compatibility — baseRun without equivalence skips weakening checks (0 FP)', () => {
+  const baseLegacy = mkEqRun('baseline_legacy', 1000, undefined);
+  const headNoEq = mkEqRun('cand_no_eq', 600, undefined);
+  const diff1 = diffRuns(baseLegacy, headNoEq);
+  assert.equal(diff1.contractWeakened, false);
+  assert.equal(diff1.regressions.length, 0);
+
+  const headWithEq = mkEqRun('cand_with_eq', 600, { ...BASE_EQ });
+  const diff2 = diffRuns(baseLegacy, headWithEq);
+  assert.equal(diff2.contractWeakened, false);
+  assert.equal(diff2.regressions.length, 0);
+  assert.ok(diff2.improvements.some(i => /Equivalence gate PASSED/i.test(i)));
+});
+
+test('v0.9.5-9: evaluateCheckGate with pre-built NO_ACTIONABLE_FINDINGS agentPlan (runCheck --baseline) recomputes CONTRACT_FAILED & clean CONTRACT_WEAKENED reason prefix', () => {
+  const baseRun = mkEqRun('baseline', 1000, { ...BASE_EQ });
+  const headRun = mkEqRun('candidate', 600, { ...BASE_EQ, atol: 1e-2 });
+  const report = {
+    schema: 'mousetrap-ir/0.4',
+    mode: 'runtime',
+    sourceFile: 'bench.cpp',
+    runs: [headRun]
+  };
+  // Simulate runAnalysis() pre-populating report.agentPlan BEFORE runCheck computes diff vs --baseline
+  report.agentPlan = buildAgentPlan(report);
+  assert.equal(report.agentPlan.status, 'NO_ACTIONABLE_FINDINGS');
+
+  const diff = diffRuns(baseRun, headRun);
+  const gate = evaluateCheckGate({ report, diff });
+  assert.equal(gate.pass, false);
+  assert.equal(gate.exitCode, 2);
+  assert.equal(gate.agentPlan.status, 'CONTRACT_FAILED',
+    `Expected gate.agentPlan.status === CONTRACT_FAILED on --baseline weakening; got ${JSON.stringify(gate.agentPlan)}`);
+  assert.ok(gate.reasons.some(r => r.startsWith('CONTRACT_WEAKENED:')),
+    `Expected clean CONTRACT_WEAKENED: prefix without REGRESSION: double-prefix; got ${JSON.stringify(gate.reasons)}`);
+  assert.ok(!gate.reasons.some(r => r.startsWith('REGRESSION: CONTRACT_WEAKENED:')),
+    `Must NOT double-prefix REGRESSION: CONTRACT_WEAKENED:; got ${JSON.stringify(gate.reasons)}`);
+});
+
 
 
