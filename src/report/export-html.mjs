@@ -28,6 +28,8 @@ function badgeClass(verdict) {
     case 'PY_CPU_STARVATION':
     case 'PY_INTERPRETER_LOOP_BOUND':
     case 'WARN_ATTR_PTR_REBIND':
+    case 'PINNED_HOST_ALLOC_CHURN':
+    case 'GPU_ALLOC_CHURN':
     case 'ACTION_REQUIRED': return 'b-high';
     case 'SYNC_OVERHEAD':
     case 'COMPUTE_BOUND':

@@ -1800,4 +1800,166 @@ test('v0.9.3-3: full live L4 PyTorch CUDA Graph trace suppresses invalid ratioSy
     `Graph workload with >=35% steady sync share must still flag GPU_SYNC_STALL; got ${syncHeavy.verdict}`);
 });
 
+test('v0.9.4-1: NSYS confirmed steady-state pinned-host alloc churn (33x cudaMallocHost/cudaFreeHost = 1.409s) emits PINNED_HOST_ALLOC_CHURN + ACTION_REQUIRED + HTML badge', () => {
+  const pinnedChurnCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '55.0,1043000000,33,31606060.6,31000000.0,18000000,45000000,6000000.0,cudaMallocHost',
+    '19.3,366000000,33,11090909.1,10500000.0,6000000,19000000,3000000.0,cudaFreeHost',
+    '20.0,379000000,4200,90238.1,85000.0,10000,300000,20000.0,cudaLaunchKernel',
+    '5.7,108000000,120,900000.0,850000.0,200000,2000000,200000.0,cudaStreamSynchronize',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,7200000000,4200,1714285.7,1680000.0,900000,2800000,300000.0,void matmul_q_kernel<float>(int)',
+    '',
+    'Time (%),Total Time (ns),Count,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Operation',
+    '100.0,45000000,66,681818.2,650000.0,300000,1200000,150000.0,[CUDA memcpy Host-to-Device]'
+  ].join('\n');
+
+  const parsed = parseNsysStatsCsv(pinnedChurnCsv);
+  assert.equal(parsed.verdict, 'PINNED_HOST_ALLOC_CHURN',
+    `Expected PINNED_HOST_ALLOC_CHURN on 33x cudaMallocHost/cudaFreeHost churn; got ${parsed.verdict}`);
+  assert.equal(parsed.causeConfirmed, true);
+  assert.equal(parsed.apiSummary.pinnedHostAllocPairs, 33);
+  assert.equal(parsed.apiSummary.pinnedHostAllocCount, 33);
+  assert.equal(parsed.apiSummary.pinnedHostFreeCount, 33);
+  assert.equal(parsed.apiSummary.pinnedHostAllocUs, 1409000);
+  assert.ok(parsed.apiSummary.pinnedHostAllocShareOfApiPct >= 74.0);
+  assert.ok(parsed.findings.some(f => /33.*pair|pinned/i.test(f)));
+  assert.ok(parsed.uncertainty.some(u => /interval|overlap|idle/i.test(u)));
+
+  const report = { schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'pinned_churn.csv', ...parsed };
+  const plan = buildAgentPlan(report);
+  assert.equal(plan.status, 'ACTION_REQUIRED');
+  assert.equal(plan.primaryTarget.verdict, 'PINNED_HOST_ALLOC_CHURN');
+  assert.equal(plan.primaryTarget.causeConfirmed, true);
+  assert.ok(plan.primaryTarget.requiredContractChecks.some(c => /verify_equivalence/i.test(c) && /pool|alias|isolat/i.test(c)),
+    `Expected pooling/aliasing contract check: ${JSON.stringify(plan.primaryTarget.requiredContractChecks)}`);
+
+  const html = renderExportHtml({ ...report, agentPlan: plan });
+  assert.ok(html.includes('badge b-high">PINNED_HOST_ALLOC_CHURN'),
+    'HTML export must render PINNED_HOST_ALLOC_CHURN with b-high badge');
+});
+
+test('v0.9.4-2: NSYS medium-tier pinned-host alloc pairs (3 <= pairs <= 8) emits PINNED_HOST_ALLOC_CHURN with causeConfirmed=false and VERIFY_CAUSE', () => {
+  const mediumPinnedCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '48.0,120000000,5,24000000.0,23000000.0,18000000,30000000,4000000.0,cudaHostAlloc',
+    '16.0,40000000,5,8000000.0,8000000.0,5000000,12000000,2000000.0,cudaFreeHost',
+    '36.0,90000000,600,150000.0,140000.0,50000,300000,30000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,1000000000,600,1666666.7,1600000.0,1000000,2400000,250000.0,void compute_stage<float>(int)'
+  ].join('\n');
+
+  const parsed = parseNsysStatsCsv(mediumPinnedCsv);
+  assert.equal(parsed.verdict, 'PINNED_HOST_ALLOC_CHURN');
+  assert.equal(parsed.causeConfirmed, false, '3 <= pairs <= 8 must remain causeConfirmed=false (could be N-stream pool)');
+  assert.equal(parsed.apiSummary.pinnedHostAllocPairs, 5);
+
+  const plan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'med_pinned.csv', ...parsed });
+  assert.equal(plan.status, 'VERIFY_CAUSE');
+  assert.equal(plan.primaryTarget.verdict, 'PINNED_HOST_ALLOC_CHURN');
+  assert.equal(plan.primaryTarget.causeConfirmed, false);
+  assert.ok(plan.primaryTarget.requiredContractChecks.some(c => /cuda_api_trace/i.test(c) && /cuda_gpu_trace/i.test(c)),
+    `Expected timeline verification contract check: ${JSON.stringify(plan.primaryTarget.requiredContractChecks)}`);
+});
+
+test('v0.9.4-3: NSYS sync device churn (24x cudaMalloc/cudaFree) emits GPU_ALLOC_CHURN + ACTION_REQUIRED while cudaMallocAsync/cudaFreeAsync stays clean', () => {
+  const syncDevChurnCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '45.7,320000000,24,13333333.3,13000000.0,9000000,20000000,2500000.0,cudaMalloc',
+    '20.0,140000000,24,5833333.3,5500000.0,3000000,9000000,1200000.0,cudaFree',
+    '34.3,240000000,1200,200000.0,190000.0,80000,400000,40000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,2000000000,1200,1666666.7,1650000.0,1200000,2200000,200000.0,void dense_gemm<float>(int)'
+  ].join('\n');
+
+  const syncRes = parseNsysStatsCsv(syncDevChurnCsv);
+  assert.equal(syncRes.verdict, 'GPU_ALLOC_CHURN');
+  assert.equal(syncRes.causeConfirmed, true);
+  assert.equal(syncRes.apiSummary.deviceSyncAllocPairs, 24);
+  assert.equal(syncRes.apiSummary.deviceSyncAllocUs, 460000);
+  const syncPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'sync_dev.csv', ...syncRes });
+  assert.equal(syncPlan.status, 'ACTION_REQUIRED');
+  assert.equal(syncPlan.primaryTarget.verdict, 'GPU_ALLOC_CHURN');
+
+  // Stream-ordered cudaMallocAsync / cudaFreeAsync must NOT trigger GPU_ALLOC_CHURN
+  const asyncDevCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '45.7,320000000,24,13333333.3,13000000.0,9000000,20000000,2500000.0,cudaMallocAsync',
+    '20.0,140000000,24,5833333.3,5500000.0,3000000,9000000,1200000.0,cudaFreeAsync',
+    '34.3,240000000,1200,200000.0,190000.0,80000,400000,40000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,2000000000,1200,1666666.7,1650000.0,1200000,2200000,200000.0,void dense_gemm<float>(int)'
+  ].join('\n');
+  const asyncRes = parseNsysStatsCsv(asyncDevCsv);
+  assert.notEqual(asyncRes.verdict, 'GPU_ALLOC_CHURN',
+    `Stream-ordered cudaMallocAsync/cudaFreeAsync must NOT trigger GPU_ALLOC_CHURN; got ${asyncRes.verdict}`);
+  assert.equal(asyncRes.apiSummary.deviceSyncAllocPairs, 0);
+});
+
+test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold resize, <5ms micro-alloc) produce 0 FP while Driver API cuMemAllocHost_v2 is detected', () => {
+  // A. 2-stream startup/teardown pinned pool (pairs === 2 -> stays in allocInitUs, NO PINNED_HOST_ALLOC_CHURN)
+  const twoStreamPoolCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '75.0,145500000,2,72750000.0,72750000.0,70000000,75500000,3800000.0,cudaHostAlloc',
+    '4.8,9400000,2,4700000.0,4700000.0,4500000,4900000,280000.0,cudaFreeHost',
+    '20.2,39200000,120,326666.7,320000.0,200000,500000,40000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,73100000,120,609166.7,600000.0,500000,750000,50000.0,void stream_work<float>(int)'
+  ].join('\n');
+  const twoStreamRes = parseNsysStatsCsv(twoStreamPoolCsv);
+  assert.notEqual(twoStreamRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
+    `2-stream startup/teardown pinned pool (pairs=2) must NOT trigger PINNED_HOST_ALLOC_CHURN; got ${twoStreamRes.verdict}`);
+  assert.equal(twoStreamRes.apiSummary.pinnedHostAllocPairs, 2);
+  assert.ok(twoStreamRes.apiSummary.allocInitUs >= 154900, 'pairs=2 startup/teardown pool must remain in allocInitUs');
+
+  // B. Cold dynamic resize (10x cudaMallocHost, 0x cudaFreeHost -> pairs === 0 -> NO PINNED_HOST_ALLOC_CHURN)
+  const coldResizeCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '80.0,120000000,10,12000000.0,11500000.0,8000000,18000000,2000000.0,cudaMallocHost',
+    '20.0,30000000,200,150000.0,145000.0,80000,250000,20000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,400000000,200,2000000.0,1950000.0,1500000,2500000,200000.0,void work_kernel<float>(int)'
+  ].join('\n');
+  const coldResizeRes = parseNsysStatsCsv(coldResizeCsv);
+  assert.notEqual(coldResizeRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
+    `Cold resize with 0 frees (pairs=0) must NOT trigger PINNED_HOST_ALLOC_CHURN; got ${coldResizeRes.verdict}`);
+  assert.equal(coldResizeRes.apiSummary.pinnedHostAllocPairs, 0);
+
+  // C. Trivial micro-alloc (12x cudaMallocHost 400 us + 12x cudaFreeHost 200 us < 5 ms, < 1% GPU -> NO PINNED_HOST_ALLOC_CHURN)
+  const microAllocCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '0.4,400000,12,33333.3,32000.0,20000,50000,5000.0,cudaMallocHost',
+    '0.2,200000,12,16666.7,16000.0,10000,25000,3000.0,cudaFreeHost',
+    '99.4,99400000,500,198800.0,195000.0,100000,300000,20000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,500000000,500,1000000.0,990000.0,800000,1200000,80000.0,void heavy_kernel<float>(int)'
+  ].join('\n');
+  const microRes = parseNsysStatsCsv(microAllocCsv);
+  assert.notEqual(microRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
+    `Trivial <5ms micro-alloc must NOT trigger PINNED_HOST_ALLOC_CHURN; got ${microRes.verdict}`);
+
+  // D. Driver API pinned host (12x cuMemAllocHost_v2 + 12x cuMemFreeHost, 200 ms, 40% API -> PINNED_HOST_ALLOC_CHURN)
+  const driverApiCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '28.0,140000000,12,11666666.7,11500000.0,8000000,16000000,2000000.0,cuMemAllocHost_v2',
+    '12.0,60000000,12,5000000.0,4900000.0,3000000,7000000,1000000.0,cuMemFreeHost',
+    '60.0,300000000,800,375000.0,370000.0,200000,600000,50000.0,cuLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,1200000000,800,1500000.0,1480000.0,1100000,2000000,150000.0,void driver_kernel<float>(int)'
+  ].join('\n');
+  const driverRes = parseNsysStatsCsv(driverApiCsv);
+  assert.equal(driverRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
+    `Driver API 12x cuMemAllocHost_v2/cuMemFreeHost must trigger PINNED_HOST_ALLOC_CHURN; got ${driverRes.verdict}`);
+  assert.equal(driverRes.causeConfirmed, true);
+  assert.equal(driverRes.apiSummary.pinnedHostAllocPairs, 12);
+});
+
 

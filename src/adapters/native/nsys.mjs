@@ -48,7 +48,7 @@ function splitNsysSections(rows) {
     if (s.kind !== 'api_or_kern') continue;
     const nameCol = s.header.findIndex(c => /^name$/i.test(c));
     const names = s.data.slice(0, 8).map(r => r[nameCol] || '').join(' ');
-    if (/\b(?:cuda(?:Launch|Stream|Device|Memcpy|Memset|Graph|Event|Malloc|Free)|cu(?:LaunchKernel|StreamSynchronize|CtxSynchronize|EventSynchronize|GraphLaunch|GraphInstantiate|Memcpy|MemAlloc|CtxCreate|LibraryLoad))\w*/.test(names)) {
+    if (/\b(?:cuda(?:Launch|Stream|Device|Memcpy|Memset|Graph|Event|Malloc|Free|Host(?:Alloc|Register|Unregister))|cu(?:LaunchKernel|StreamSynchronize|CtxSynchronize|EventSynchronize|GraphLaunch|GraphInstantiate|Memcpy|Mem(?:Alloc|Free|Host)|CtxCreate|LibraryLoad))\w*/.test(names)) {
       s.kind = 'api';
     } else {
       s.kind = 'kern';
@@ -138,15 +138,56 @@ export function parseNsysStatsCsv(csvText) {
     .filter(x => /^cudaMemcpy(?:2D|3D|Peer)?(?:_v\d+)?$/i.test(x.name))
     .reduce((a, x) => a + x.totalUs, 0).toFixed(2);
 
-  // Separate one-time setup allocations (low call count / context init / cold lazy-load launch tail) from recurring per-frame churn
+  // Separate one-time setup allocations (low call count / context init / cold lazy-load launch tail)
+  // from recurring steady-state alloc/free churn across closed CUDA Runtime & Driver API primitives.
   const ONE_TIME_ALLOC_CALL_LIMIT = 16;
-  const allocRows = apiRows.filter(x => /^cuda(?:Malloc|Free|HostAlloc|MallocAsync|FreeAsync)|^cu(?:MemAlloc|MemFree|CtxCreate|LibraryLoad)/i.test(x.name));
-  const oneTimeAllocRows = allocRows.filter(x =>
-    /^cu(?:CtxCreate|LibraryLoad)/i.test(x.name) || x.count <= ONE_TIME_ALLOC_CALL_LIMIT
-  );
-  const recurringAllocRows = allocRows.filter(x =>
-    !/^cu(?:CtxCreate|LibraryLoad)/i.test(x.name) && x.count > ONE_TIME_ALLOC_CALL_LIMIT
-  );
+  const PINNED_HOST_ALLOC_RE = /^(?:cudaMallocHost|cudaHostAlloc|cuMemAllocHost|cuMemHostAlloc|cudaHostRegister|cuMemHostRegister)(?:_v\d+)?$/i;
+  const PINNED_HOST_FREE_RE = /^(?:cudaFreeHost|cuMemFreeHost|cudaHostUnregister|cuMemHostUnregister)(?:_v\d+)?$/i;
+  const DEVICE_SYNC_ALLOC_RE = /^(?:cudaMalloc(?:Pitch|3D|Array|3DArray|Managed)?|cuMemAlloc(?:Pitch|Managed)?)(?:_v\d+)?$/i;
+  const DEVICE_SYNC_FREE_RE = /^(?:cudaFree(?:Array)?|cuMemFree)(?:_v\d+)?$/i;
+  const CTX_LIB_INIT_RE = /^cu(?:CtxCreate|LibraryLoad)/i;
+  const STREAM_ASYNC_ALLOC_RE = /^(?:cudaMallocAsync|cudaFreeAsync|cuMemAllocAsync|cuMemFreeAsync)(?:_v\d+)?$/i;
+
+  const pinnedAllocRows = apiRows.filter(x => PINNED_HOST_ALLOC_RE.test(x.name));
+  const pinnedFreeRows = apiRows.filter(x => PINNED_HOST_FREE_RE.test(x.name));
+  const pinnedHostAllocCount = pinnedAllocRows.reduce((a, x) => a + x.count, 0);
+  const pinnedHostFreeCount = pinnedFreeRows.reduce((a, x) => a + x.count, 0);
+  const pinnedHostAllocPairs = Math.min(pinnedHostAllocCount, pinnedHostFreeCount);
+  const pinnedHostAllocUs = +(
+    pinnedAllocRows.reduce((a, x) => a + x.totalUs, 0) +
+    pinnedFreeRows.reduce((a, x) => a + x.totalUs, 0)
+  ).toFixed(2);
+
+  const devSyncAllocRows = apiRows.filter(x => DEVICE_SYNC_ALLOC_RE.test(x.name));
+  const devSyncFreeRows = apiRows.filter(x => DEVICE_SYNC_FREE_RE.test(x.name));
+  const deviceSyncAllocCount = devSyncAllocRows.reduce((a, x) => a + x.count, 0);
+  const deviceSyncFreeCount = devSyncFreeRows.reduce((a, x) => a + x.count, 0);
+  const deviceSyncAllocPairs = Math.min(deviceSyncAllocCount, deviceSyncFreeCount);
+  const deviceSyncAllocUs = +(
+    devSyncAllocRows.reduce((a, x) => a + x.totalUs, 0) +
+    devSyncFreeRows.reduce((a, x) => a + x.totalUs, 0)
+  ).toFixed(2);
+
+  const pinnedFamilyRecurring = pinnedHostAllocPairs >= 3;
+  const devSyncFamilyRecurring = deviceSyncAllocPairs >= 3;
+
+  const oneTimeAllocRows = [];
+  const recurringAllocRows = [];
+  for (const x of apiRows) {
+    if (CTX_LIB_INIT_RE.test(x.name)) {
+      oneTimeAllocRows.push(x);
+    } else if (PINNED_HOST_ALLOC_RE.test(x.name) || PINNED_HOST_FREE_RE.test(x.name)) {
+      if (pinnedFamilyRecurring || x.count > ONE_TIME_ALLOC_CALL_LIMIT) recurringAllocRows.push(x);
+      else oneTimeAllocRows.push(x);
+    } else if (DEVICE_SYNC_ALLOC_RE.test(x.name) || DEVICE_SYNC_FREE_RE.test(x.name)) {
+      if (devSyncFamilyRecurring || x.count > ONE_TIME_ALLOC_CALL_LIMIT) recurringAllocRows.push(x);
+      else oneTimeAllocRows.push(x);
+    } else if (STREAM_ASYNC_ALLOC_RE.test(x.name)) {
+      // Stream-ordered async allocations are excluded from sync alloc churn verdicts;
+      // keep low-count setup calls in one-time init.
+      if (x.count <= ONE_TIME_ALLOC_CALL_LIMIT) oneTimeAllocRows.push(x);
+    }
+  }
   const rawAllocInitUs = +oneTimeAllocRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
   const allocInitUs = +(rawAllocInitUs + coldLaunchInitUs).toFixed(2);
   const recurringAllocUs = +recurringAllocRows.reduce((a, x) => a + x.totalUs, 0).toFixed(2);
@@ -185,6 +226,14 @@ export function parseNsysStatsCsv(csvText) {
   const graphRebuildShareOfSteadyApiPct = steadyApiUs > 0 ? +((graphRebuildUs / steadyApiUs) * 100).toFixed(1) : graphRebuildSharePct;
   const syncMemcpyShareOfSteadyApiPct = steadyApiUs > 0 ? +((syncMemcpyApiUs / steadyApiUs) * 100).toFixed(1) : syncMemcpyShareOfApiPct;
 
+  const pinnedHostAllocShareOfApiPct = totalApiUs > 0 ? +((pinnedHostAllocUs / totalApiUs) * 100).toFixed(1) : 0;
+  const pinnedHostAllocShareOfSteadyApiPct = steadyApiUs > 0 ? +((pinnedHostAllocUs / steadyApiUs) * 100).toFixed(1) : pinnedHostAllocShareOfApiPct;
+  const pinnedAllocVsGpuPct = gpuTotalUs > 0 ? +((pinnedHostAllocUs / gpuTotalUs) * 100).toFixed(1) : 0;
+
+  const deviceSyncAllocShareOfApiPct = totalApiUs > 0 ? +((deviceSyncAllocUs / totalApiUs) * 100).toFixed(1) : 0;
+  const deviceSyncAllocShareOfSteadyApiPct = steadyApiUs > 0 ? +((deviceSyncAllocUs / steadyApiUs) * 100).toFixed(1) : deviceSyncAllocShareOfApiPct;
+  const deviceAllocVsGpuPct = gpuTotalUs > 0 ? +((deviceSyncAllocUs / gpuTotalUs) * 100).toFixed(1) : 0;
+
   // Use steady-state API shares (excluding one-time cudaMalloc/ctx init & cold lazy-load launch tail)
   // in both findings and verdict when steady-state API time is non-trivial relative to GPU kernel time.
   const steadySignificant = steadyApiUs > 0 && (totalGpuKernelUs === 0 || steadyApiUs >= totalGpuKernelUs * 0.05);
@@ -194,6 +243,16 @@ export function parseNsysStatsCsv(csvText) {
     : (steadySignificant ? Math.max(launchShareOfApiPct, launchShareOfSteadyApiPct) : launchShareOfApiPct);
   const effGraphRebuildSharePct = steadySignificant ? Math.max(graphRebuildSharePct, graphRebuildShareOfSteadyApiPct) : graphRebuildSharePct;
   const effSyncMemcpySharePct = steadySignificant ? Math.max(syncMemcpyShareOfApiPct, syncMemcpyShareOfSteadyApiPct) : syncMemcpyShareOfApiPct;
+  const effPinnedAllocApiSharePct = steadySignificant ? Math.max(pinnedHostAllocShareOfApiPct, pinnedHostAllocShareOfSteadyApiPct) : pinnedHostAllocShareOfApiPct;
+  const effDeviceAllocApiSharePct = steadySignificant ? Math.max(deviceSyncAllocShareOfApiPct, deviceSyncAllocShareOfSteadyApiPct) : deviceSyncAllocShareOfApiPct;
+
+  const hasPinnedHostAllocChurn = pinnedHostAllocPairs >= 3 && pinnedHostAllocUs >= 5000 &&
+    (effPinnedAllocApiSharePct >= 15 || pinnedAllocVsGpuPct >= 5);
+  const confirmedPinnedChurn = hasPinnedHostAllocChurn && pinnedHostAllocPairs >= 9 && hasGpuWorkSection;
+
+  const hasDeviceSyncAllocChurn = deviceSyncAllocPairs >= 3 && deviceSyncAllocUs >= 5000 &&
+    (effDeviceAllocApiSharePct >= 15 || deviceAllocVsGpuPct >= 5);
+  const confirmedDeviceChurn = hasDeviceSyncAllocChurn && deviceSyncAllocPairs >= 9 && hasGpuWorkSection;
 
   const uncertainty = [
     'Nsight Systems summary CSV reports aggregate API time, GPU kernel sum, and transfer sum without event intervals; summary totals alone cannot prove stream overlap, dependency edges, or recoverable wall time.'
@@ -204,6 +263,9 @@ export function parseNsysStatsCsv(csvText) {
   if (pinnedTransferUs === 0 && pageableTransferUs === 0 && hostCrossTransferUs > 0) {
     uncertainty.push('Memory transfer summary rows did not label Pinned vs Pageable memory; verify pinned host allocation separately.');
   }
+  if (hasPinnedHostAllocChurn || hasDeviceSyncAllocChurn) {
+    uncertainty.push('Allocation churn was detected from summary-only CSV counters without per-event timestamps; exact GPU idle-gap overlap and per-request timing were not directly observed from event intervals.');
+  }
 
   const findings = [];
   if (allocInitSharePct >= 50 && allocInitUs > totalGpuKernelUs * 2) {
@@ -212,7 +274,15 @@ export function parseNsysStatsCsv(csvText) {
   if (coldLaunchInitUs > 0) {
     findings.push(`Separated cold lazy-load cudaLaunchKernel skew (${coldLaunchInitUs} us, Avg >> Med) from steady-state launch/graph replay (${steadyLaunchApiUs} us across ${eagerLaunchCount} eager / ${graphLaunchCount} graph launch calls).`);
   }
-  if (recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
+  if (hasPinnedHostAllocChurn) {
+    const gpuNote = gpuTotalUs > 0 ? `, ${pinnedAllocVsGpuPct}% of GPU work sum` : '';
+    findings.push(`Pinned-host allocation churn: ${pinnedHostAllocPairs} alloc/free pairs (${pinnedHostAllocCount} allocs / ${pinnedHostFreeCount} frees) took ${pinnedHostAllocUs} us (${pinnedHostAllocShareOfApiPct}% raw API / ${pinnedHostAllocShareOfSteadyApiPct}% steady-state${gpuNote}); pool persistent pinned host buffers across requests.`);
+  }
+  if (hasDeviceSyncAllocChurn) {
+    const gpuNote = gpuTotalUs > 0 ? `, ${deviceAllocVsGpuPct}% of GPU work sum` : '';
+    findings.push(`Synchronous device allocation churn: ${deviceSyncAllocPairs} alloc/free pairs (${deviceSyncAllocCount} allocs / ${deviceSyncFreeCount} frees) took ${deviceSyncAllocUs} us (${deviceSyncAllocShareOfApiPct}% raw API / ${deviceSyncAllocShareOfSteadyApiPct}% steady-state${gpuNote}); hoist allocations into a device pool or use stream-ordered cudaMallocAsync/cudaFreeAsync.`);
+  }
+  if (!hasPinnedHostAllocChurn && !hasDeviceSyncAllocChurn && recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
   }
   // When steady-state CUDA Graph replay already dominates (and graph launch cost is modest relative to cold init
@@ -264,6 +334,14 @@ export function parseNsysStatsCsv(csvText) {
     verdict = 'CUDA_GRAPH_REINSTANTIATE';
     causeConfirmed = hasGpuWorkSection;
     action = 'Stabilize graph node parameters/bucketed shapes so cudaGraphExecUpdate succeeds without falling back to cudaGraphInstantiate.';
+  } else if (confirmedPinnedChurn) {
+    verdict = 'PINNED_HOST_ALLOC_CHURN';
+    causeConfirmed = true;
+    action = 'Hoist and reuse a persistent pinned-host buffer pool across requests instead of calling cudaMallocHost/cudaHostAlloc/cudaFreeHost (or Driver cuMemAllocHost/cuMemFreeHost) repeatedly in steady state.';
+  } else if (confirmedDeviceChurn) {
+    verdict = 'GPU_ALLOC_CHURN';
+    causeConfirmed = true;
+    action = 'Hoist synchronous cudaMalloc/cudaFree (or cuMemAlloc/cuMemFree) out of steady-state loops into a persistent device arena/pool or switch to stream-ordered cudaMallocAsync/cudaFreeAsync.';
   } else if (isTinyKernelLaunchBound) {
     verdict = 'GPU_LAUNCH_BOUND';
     action = 'Capture steady-state token-decode step in a CUDA Graph or fuse adjacent small kernels (norm/RoPE/elementwise).';
@@ -282,6 +360,14 @@ export function parseNsysStatsCsv(csvText) {
     verdict = hasGpuWorkSection ? 'COMM_EXPOSED_BOUND' : 'GPU_VERIFY_OVERLAP';
     causeConfirmed = hasGpuWorkSection;
     action = 'Convert synchronous cudaMemcpy to pinned host memory + cudaMemcpyAsync on a dedicated non-blocking stream.';
+  } else if (hasPinnedHostAllocChurn) {
+    verdict = 'PINNED_HOST_ALLOC_CHURN';
+    causeConfirmed = false;
+    action = 'Summary CSV shows moderate pinned-host alloc/free pairs (or lacks GPU work sections); capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` to distinguish one-time N-stream pool startup/teardown from per-request churn before refactoring.';
+  } else if (hasDeviceSyncAllocChurn) {
+    verdict = 'GPU_ALLOC_CHURN';
+    causeConfirmed = false;
+    action = 'Summary CSV shows moderate synchronous device alloc/free pairs (or lacks GPU work sections); capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` to verify whether allocations occur repeatedly in steady state vs one-time setup/teardown.';
   } else if (significantCrossTransfer) {
     verdict = 'GPU_VERIFY_OVERLAP';
     causeConfirmed = false;
@@ -358,7 +444,19 @@ export function parseNsysStatsCsv(csvText) {
       graphRebuildShareOfSteadyApiPct,
       syncMemcpyApiUs,
       syncMemcpyShareOfApiPct,
-      syncMemcpyShareOfSteadyApiPct
+      syncMemcpyShareOfSteadyApiPct,
+      pinnedHostAllocUs,
+      pinnedHostAllocCount,
+      pinnedHostFreeCount,
+      pinnedHostAllocPairs,
+      pinnedHostAllocShareOfApiPct,
+      pinnedHostAllocShareOfSteadyApiPct,
+      deviceSyncAllocUs,
+      deviceSyncAllocCount,
+      deviceSyncFreeCount,
+      deviceSyncAllocPairs,
+      deviceSyncAllocShareOfApiPct,
+      deviceSyncAllocShareOfSteadyApiPct
     },
     kernelSummary: {
       totalGpuKernelUs,

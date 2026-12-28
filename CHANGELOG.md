@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.4 (2026-12-28)
+
+- **NSYS Steady-State Pinned-Host & Sync Device Allocation Churn Detection (`src/adapters/native/nsys.mjs`)**:
+  - Tracked paired CUDA Runtime & Driver allocation/free families (with optional `(?:_v\d+)?` suffixes): pinned-host (`cudaMallocHost`/`cudaHostAlloc`/`cuMemAllocHost`/`cuMemHostAlloc`/`cudaHostRegister`/`cuMemHostRegister` + free/unregister) and synchronous device (`cudaMalloc*`/`cuMemAlloc*` + `cudaFree*`/`cuMemFree`), explicitly excluding stream-ordered `*Async` allocations (`cudaMallocAsync`/`cudaFreeAsync`).
+  - Separated recurring paired churn (`pairs >= 3`) from one-time setup/teardown pools (`pairs <= 2`, e.g., 2-stream double-buffered pools) and cold dynamic growth (`pairs === 0`), preserving zero false positives.
+  - Added 2-tier epistemic verdict gates: **`PINNED_HOST_ALLOC_CHURN`** and **`GPU_ALLOC_CHURN`** emit `causeConfirmed: true` (`ACTION_REQUIRED`) when `pairs >= 9 && hasGpuWorkSection` (and `>= 5 ms` with `>= 15%` API share or `>= 5%` GPU work sum), or `causeConfirmed: false` (`VERIFY_CAUSE`) for moderate `3 <= pairs <= 8` / API-only traces with explicit `uncertainty[]` notes.
+  - Exposed additive, backward-compatible `apiSummary` fields (`pinnedHostAlloc*`, `deviceSyncAlloc*`).
+- **`agentPlan` Contract Checks & HTML Badges (`src/analyzer/agent-plan.mjs`, `src/report/export-html.mjs`)**:
+  - Tailored `agentPlan.primaryTarget.requiredContractChecks` for confirmed (buffer pooling + `verify_equivalence()` isolation/non-aliasing check + `nsys` re-capture) vs unconfirmed (`cuda_api_trace` + `cuda_gpu_trace` timeline verification) allocation churn, and added `b-high` HTML badge styling for `PINNED_HOST_ALLOC_CHURN` and `GPU_ALLOC_CHURN`.
+- **Verification**: Full `npm test` suite runs **100/100** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 40).
+
 ## v0.9.3 (2026-12-26)
 
 - **NSYS Cold Lazy-Load Launch Skew Separation & CUDA Graph Replay Guard (`src/adapters/native/nsys.mjs`)**:

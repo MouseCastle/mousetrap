@@ -174,7 +174,7 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 - [**Equivalent-Workload Case Study (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) — Exact comparison contract, Clang 18 assembly analysis, negative drift control, and 20 alternating trial measurements.
 - [**Analysis Reference, Toolchains & Probe Guide (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) — Full cross-platform toolchain matrix, Nsight/PTX/Python hardening details, `agentPlan` v2 status taxonomy, `mousetrap_probe.h` instrumentation snippet, extended CLI recipes, and planned roadmap.
 - [**Declarative Python LUT Guide (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) — Writing and validating project-local `.mousetrap.lut.json` files (`mousetrap-lut/1`).
-- [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Detailed release notes (`v0.9.3` and earlier).
+- [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Detailed release notes (`v0.9.4` and earlier).
 
 ---
 
