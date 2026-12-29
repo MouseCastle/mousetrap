@@ -1,12 +1,12 @@
 # MouseTrap
 
-**Find the bottleneck. Verify the improvement.**
+**Pinpoint cross-layer bottlenecks. Block unsafe optimizations. Verify equivalence.**
 
 English | [한국어](./README.ko.md)
 
-MouseTrap helps engineers and AI agents investigate CPU and GPU bottlenecks in C/C++, CUDA, and Python.
+MouseTrap is a zero-LLM, zero-npm-dependency **deterministic performance safety gate and cross-layer evidence engine** (CLI + MCP) for coding agents and systems engineers working across **C/C++, CUDA/PTX, and Python**.
 
-It brings compiler diagnostics, generated code, and runtime measurements into one report. Use the CLI or MCP to inspect the evidence, then verify a proposed change against your workload’s correctness and performance requirements.
+It fuses compiler diagnostics, assembly/PTX, Nsight (`ncu`/`nsys`), and Python profiler evidence to locate real host↔GPU bottlenecks, **blocks unsafe agent optimizations** (negative `safetyBlocks` and zero-probe runtime `data_ptr` alias/slot-clobber checks), and **mechanically gates edits against `SEMANTIC_DRIFT` and `CONTRACT_WEAKENED` (`exit 2`)** — abstaining (`VERIFY_CAUSE` / `VERIFY_SCHEMA`) whenever evidence is incomplete.
 
 <p align="center">
   <img src="./assets/mousetrap-overview.svg" alt="MouseTrap safety block and bottleneck analysis on PyTorch Decoder.forward: protects L6 x.clone() (BLOCK_DEFENSIVE_COPY), targets L9 .item() GPU-CPU sync (PY_IMPLICIT_GPU_SYNC), and verifies edits through mousetrap_check" width="100%">
@@ -76,6 +76,19 @@ Across 10 alternating trials (`ab` / `ba`) on Clang 18 (x86-64 Xeon, L3 45 MiB),
 
 ---
 
+## Where MouseTrap Fits
+
+MouseTrap is built to complement—not replace—security scanners, hardware profiler summarizers, and kernel synthesizers. It acts as the deterministic **safety and evidence gate** inside multi-layer Host (`Python` / `C++`) ↔ Device (`CUDA` / `PTX`) optimization loops.
+
+| Category | Representative Tools | Primary Role | Where MouseTrap Differs |
+| :--- | :--- | :--- | :--- |
+| **Security / General Static Guardrails** | Semgrep MCP, CodeQL | AppSec, vulnerability patterns, and general code rules | No profiler fusion, PTX/assembly correlation, or memory-alias performance gating |
+| **Profiler-to-MCP Digesters** | PerfDigest-MCP, Tachyon | Hardware profiler summarization (e.g., multi-vendor or SASS-level) focused on *what to speed up* | Typically no negative `safetyBlocks`, zero-probe runtime `data_ptr` clobber checks, or anti-bypass contract gates |
+| **Autonomous Kernel Synthesizers** | KernelBlaster, KernelAgent | Isolated single-kernel generation and autotuning | Heavyweight search for individual kernels rather than a lightweight deterministic gate for multi-layer application pipelines |
+| **MouseTrap** | `mousetrap` (CLI + MCP) | **Deterministic performance safety gate & cross-layer evidence engine** | Combines cross-layer diagnosis with negative `safetyBlocks`, zero-probe pointer-stability checks, `SEMANTIC_DRIFT`/`CONTRACT_WEAKENED` gating (`exit 2`), and honest abstention (`VERIFY_CAUSE`/`VERIFY_SCHEMA`) |
+
+---
+
 ## Quick Start
 
 Requires **Node.js 18+** with zero npm dependencies. Live C++/CUDA compilation uses an installed compiler (`clang++`, `g++`, `cl.exe`, or `nvcc`); external profiler analysis uses exported reports (`ncu`, `nsys`, Kineto, Scalene, `py-spy`) or Python 3 `cProfile`.
@@ -112,7 +125,7 @@ node src/cli.mjs analyze nsys_stats.csv --export-html build/nsys.html
 node src/cli.mjs analyze examples/python_pipeline_bench.py --static --lut templates/lut/pytorch.lut.json
 node src/cli.mjs analyze examples/python_pipeline_bench.py --profile-cpu --lut templates/lut/pytorch.lut.json
 
-# Gate an optimization candidate against a saved baseline (exit 2 on regression or SEMANTIC_DRIFT)
+# Gate an optimization candidate against a saved baseline (exit 2 on regression, SEMANTIC_DRIFT, or CONTRACT_WEAKENED)
 node src/cli.mjs diff build/base.json build/head.json
 node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json
 ```
@@ -123,7 +136,7 @@ node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/bas
 npm test
 ```
 
-Runs 96 tests across core engine, evidence pipeline, and real-workload regression suites (`52 + 8 + 36`).
+Runs 109 tests across core engine, evidence pipeline, and real-workload regression suites (`52 + 8 + 49`).
 
 ---
 
@@ -140,19 +153,19 @@ MouseTrap separates **static facts**, **runtime measurements**, **inferred candi
   *Additional evidence needed:* Host launch gaps, cross-stream sync barriers, CUDA Graph rebuilds, and PCIe/NVLink overlap.
 
 - **Nsight Systems (`nsys`)**  
-  *What it establishes:* Host CUDA API launch, sync, and transfer breakdown (cold `cudaMalloc` and lazy-load spikes separated; CUDA Graph replay guarded; emits `GPU_VERIFY_OVERLAP` instead of assuming sync stalls when overlap is unverified).  
-  *Additional evidence needed:* Stream timeline intervals (`cuda_gpu_trace`) to prove actual compute-transfer overlap, and per-kernel microarchitectural stalls (`ncu`).
+  *What it establishes:* Host CUDA API launch, sync, allocation, and transfer breakdown (cold `cudaMalloc` and lazy-load spikes separated; CUDA Graph replay guarded; surfaces `PINNED_HOST_ALLOC_CHURN` / `GPU_ALLOC_CHURN` and `GPU_VERIFY_OVERLAP` with `causeConfirmed: false` / `VERIFY_CAUSE` on summary-only CSVs instead of assuming recurring churn or sync stalls without timestamps).  
+  *Additional evidence needed:* Stream timeline intervals (`cuda_api_trace` + `cuda_gpu_trace`) to confirm steady-state recurring churn or compute-transfer overlap, and per-kernel microarchitectural stalls (`ncu`).
 
 - **Python Static & LUT (`.py --static`, `--lut`)**  
-  *What it establishes:* Library-agnostic AST findings, strictly validated declarative JSON LUT matches (`mousetrap-lut/1`), and static in-place safety blocks (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`). Static-only hits always keep `causeConfirmed: false` (`VERIFY_CAUSE`).  
+  *What it establishes:* Library-agnostic AST findings, strictly validated declarative JSON LUT matches (`mousetrap-lut/1`), and static in-place safety blocks (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_LOOP_SLOT_CLOBBER`). Static-only hits always keep `causeConfirmed: false` (`VERIFY_CAUSE`).  
   *Additional evidence needed:* Actual wall-time share (`--profile-cpu`, `--kineto`, `--scalene`, `--pyspy`, `--dynamo-log`, or `mousetrap_probe.py`).
 
 - **Python + Profilers**  
-  *What it establishes:* Profiler-confirmed hot lines (`>= 5%` wall), `< 5%` cold suppression, PEP 669 native attribution, import-bootstrap dilution exclusion, zero-touch tensor stride sniffing, and Kineto sync/copy correlation.  
+  *What it establishes:* Profiler-confirmed hot lines (`>= 5%` wall), `< 5%` cold suppression, PEP 669 native attribution, import-bootstrap dilution exclusion, zero-touch tensor stride and runtime pointer/slot-clobber sniffing (`RUNTIME_PTR_STABILITY_VIOLATION`, `RUNTIME_LOOP_SLOT_CLOBBER`), and Kineto sync/copy correlation.  
   *Additional evidence needed:* Native kernel microarchitecture (`ncu` / PTX) after handoff.
 
 - **Runtime Equivalence Gate (`mousetrap_probe.h` / `.py` + `diff` / `check`)**  
-  *What it establishes:* Input immutability, output schema/shape/dtype/device contract, `rtol`/`atol`/`topk` numerical parity, downstream parity, and repeat-run race checks (`SEMANTIC_DRIFT` → exit `2`).  
+  *What it establishes:* Input immutability, output schema/shape/dtype/device contract, `rtol`/`atol`/`topk` numerical parity, downstream parity, repeat-run race checks (`SEMANTIC_DRIFT` → exit `2`), and anti-bypass contract checks (`CONTRACT_WEAKENED` → exit `2` when an edit relaxes `rtol`/`atol`, shrinks `casesTested`, disables `inputImmutabilityChecked`, weakens `repeatRuns`/`unordered`, or drops `verify_equivalence()`).  
   *Additional evidence needed:* Guarantees apply **only** to the declared contract and the test inputs supplied by the caller.
 
 MouseTrap also distinguishes **latency vs. throughput**, **async launch submission vs. proven compute-transfer overlap**, and **memory allocation vs. data copy** (including protecting intentional frame-retention snapshots from false redundant-copy warnings). Whether a workload meets your latency, throughput, or cost target is always decided by the caller.
@@ -178,10 +191,10 @@ node src/cli.mjs mcp
 }
 ```
 
-- **`mousetrap_analyze`** — Diagnose CPU and GPU bottlenecks from C++, CUDA/PTX, Nsight CSV, Python/profiler traces, or multi-file projects, returning Markdown and `agentPlan` v2.
-- **`mousetrap_static_scan`** — Run a compile-only or static C++/CUDA/PTX/Python audit without executing the workload.
-- **`mousetrap_diff`** — Compare two IR snapshots for time ratios, bottleneck shifts, vectorization/fusion regressions, and `SEMANTIC_DRIFT`.
-- **`mousetrap_check`** — Gate a candidate against Roofline, host-device defects, regressions, and equivalence contracts (`exit 0/1/2/3`).
+- **`mousetrap_analyze`** — Fuse C++, CUDA/PTX, Nsight CSV, Python/profiler traces, or multi-file projects into Markdown and `agentPlan` v2 with `safetyBlocks` and honest abstention (`VERIFY_CAUSE` / `VERIFY_SCHEMA`).
+- **`mousetrap_static_scan`** — Run a compile-only or static C++/CUDA/PTX/Python audit surfacing compiler/PTX facts and negative `safetyBlocks` without executing the workload.
+- **`mousetrap_diff`** — Compare two IR snapshots for time ratios, bottleneck shifts, vectorization/fusion regressions, `SEMANTIC_DRIFT`, and `CONTRACT_WEAKENED`.
+- **`mousetrap_check`** — Gate a candidate against Roofline, host-device defects, `safetyBlocks`, regressions, `SEMANTIC_DRIFT`, and `CONTRACT_WEAKENED` (`exit 0/1/2/3`).
 
 To scaffold the bundled Agent Skill (`.agents/skills/mousetrap-workflow/SKILL.md`) into a target project:
 

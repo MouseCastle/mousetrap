@@ -1,7 +1,7 @@
 {
   "name": "mousetrap",
   "version": "0.9.5",
-  "description": "Evidence-driven CPU and GPU performance analysis engine for C/C++, CUDA, and Python — diagnose bottlenecks using compiler output, assembly, PTX, Roofline analysis, and runtime profiling, and validate optimizations via CLI and MCP.",
+  "description": "Zero-LLM deterministic performance safety gate and cross-layer evidence engine (CLI + MCP) for C/C++, CUDA, and Python — fuse compiler, PTX, Nsight, and profiler evidence while blocking unsafe edits (safetyBlocks, pointer aliasing, SEMANTIC_DRIFT, CONTRACT_WEAKENED).",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -23,7 +23,10 @@
   "keywords": [
     "performance-engineering",
     "performance-analysis",
-    "performance-optimization",
+    "performance-guardrails",
+    "semantic-equivalence",
+    "deterministic-verification",
+    "coding-agents",
     "bottleneck-analysis",
     "profiling",
     "roofline-model",

@@ -20,7 +20,7 @@ try {
 export const TOOLS = [
   {
     name: 'mousetrap_analyze',
-    description: 'Diagnose CPU and GPU performance bottlenecks in C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Nsight Compute/Systems CSV (.csv), Python scripts/traces (.py/.json), or multi-file project directories. Use when investigating slow execution, high inference latency, low throughput, memory bandwidth limits, inefficient kernels, unexpected CPU/GPU data transfers, or synchronization stalls; correlates compiler output, assembly/PTX, Roofline analysis, and runtime profiling evidence into a compact Markdown diagnosis and agentPlan v2.',
+    description: 'Fuse cross-layer CPU/GPU evidence across C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Nsight Compute/Systems CSV (.csv), Python scripts/traces (.py/.json), or multi-file projects into Markdown and agentPlan v2. Surfaces ranked bottlenecks alongside negative safetyBlocks (BLOCK_DEFENSIVE_COPY, BLOCK_LIVE_OUT_ALIAS, runtime pointer/slot-clobber guards) and honest abstention (VERIFY_CAUSE / VERIFY_SCHEMA) when evidence is incomplete.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,7 +59,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_static_scan',
-    description: 'Run compile-only or static analysis on C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Python (.py AST + declarative project LUT), or project directories without executing the workload. Surfaces compiler vectorization remarks, root-cause lines, PTX register/occupancy facts, host-device sync/transfer anti-patterns, and Python static candidates (distinct from runtime-confirmed bottlenecks).',
+    description: 'Run compile-only or static analysis on C/C++ (.cpp), CUDA/PTX (.cu/.ptx), Python (.py AST + declarative project LUT), or project directories without executing the workload. Surfaces compiler vectorization remarks, PTX register/occupancy facts, host-device sync/transfer anti-patterns, and negative safetyBlocks (BLOCK_DEFENSIVE_COPY, BLOCK_LIVE_OUT_ALIAS, BLOCK_LOOP_SLOT_CLOBBER) kept strictly distinct from runtime-confirmed causes.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -78,7 +78,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_diff',
-    description: 'Compare two saved MouseTrap IR JSON snapshots (base vs head) to verify optimization results, measure wall-time speedup, detect bottleneck shifts or performance/vectorization regressions (including C5001 -> C5002 and silent fusion regressions), and check runtime semantic equivalence (SEMANTIC_DRIFT).',
+    description: 'Compare two saved MouseTrap IR JSON snapshots (base vs head) to verify optimization results, measure wall-time speedup, detect bottleneck shifts or performance/vectorization regressions (including C5001 -> C5002 and silent fusion regressions), and enforce both runtime semantic equivalence (SEMANTIC_DRIFT) and anti-bypass contract integrity (CONTRACT_WEAKENED).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -90,7 +90,7 @@ export const TOOLS = [
   },
   {
     name: 'mousetrap_check',
-    description: 'Validate optimization candidates and architectural health against declared correctness and performance gates (Roofline, Host-Device defects, performance regressions, and runtime equivalence). Returns structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 1 = NO_USABLE_EVIDENCE/incomplete schema/safety block, 2 = SEMANTIC_DRIFT/regression, 3 = high-severity arch defect exceeded).',
+    description: 'Deterministic performance safety gate validating candidates against Roofline, Host-Device defects, negative safetyBlocks, performance regressions, runtime semantic equivalence (SEMANTIC_DRIFT), and anti-bypass contract checks (CONTRACT_WEAKENED). Returns structured { pass, exitCode, reasons, agentPlan, markdown } (exit 0 = pass, 1 = NO_USABLE_EVIDENCE/incomplete schema/safety block, 2 = SEMANTIC_DRIFT / CONTRACT_WEAKENED / regression, 3 = high-severity arch defect exceeded).',
     inputSchema: {
       type: 'object',
       properties: {

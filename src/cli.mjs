@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * mousetrap · Mechanical C++ Bottleneck Analysis Engine CLI
+ * mousetrap · Deterministic Performance Safety Gate & Cross-Layer Evidence Engine CLI (C++/CUDA/Nsight/Python)
  *
  * Commands:
- *   mousetrap analyze <file.cpp> [--include <dir>] [--static] [--peak-bw <GB/s>]
- *                                [--out <ir.json>] [--export-html <report.html>] [--json]
+ *   mousetrap analyze <file_or_dir> [options]
+ *   mousetrap check <file_or_dir> [options] [--baseline <base.json>]
  *   mousetrap diff <base.json> <head.json> [--json]
  *   mousetrap mcp
  */
@@ -25,7 +25,7 @@ try {
 } catch { /* fallback */ }
 
 function usage() {
-  console.log(`MouseTrap v${CLI_VERSION} — Cross-Platform Mechanical C++/CUDA/Nsight/Python Bottleneck Engine (CLI + MCP)
+  console.log(`MouseTrap v${CLI_VERSION} — Deterministic Performance Safety Gate & Cross-Layer Evidence Engine (C++/CUDA/Nsight/Python · CLI + MCP)
 
 Usage:
   node cli.mjs analyze <file_or_dir> [options]
@@ -69,7 +69,7 @@ Usage:
     --json                 Print IR JSON to stdout instead of Markdown
 
   node cli.mjs check <file_or_dir> [analyze options] [--baseline <base.json>] [--max-arch-defects <N=0>] [--json]
-    Exits: 0 = pass | 1 = NO_USABLE_EVIDENCE / incomplete schema / safety block | 2 = SEMANTIC_DRIFT or regression vs --baseline | 3 = high-severity arch defect exceeded
+    Exits: 0 = pass | 1 = NO_USABLE_EVIDENCE / incomplete schema / safety block | 2 = SEMANTIC_DRIFT, CONTRACT_WEAKENED, or regression vs --baseline | 3 = high-severity arch defect exceeded
   node cli.mjs diff <base.json> <head.json> [--json]
   node cli.mjs init-lut [outPath] [--template minimal|pytorch|data-etl] [--force]
   node cli.mjs init-agent [targetDir] [--domain cpp-cuda|python|mixed] [--with-bench] [--force]
