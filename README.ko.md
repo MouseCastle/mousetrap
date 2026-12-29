@@ -4,9 +4,9 @@
 
 [English](./README.md) | 한국어
 
-MouseTrap은 **C/C++, CUDA/PTX, Python** 환경에서 코딩 에이전트와 시스템 엔지니어가 사용하는 zero-LLM · 무의존성(npm 패키지 없음) **결정적 성능 안전 게이트 및 크로스레이어 증거 엔진**(CLI + MCP)입니다.
+MouseTrap은 **C/C++, CUDA/PTX, Python** 환경에서 코딩 에이전트와 시스템 엔지니어가 사용하는 zero-LLM · 무의존성(외부 npm 패키지 없음) **결정적 성능 안전 게이트 및 크로스레이어 증거 엔진**(CLI + MCP)입니다.
 
-컴파일러 진단, 어셈블리/PTX, Nsight(`ncu`/`nsys`), Python 프로파일러 증거를 하나로 결합해 호스트↔GPU 구간의 실제 병목을 짚어 주고, **위험한 에이전트 최적화를 사전에 차단**(부정적 `safetyBlocks` 및 코드 수정 없는 런타임 `data_ptr` 앨리어싱·슬롯 덮어쓰기 감지)하며, **`SEMANTIC_DRIFT`와 `CONTRACT_WEAKENED` (`exit 2`)**로 수정을 기계적으로 검증합니다. 증거가 부족할 때는 추측하지 않고 `VERIFY_CAUSE` / `VERIFY_SCHEMA`로 판단을 보류합니다.
+컴파일러 진단, 어셈블리/PTX, Nsight(`ncu`/`nsys`), Python 프로파일러 증거를 하나로 결합해 호스트↔GPU 구간의 실제 병목을 짚어 주고, **위험한 에이전트 최적화를 사전에 차단**(차단형 `safetyBlocks`와 코드 수정 없는 런타임 `data_ptr` 앨리어싱·슬롯 덮어쓰기 감지)하며, **`SEMANTIC_DRIFT`와 `CONTRACT_WEAKENED` (`exit 2`)** 기준으로 수정의 안전성을 기계적으로 검증합니다. 증거가 부족할 때는 추측하지 않고 `VERIFY_CAUSE` / `VERIFY_SCHEMA`로 판단을 보류합니다.
 
 <p align="center">
   <img src="./assets/mousetrap-overview.svg" alt="PyTorch Decoder.forward에서 L6 x.clone() 안전 차단(BLOCK_DEFENSIVE_COPY)과 L9 .item() GPU-CPU 동기화(PY_IMPLICIT_GPU_SYNC)를 구분하고 mousetrap_check로 검증하는 MouseTrap 개요" width="100%">
@@ -60,10 +60,10 @@ MouseTrap은 보안 스캐너, 하드웨어 프로파일러 요약기, 커널 �
 
 | 분류 | 대표 도구 | 주된 역할 | MouseTrap과의 차이 |
 | :--- | :--- | :--- | :--- |
-| **보안 / 일반 정적 가드레일** | Semgrep MCP, CodeQL | AppSec, 취약점 패턴, 일반 코드 규칙 검사 | 프로파일러 융합, PTX·어셈블리 연관, 메모리 앨리어싱 성능 게이팅 없음 |
-| **프로파일러 → MCP 요약기** | PerfDigest-MCP, Tachyon | 하드웨어 프로파일러 요약(멀티 벤더·SASS 수준 등)으로 *어디를 빠르게 할지* 탐색 | 보통 부정적 `safetyBlocks`, 코드 수정 없는 런타임 `data_ptr` 덮어쓰기 검사, 계약 우회 방지 게이트 없음 |
+| **보안 / 일반 정적 가드레일** | Semgrep MCP, CodeQL | AppSec, 취약점 패턴, 일반 코드 규칙 검사 | 프로파일러 융합, PTX·어셈블리 연관, 메모리 앨리어싱 기반 성능 게이팅 없음 |
+| **프로파일러 → MCP 요약기** | PerfDigest-MCP, Tachyon | 하드웨어 프로파일러 요약(멀티 벤더·SASS 수준 등)으로 *어디를 빠르게 할지* 탐색 | 보통 차단형 `safetyBlocks`, 코드 수정 없는 런타임 `data_ptr` 덮어쓰기 검사, 계약 우회 방지 게이트 없음 |
 | **자율 커널 합성기** | KernelBlaster, KernelAgent | 독립 단일 커널 생성 및 오토튜닝 | 다계층 애플리케이션 파이프라인용 경량 결정적 게이트가 아니라 개별 커널 탐색에 특화 |
-| **MouseTrap** | `mousetrap` (CLI + MCP) | **결정적 성능 안전 게이트 · 크로스레이어 증거 엔진** | 크로스레이어 진단 + 부정적 `safetyBlocks` + 무수정 포인터 안정성 검사 + `SEMANTIC_DRIFT`/`CONTRACT_WEAKENED` 게이트(`exit 2`) + 정직한 보류(`VERIFY_CAUSE`/`VERIFY_SCHEMA`) |
+| **MouseTrap** | `mousetrap` (CLI + MCP) | **결정적 성능 안전 게이트 · 크로스레이어 증거 엔진** | 크로스레이어 진단 + 차단형 `safetyBlocks` + 무수정 포인터 안정성 검사 + `SEMANTIC_DRIFT`/`CONTRACT_WEAKENED` 게이트(`exit 2`) + 근거 부족 시 판단 보류(`VERIFY_CAUSE`/`VERIFY_SCHEMA`) |
 
 ---
 
@@ -130,7 +130,7 @@ MouseTrap은 한 단계의 분석 결과만으로 병목을 단정하지 않고,
   SM·Tensor·DRAM 처리율, L1/L2 적중률, 요청당 글로벌 로드 섹터 수, 공유 메모리 뱅크 충돌, 실측 점유율, 주요 워프 스톨 원인, `--page source` 줄 단위 귀속을 확인합니다. 호스트 측 런치 공백, 스트림 간 동기화 대기, CUDA Graph 재구축, PCIe/NVLink 중첩 여부는 타임라인 분석이 필요합니다.
 
 - **Nsight Systems (`nsys`)**  
-  CPU가 CUDA API 호출(런치·동기화·할당·전송)에 쓴 시간 분포를 확인합니다. 초기 `cudaMalloc`과 지연 로딩 스파이크를 분리하고, CUDA Graph 재생 구간을 보호하며, 요약 CSV만으로는 타임스탬프가 없으므로 `PINNED_HOST_ALLOC_CHURN` / `GPU_ALLOC_CHURN`과 `GPU_VERIFY_OVERLAP`을 모두 `causeConfirmed: false` (`VERIFY_CAUSE`)로 표시해 성급한 단정을 피합니다. 실제 반복 할당 churn이나 연산-전송 중첩 여부는 같은 구간의 스트림 타임라인(`cuda_api_trace` + `cuda_gpu_trace`)으로 확인해야 합니다.
+  CPU가 CUDA API 호출(런치·동기화·할당·전송)에 쓴 시간 분포를 확인합니다. 초기 `cudaMalloc`과 지연 로딩 스파이크를 분리하고, CUDA Graph 재생 구간을 보호하며, 요약 CSV만으로는 타임스탬프가 없으므로 `PINNED_HOST_ALLOC_CHURN` / `GPU_ALLOC_CHURN`과 `GPU_VERIFY_OVERLAP`을 모두 `causeConfirmed: false` (`VERIFY_CAUSE`)로 표시해 성급한 단정을 피합니다. 실제 반복 할당·해제(churn)나 연산-전송 중첩 여부는 같은 구간의 스트림 타임라인(`cuda_api_trace` + `cuda_gpu_trace`)으로 확인해야 합니다.
 
 - **Python 정적 분석 및 LUT (`.py --static`, `--lut`)**  
   라이브러리에 종속되지 않는 AST 분석과 엄격히 검증된 선언형 JSON LUT(`mousetrap-lut/1`), 그리고 인플레이스 수정 안전 차단(`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_LOOP_SLOT_CLOBBER`)을 제공합니다. 정적 분석만으로는 실제 실행 시간 비중을 알 수 없으므로 항상 `causeConfirmed: false` (`VERIFY_CAUSE`)로 남깁니다.
@@ -184,8 +184,8 @@ MCP 클라이언트 설정에 추가할 때 `/path/to/mousetrap`은 실제 저�
 }
 ```
 
-- **`mousetrap_analyze`** — C++, CUDA/PTX, Nsight CSV, Python/프로파일러 트레이스, 다중 파일 프로젝트 증거를 결합해 `safetyBlocks`와 정직한 보류(`VERIFY_CAUSE` / `VERIFY_SCHEMA`)가 포함된 Markdown 보고서 및 `agentPlan` v2를 반환합니다.
-- **`mousetrap_static_scan`** — 워크로드를 실행하지 않고 C++/CUDA/PTX/Python 정적 분석과 부정적 `safetyBlocks`를 수행합니다.
+- **`mousetrap_analyze`** — C++, CUDA/PTX, Nsight CSV, Python/프로파일러 트레이스, 다중 파일 프로젝트 증거를 결합해 `safetyBlocks`와 근거 부족 시 판단 보류(`VERIFY_CAUSE` / `VERIFY_SCHEMA`)가 반영된 Markdown 보고서 및 `agentPlan` v2를 반환합니다.
+- **`mousetrap_static_scan`** — 워크로드를 실행하지 않고 C++/CUDA/PTX/Python 정적 분석과 차단형 `safetyBlocks` 검사를 수행합니다.
 - **`mousetrap_diff`** — 저장된 두 IR 스냅샷을 비교해 실행 시간 비율, 병목 이동, 벡터화·퓨전 회귀, `SEMANTIC_DRIFT`, `CONTRACT_WEAKENED`를 확인합니다.
 - **`mousetrap_check`** — Roofline, 호스트-디바이스 결함, `safetyBlocks`, 성능 회귀, `SEMANTIC_DRIFT`, `CONTRACT_WEAKENED` 게이트를 검증합니다(`exit 0/1/2/3`).
 
