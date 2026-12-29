@@ -1032,7 +1032,12 @@ export function parseNcuSourceCsv(csvText) {
       : (curFile || '');
     const parsedLineNo = parseInt(r[curSpec.lineCol], 10);
     const hasExplicitLine = Number.isFinite(parsedLineNo) && parsedLineNo > 0;
-    const hasAddress = curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim());
+    const rawAddr = curSpec.addressCol >= 0 ? String(r[curSpec.addressCol] || '').trim() : '';
+    const hasAddress = Boolean(rawAddr) &&
+      rawAddr !== '-' &&
+      rawAddr !== '--' &&
+      rawAddr.toLowerCase() !== 'n/a' &&
+      rawAddr.toLowerCase() !== 'none';
     const isSassChildRow = !hasExplicitLine && hasAddress && curLineNo != null;
 
     if (!rawFile || (!hasExplicitLine && !isSassChildRow)) continue;

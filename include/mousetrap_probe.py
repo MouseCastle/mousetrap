@@ -269,16 +269,25 @@ def reset_session() -> None:
     _SESSION.clear()
 
 
+def _safe_getattr(obj: Any, attr: str, default: Any = None) -> Any:
+    try:
+        return getattr(obj, attr, default)
+    except Exception:
+        return default
+
+
 def _kineto_profile_signature_score(cand: Any) -> int:
     """Return 2 if cand.profile explicitly accepts `activities`, 1 for **kwargs fallback, 0 if incompatible."""
-    if cand is None or not hasattr(cand, "ProfilerActivity"):
-        return 0
-    prof_fn = getattr(cand, "profile", None)
-    if not callable(prof_fn):
+    if cand is None:
         return 0
     try:
+        if not hasattr(cand, "ProfilerActivity"):
+            return 0
+        prof_fn = getattr(cand, "profile", None)
+        if not callable(prof_fn):
+            return 0
         sig = inspect.signature(prof_fn)
-    except (TypeError, ValueError):
+    except Exception:
         return 0
     if "activities" in sig.parameters:
         return 2
@@ -306,18 +315,18 @@ def kineto_capture(
     if profiler_mod is not None:
         if _kineto_profile_signature_score(profiler_mod) > 0:
             prof_api = profiler_mod
-            cuda_mod = getattr(profiler_mod, "cuda", None)
+            cuda_mod = _safe_getattr(profiler_mod, "cuda", None)
         else:
-            nested = getattr(profiler_mod, "profiler", None)
+            nested = _safe_getattr(profiler_mod, "profiler", None)
             if _kineto_profile_signature_score(nested) > 0:
                 prof_api = nested
-                cuda_mod = getattr(profiler_mod, "cuda", None)
+                cuda_mod = _safe_getattr(profiler_mod, "cuda", None)
     else:
         best_rank = None
         for mod_name, mod in list(sys.modules.items()):
             if mod is None:
                 continue
-            cand = getattr(mod, "profiler", None)
+            cand = _safe_getattr(mod, "profiler", None)
             sig_score = _kineto_profile_signature_score(cand)
             if sig_score <= 0:
                 continue
@@ -326,15 +335,24 @@ def kineto_capture(
             if best_rank is None or rank > best_rank:
                 best_rank = rank
                 prof_api = cand
-                cuda_mod = getattr(mod, "cuda", None)
+                cuda_mod = _safe_getattr(mod, "cuda", None)
     if prof_api is None:
         raise RuntimeError(
             "kineto_capture requires an active profiler module exposing `.profiler.profile(activities=...)` "
             "(import your ML framework first or pass `profiler_mod=...`)."
         )
 
+    if cuda_mod is None:
+        prof_mod_name = str(_safe_getattr(prof_api, "__name__", "") or "")
+        root_name = prof_mod_name.split(".", 1)[0] if prof_mod_name else ""
+        if root_name:
+            root_mod = sys.modules.get(root_name)
+            if root_mod is not None:
+                cuda_mod = _safe_getattr(root_mod, "cuda", None)
+
     activities = [prof_api.ProfilerActivity.CPU]
-    if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+    cuda_is_avail = _safe_getattr(cuda_mod, "is_available", None) if cuda_mod is not None else None
+    if callable(cuda_is_avail) and cuda_is_avail():
         if hasattr(prof_api.ProfilerActivity, "CUDA"):
             activities.append(prof_api.ProfilerActivity.CUDA)
     with prof_api.profile(

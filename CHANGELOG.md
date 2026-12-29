@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.9.7 (2026-12-29)
+
+- **Placeholder Address Handling in `ncu --page source --print-source cuda,sass` (`src/adapters/native/ncu.mjs`)**:
+  - Updated `parseNcuSourceCsv()` so literal placeholder values (`"-"`, `"--"`, `"n/a"`, `"none"`) in the `"Address"` column on CUDA summary rows are NOT treated as SASS child-row addresses, preventing 2x double-counting on live `ncu 2024.3.2` exports.
+- **`RuntimeError`-Safe Discovery & Root `.cuda` Resolution in `kineto_capture()` (`include/mousetrap_probe.py`)**:
+  - Wrapped `sys.modules` attribute lookups and signature inspection in `try / except Exception` so proxy namespace objects whose `__getattr__` raises `RuntimeError` never abort auto-discovery.
+  - When `profiler_mod` is passed directly as a submodule (e.g., `foo.profiler`), safely resolves the top-level package from `prof_api.__name__` in `sys.modules` to check `.cuda.is_available()` and include `ProfilerActivity.CUDA` (zero hardcoded framework names).
+- **Verification**: Full `npm test` suite runs **114/114** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 54).
+
 ## v0.9.6 (2026-12-29)
 
 - **Order-Independent `ncu --page source --print-source cuda,sass` Line Aggregation (`src/adapters/native/ncu.mjs`)**:

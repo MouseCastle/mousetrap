@@ -2399,5 +2399,98 @@ test('v0.9.6-3: kineto_capture() uses signature-aware discovery to skip legacy a
   });
 });
 
+// =============================================================================
+// v0.9.7 — Field Micro-Patch (ncu '-' Address placeholder & RuntimeError-safe kineto_capture)
+// =============================================================================
+
+test('v0.9.7-1: ncu 2024.3.2 cuda,sass with literal "-" Address on CUDA summary row does NOT double-count SASS child rows', () => {
+  const csvWithDashAddr = [
+    '"File Path","/workspace/strided_k1.cu"',
+    '"Function Name","strided_load_k1"',
+    '"Line No","Source","Address","Source","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive"',
+    '"8","    out[idx] = in[src];","-","-","147456","114688"',
+    '"","","0x000000c0","LDG.E.CONSTANT R4, [R2.64]","131072","114688"',
+    '"","","0x000000d0","STG.E [R6.64], R4","16384","0"'
+  ].join('\n');
+
+  const parsed = parseNcuSourceCsv(csvWithDashAddr);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.sourceSchemaHealth, 'ok');
+  assert.equal(parsed.uncoalescedLines.length, 1);
+  assert.equal(parsed.uncoalescedLines[0].line, 8);
+  assert.equal(parsed.uncoalescedLines[0].sectors, 147456,
+    `Expected exact 147456 sectors (not 2x); got ${parsed.uncoalescedLines[0].sectors}`);
+  assert.equal(parsed.uncoalescedLines[0].excessiveSectors, 114688,
+    `Expected exact 114688 excessiveSectors (not 229376); got ${parsed.uncoalescedLines[0].excessiveSectors}`);
+  assert.equal(parsed.uncoalescedLines[0].excessivePct, 77.8);
+  assert.match(parsed.uncoalescedLines[0].code, /out\[idx\] = in\[src\]/);
+});
+
+test('v0.9.7-2: kineto_capture() survives RuntimeError __getattr__ proxies in sys.modules and resolves root .cuda for direct submodule profiler_mod', () => {
+  const py = resolvePythonInterpreter();
+  assert.ok(py, 'Python 3 interpreter is required for kineto_capture test');
+  withTmpDir('mt-v097-kineto-', (dir) => {
+    const traceAuto = path.join(dir, 'trace_auto.json');
+    const traceDirect = path.join(dir, 'trace_direct.json');
+    const probeDir = path.join(ROOT, 'include');
+    const script = [
+      'import contextlib, json, sys, types',
+      `sys.path.insert(0, ${JSON.stringify(probeDir)})`,
+      'import mousetrap_probe as mt',
+      '',
+      '# (a) Hostile proxy object in sys.modules whose __getattr__ raises RuntimeError (e.g. _ClassNamespace)',
+      'class HostileProxy:',
+      '    def __getattr__(self, name):',
+      '        raise RuntimeError(f"proxy cannot resolve {name}")',
+      'sys.modules["hostile_ns_proxy"] = HostileProxy()',
+      '',
+      '# (b) Valid top-level framework root exposing .cuda + .profiler submodule (where .cuda lives ONLY on root)',
+      'mock_root = types.ModuleType("mlfw_v097")',
+      'mock_prof = types.ModuleType("mlfw_v097.profiler")',
+      'class Activity:',
+      '    CPU = "CPU"',
+      '    CUDA = "CUDA"',
+      'class FakeProf:',
+      '    def __init__(self, activities): self.activities = list(activities)',
+      '    def export_chrome_trace(self, p):',
+      '        with open(p, "w", encoding="utf-8") as f:',
+      '            json.dump({"traceEvents": [], "activities": self.activities}, f)',
+      '@contextlib.contextmanager',
+      'def profile(activities=None, with_stack=False, profile_memory=False, record_shapes=False):',
+      '    yield FakeProf(activities or [])',
+      'mock_prof.profile = profile',
+      'mock_prof.ProfilerActivity = Activity',
+      'cuda_mod = types.ModuleType("mlfw_v097.cuda")',
+      'cuda_mod.is_available = lambda: True',
+      'mock_root.profiler = mock_prof',
+      'mock_root.cuda = cuda_mod',
+      'sys.modules["mlfw_v097"] = mock_root',
+      'sys.modules["mlfw_v097.profiler"] = mock_prof',
+      '',
+      '# Auto-discovery must survive HostileProxy RuntimeError and pick up CPU + CUDA',
+      `with mt.kineto_capture(${JSON.stringify(traceAuto)}):`,
+      '    pass',
+      `with open(${JSON.stringify(traceAuto)}, "r", encoding="utf-8") as f:`,
+      '    d_auto = json.load(f)',
+      'assert d_auto["activities"] == ["CPU", "CUDA"], f"auto activities mismatch: {d_auto}"',
+      '',
+      '# Direct submodule profiler_mod=mock_root.profiler must still resolve root .cuda and include CUDA',
+      `with mt.kineto_capture(${JSON.stringify(traceDirect)}, profiler_mod=mock_root.profiler):`,
+      '    pass',
+      `with open(${JSON.stringify(traceDirect)}, "r", encoding="utf-8") as f:`,
+      '    d_direct = json.load(f)',
+      'assert d_direct["activities"] == ["CPU", "CUDA"], f"direct activities mismatch: {d_direct}"',
+      'print("OK")'
+    ].join('\n');
+
+    const res = spawnSync(py.bin, [...py.prefixArgs, '-B', '-c', script], {
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(res.status, 0, `v0.9.7-2 kineto_capture test failed (exit ${res.status}):\n${res.stderr || res.stdout}`);
+    assert.match(res.stdout, /OK/);
+  });
+});
+
 
 
