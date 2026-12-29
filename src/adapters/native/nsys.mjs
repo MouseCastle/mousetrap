@@ -248,11 +248,16 @@ export function parseNsysStatsCsv(csvText) {
 
   const hasPinnedHostAllocChurn = pinnedHostAllocPairs >= 3 && pinnedHostAllocUs >= 5000 &&
     (effPinnedAllocApiSharePct >= 15 || pinnedAllocVsGpuPct >= 5);
-  const confirmedPinnedChurn = hasPinnedHostAllocChurn && pinnedHostAllocPairs >= 9 && hasGpuWorkSection;
+  // Summary-only CSV has no per-event timestamps, so high overhead elevates priority without asserting causeConfirmed=true.
+  const highPinnedAllocOverhead = hasPinnedHostAllocChurn &&
+    (pinnedHostAllocPairs >= 9 || effPinnedAllocApiSharePct >= 30 || pinnedAllocVsGpuPct >= 15) &&
+    hasGpuWorkSection;
 
   const hasDeviceSyncAllocChurn = deviceSyncAllocPairs >= 3 && deviceSyncAllocUs >= 5000 &&
     (effDeviceAllocApiSharePct >= 15 || deviceAllocVsGpuPct >= 5);
-  const confirmedDeviceChurn = hasDeviceSyncAllocChurn && deviceSyncAllocPairs >= 9 && hasGpuWorkSection;
+  const highDeviceAllocOverhead = hasDeviceSyncAllocChurn &&
+    (deviceSyncAllocPairs >= 9 || effDeviceAllocApiSharePct >= 30 || deviceAllocVsGpuPct >= 15) &&
+    hasGpuWorkSection;
 
   const uncertainty = [
     'Nsight Systems summary CSV reports aggregate API time, GPU kernel sum, and transfer sum without event intervals; summary totals alone cannot prove stream overlap, dependency edges, or recoverable wall time.'
@@ -264,7 +269,7 @@ export function parseNsysStatsCsv(csvText) {
     uncertainty.push('Memory transfer summary rows did not label Pinned vs Pageable memory; verify pinned host allocation separately.');
   }
   if (hasPinnedHostAllocChurn || hasDeviceSyncAllocChurn) {
-    uncertainty.push('Allocation churn was detected from summary-only CSV counters without per-event timestamps; exact GPU idle-gap overlap and per-request timing were not directly observed from event intervals.');
+    uncertainty.push('Allocation overhead was observed from summary-only CSV counters without per-event timestamps; summary totals cannot distinguish one-time startup/teardown pool init from steady-state per-request churn or confirm exact GPU idle-gap overlap.');
   }
 
   const findings = [];
@@ -276,11 +281,11 @@ export function parseNsysStatsCsv(csvText) {
   }
   if (hasPinnedHostAllocChurn) {
     const gpuNote = gpuTotalUs > 0 ? `, ${pinnedAllocVsGpuPct}% of GPU work sum` : '';
-    findings.push(`Pinned-host allocation churn: ${pinnedHostAllocPairs} alloc/free pairs (${pinnedHostAllocCount} allocs / ${pinnedHostFreeCount} frees) took ${pinnedHostAllocUs} us (${pinnedHostAllocShareOfApiPct}% raw API / ${pinnedHostAllocShareOfSteadyApiPct}% steady-state${gpuNote}); pool persistent pinned host buffers across requests.`);
+    findings.push(`High pinned-host alloc/free overhead observed: ${pinnedHostAllocPairs} alloc/free pairs (${pinnedHostAllocCount} allocs / ${pinnedHostFreeCount} frees) took ${pinnedHostAllocUs} us (${pinnedHostAllocShareOfApiPct}% raw API / ${pinnedHostAllocShareOfSteadyApiPct}% steady-state${gpuNote}); summary CSV cannot distinguish startup/teardown pool init from steady-state per-request churn — verify with cuda_api_trace + cuda_gpu_trace.`);
   }
   if (hasDeviceSyncAllocChurn) {
     const gpuNote = gpuTotalUs > 0 ? `, ${deviceAllocVsGpuPct}% of GPU work sum` : '';
-    findings.push(`Synchronous device allocation churn: ${deviceSyncAllocPairs} alloc/free pairs (${deviceSyncAllocCount} allocs / ${deviceSyncFreeCount} frees) took ${deviceSyncAllocUs} us (${deviceSyncAllocShareOfApiPct}% raw API / ${deviceSyncAllocShareOfSteadyApiPct}% steady-state${gpuNote}); hoist allocations into a device pool or use stream-ordered cudaMallocAsync/cudaFreeAsync.`);
+    findings.push(`High synchronous device alloc/free overhead observed: ${deviceSyncAllocPairs} alloc/free pairs (${deviceSyncAllocCount} allocs / ${deviceSyncFreeCount} frees) took ${deviceSyncAllocUs} us (${deviceSyncAllocShareOfApiPct}% raw API / ${deviceSyncAllocShareOfSteadyApiPct}% steady-state${gpuNote}); summary CSV cannot distinguish startup/teardown setup from steady-state per-request churn — verify with cuda_api_trace + cuda_gpu_trace.`);
   }
   if (!hasPinnedHostAllocChurn && !hasDeviceSyncAllocChurn && recurringAllocUs > 0 && (recurringAllocCalls > ONE_TIME_ALLOC_CALL_LIMIT)) {
     findings.push(`Recurring device/host allocations detected in steady state: ${recurringAllocCalls} alloc/free calls (${recurringAllocUs} us); hoist allocations or use a memory pool/caching allocator.`);
@@ -334,14 +339,14 @@ export function parseNsysStatsCsv(csvText) {
     verdict = 'CUDA_GRAPH_REINSTANTIATE';
     causeConfirmed = hasGpuWorkSection;
     action = 'Stabilize graph node parameters/bucketed shapes so cudaGraphExecUpdate succeeds without falling back to cudaGraphInstantiate.';
-  } else if (confirmedPinnedChurn) {
+  } else if (highPinnedAllocOverhead) {
     verdict = 'PINNED_HOST_ALLOC_CHURN';
-    causeConfirmed = true;
-    action = 'Hoist and reuse a persistent pinned-host buffer pool across requests instead of calling cudaMallocHost/cudaHostAlloc/cudaFreeHost (or Driver cuMemAllocHost/cuMemFreeHost) repeatedly in steady state.';
-  } else if (confirmedDeviceChurn) {
+    causeConfirmed = false;
+    action = 'High pinned-host alloc/free overhead observed in summary CSV; verify with `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` (or `--capture-range`) whether pairs occur repeatedly in steady state vs one-time startup/teardown pool init before hoisting/pooling pinned buffers across requests.';
+  } else if (highDeviceAllocOverhead) {
     verdict = 'GPU_ALLOC_CHURN';
-    causeConfirmed = true;
-    action = 'Hoist synchronous cudaMalloc/cudaFree (or cuMemAlloc/cuMemFree) out of steady-state loops into a persistent device arena/pool or switch to stream-ordered cudaMallocAsync/cudaFreeAsync.';
+    causeConfirmed = false;
+    action = 'High synchronous device alloc/free overhead observed in summary CSV; verify with `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` (or `--capture-range`) whether pairs occur repeatedly in steady state vs one-time startup/teardown before hoisting into a device pool or switching to cudaMallocAsync/cudaFreeAsync.';
   } else if (isTinyKernelLaunchBound) {
     verdict = 'GPU_LAUNCH_BOUND';
     action = 'Capture steady-state token-decode step in a CUDA Graph or fuse adjacent small kernels (norm/RoPE/elementwise).';
@@ -363,11 +368,11 @@ export function parseNsysStatsCsv(csvText) {
   } else if (hasPinnedHostAllocChurn) {
     verdict = 'PINNED_HOST_ALLOC_CHURN';
     causeConfirmed = false;
-    action = 'Summary CSV shows moderate pinned-host alloc/free pairs (or lacks GPU work sections); capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` to distinguish one-time N-stream pool startup/teardown from per-request churn before refactoring.';
+    action = 'Summary CSV shows pinned-host alloc/free overhead without per-event timestamps; verify with `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` (or `--capture-range`) whether pairs occur repeatedly in steady state vs one-time startup/teardown pool init before hoisting/pooling buffers.';
   } else if (hasDeviceSyncAllocChurn) {
     verdict = 'GPU_ALLOC_CHURN';
     causeConfirmed = false;
-    action = 'Summary CSV shows moderate synchronous device alloc/free pairs (or lacks GPU work sections); capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` to verify whether allocations occur repeatedly in steady state vs one-time setup/teardown.';
+    action = 'Summary CSV shows synchronous device alloc/free overhead without per-event timestamps; verify with `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` (or `--capture-range`) whether pairs occur repeatedly in steady state vs one-time startup/teardown before pooling or switching to cudaMallocAsync/cudaFreeAsync.';
   } else if (significantCrossTransfer) {
     verdict = 'GPU_VERIFY_OVERLAP';
     causeConfirmed = false;

@@ -300,7 +300,10 @@ function selectPrimaryTarget(report) {
     const isAllocChurn = nsysObj.verdict === 'PINNED_HOST_ALLOC_CHURN' || nsysObj.verdict === 'GPU_ALLOC_CHURN';
     const requiredContractChecks = isAllocChurn
       ? (unresolvedNsys
-          ? ['Capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` to verify whether alloc/free pairs occur repeatedly in steady state vs one-time N-stream pool init/teardown before refactoring.']
+          ? [
+              'Capture `nsys stats --report cuda_api_trace` + `cuda_gpu_trace` (or steady-state `--capture-range`) to confirm whether alloc/free pairs occur repeatedly in steady state vs one-time startup/teardown pool init.',
+              'If steady-state recurring churn is confirmed, hoist/pool persistent buffers across request boundaries and validate buffer isolation (no cross-request aliasing) via `verify_equivalence()`.'
+            ]
           : [
               'Hoist/pool persistent buffers across request boundaries, validate buffer isolation (no cross-request aliasing) via `verify_equivalence()`, and re-capture `nsys` to confirm steady-state alloc/free count dropped.'
             ])

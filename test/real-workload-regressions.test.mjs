@@ -1800,7 +1800,7 @@ test('v0.9.3-3: full live L4 PyTorch CUDA Graph trace suppresses invalid ratioSy
     `Graph workload with >=35% steady sync share must still flag GPU_SYNC_STALL; got ${syncHeavy.verdict}`);
 });
 
-test('v0.9.4-1: NSYS confirmed steady-state pinned-host alloc churn (33x cudaMallocHost/cudaFreeHost = 1.409s) emits PINNED_HOST_ALLOC_CHURN + ACTION_REQUIRED + HTML badge', () => {
+test('v0.9.4-1: NSYS high pinned-host alloc overhead (33x cudaMallocHost/cudaFreeHost = 1.409s) emits PINNED_HOST_ALLOC_CHURN + VERIFY_CAUSE + HTML badge on summary-only CSV', () => {
   const pinnedChurnCsv = [
     'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
     '55.0,1043000000,33,31606060.6,31000000.0,18000000,45000000,6000000.0,cudaMallocHost',
@@ -1817,21 +1817,24 @@ test('v0.9.4-1: NSYS confirmed steady-state pinned-host alloc churn (33x cudaMal
 
   const parsed = parseNsysStatsCsv(pinnedChurnCsv);
   assert.equal(parsed.verdict, 'PINNED_HOST_ALLOC_CHURN',
-    `Expected PINNED_HOST_ALLOC_CHURN on 33x cudaMallocHost/cudaFreeHost churn; got ${parsed.verdict}`);
-  assert.equal(parsed.causeConfirmed, true);
+    `Expected PINNED_HOST_ALLOC_CHURN on 33x cudaMallocHost/cudaFreeHost overhead; got ${parsed.verdict}`);
+  assert.equal(parsed.causeConfirmed, false,
+    'Summary-only NSYS CSV has no per-event timestamps and must keep causeConfirmed=false');
   assert.equal(parsed.apiSummary.pinnedHostAllocPairs, 33);
   assert.equal(parsed.apiSummary.pinnedHostAllocCount, 33);
   assert.equal(parsed.apiSummary.pinnedHostFreeCount, 33);
   assert.equal(parsed.apiSummary.pinnedHostAllocUs, 1409000);
   assert.ok(parsed.apiSummary.pinnedHostAllocShareOfApiPct >= 74.0);
   assert.ok(parsed.findings.some(f => /33.*pair|pinned/i.test(f)));
-  assert.ok(parsed.uncertainty.some(u => /interval|overlap|idle/i.test(u)));
+  assert.ok(parsed.uncertainty.some(u => /timestamp|interval|overlap|startup/i.test(u)));
 
   const report = { schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'pinned_churn.csv', ...parsed };
   const plan = buildAgentPlan(report);
-  assert.equal(plan.status, 'ACTION_REQUIRED');
+  assert.equal(plan.status, 'VERIFY_CAUSE');
   assert.equal(plan.primaryTarget.verdict, 'PINNED_HOST_ALLOC_CHURN');
-  assert.equal(plan.primaryTarget.causeConfirmed, true);
+  assert.equal(plan.primaryTarget.causeConfirmed, false);
+  assert.ok(plan.primaryTarget.requiredContractChecks.some(c => /cuda_api_trace/i.test(c) && /cuda_gpu_trace/i.test(c)),
+    `Expected timeline verification contract check: ${JSON.stringify(plan.primaryTarget.requiredContractChecks)}`);
   assert.ok(plan.primaryTarget.requiredContractChecks.some(c => /verify_equivalence/i.test(c) && /pool|alias|isolat/i.test(c)),
     `Expected pooling/aliasing contract check: ${JSON.stringify(plan.primaryTarget.requiredContractChecks)}`);
 
@@ -1864,7 +1867,7 @@ test('v0.9.4-2: NSYS medium-tier pinned-host alloc pairs (3 <= pairs <= 8) emits
     `Expected timeline verification contract check: ${JSON.stringify(plan.primaryTarget.requiredContractChecks)}`);
 });
 
-test('v0.9.4-3: NSYS sync device churn (24x cudaMalloc/cudaFree) emits GPU_ALLOC_CHURN + ACTION_REQUIRED while cudaMallocAsync/cudaFreeAsync stays clean', () => {
+test('v0.9.4-3: NSYS sync device alloc overhead (24x cudaMalloc/cudaFree) emits GPU_ALLOC_CHURN + VERIFY_CAUSE while cudaMallocAsync/cudaFreeAsync stays clean', () => {
   const syncDevChurnCsv = [
     'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
     '45.7,320000000,24,13333333.3,13000000.0,9000000,20000000,2500000.0,cudaMalloc',
@@ -1877,12 +1880,13 @@ test('v0.9.4-3: NSYS sync device churn (24x cudaMalloc/cudaFree) emits GPU_ALLOC
 
   const syncRes = parseNsysStatsCsv(syncDevChurnCsv);
   assert.equal(syncRes.verdict, 'GPU_ALLOC_CHURN');
-  assert.equal(syncRes.causeConfirmed, true);
+  assert.equal(syncRes.causeConfirmed, false, 'Summary-only NSYS CSV must keep GPU_ALLOC_CHURN causeConfirmed=false');
   assert.equal(syncRes.apiSummary.deviceSyncAllocPairs, 24);
   assert.equal(syncRes.apiSummary.deviceSyncAllocUs, 460000);
   const syncPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'sync_dev.csv', ...syncRes });
-  assert.equal(syncPlan.status, 'ACTION_REQUIRED');
+  assert.equal(syncPlan.status, 'VERIFY_CAUSE');
   assert.equal(syncPlan.primaryTarget.verdict, 'GPU_ALLOC_CHURN');
+  assert.equal(syncPlan.primaryTarget.causeConfirmed, false);
 
   // Stream-ordered cudaMallocAsync / cudaFreeAsync must NOT trigger GPU_ALLOC_CHURN
   const asyncDevCsv = [
@@ -1900,7 +1904,7 @@ test('v0.9.4-3: NSYS sync device churn (24x cudaMalloc/cudaFree) emits GPU_ALLOC
   assert.equal(asyncRes.apiSummary.deviceSyncAllocPairs, 0);
 });
 
-test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold resize, <5ms micro-alloc) produce 0 FP while Driver API cuMemAllocHost_v2 is detected', () => {
+test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold resize, <5ms micro-alloc) produce 0 FP while Driver API cuMemAllocHost_v2 is detected as VERIFY_CAUSE', () => {
   // A. 2-stream startup/teardown pinned pool (pairs === 2 -> stays in allocInitUs, NO PINNED_HOST_ALLOC_CHURN)
   const twoStreamPoolCsv = [
     'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
@@ -1945,7 +1949,7 @@ test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold r
   assert.notEqual(microRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
     `Trivial <5ms micro-alloc must NOT trigger PINNED_HOST_ALLOC_CHURN; got ${microRes.verdict}`);
 
-  // D. Driver API pinned host (12x cuMemAllocHost_v2 + 12x cuMemFreeHost, 200 ms, 40% API -> PINNED_HOST_ALLOC_CHURN)
+  // D. Driver API pinned host (12x cuMemAllocHost_v2 + 12x cuMemFreeHost, 200 ms, 40% API -> PINNED_HOST_ALLOC_CHURN, VERIFY_CAUSE on summary CSV)
   const driverApiCsv = [
     'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
     '28.0,140000000,12,11666666.7,11500000.0,8000000,16000000,2000000.0,cuMemAllocHost_v2',
@@ -1958,8 +1962,30 @@ test('v0.9.4-4: NSYS alloc churn negative controls (2-stream pool, 0-free cold r
   const driverRes = parseNsysStatsCsv(driverApiCsv);
   assert.equal(driverRes.verdict, 'PINNED_HOST_ALLOC_CHURN',
     `Driver API 12x cuMemAllocHost_v2/cuMemFreeHost must trigger PINNED_HOST_ALLOC_CHURN; got ${driverRes.verdict}`);
-  assert.equal(driverRes.causeConfirmed, true);
+  assert.equal(driverRes.causeConfirmed, false);
   assert.equal(driverRes.apiSummary.pinnedHostAllocPairs, 12);
+  const driverPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'driver_pinned.csv', ...driverRes });
+  assert.equal(driverPlan.status, 'VERIFY_CAUSE');
+
+  // E. Epistemic boundary: 9 startup/teardown pinned ring-buffer slots vs 9 per-request pairs produce identical summary CSV
+  //    and therefore MUST stay causeConfirmed=false / VERIFY_CAUSE (never premature ACTION_REQUIRED).
+  const ninePairAmbiguousCsv = [
+    'Time (%),Total Time (ns),Num Calls,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '45.0,180000000,9,20000000.0,19500000.0,14000000,25000000,3000000.0,cudaMallocHost',
+    '15.0,60000000,9,6666666.7,6500000.0,4000000,9000000,1200000.0,cudaFreeHost',
+    '40.0,160000000,900,177777.8,175000.0,90000,300000,25000.0,cudaLaunchKernel',
+    '',
+    'Time (%),Total Time (ns),Instances,Avg (ns),Med (ns),Min (ns),Max (ns),StdDev (ns),Name',
+    '100.0,1500000000,900,1666666.7,1640000.0,1100000,2200000,200000.0,void ring_stage<float>(int)'
+  ].join('\n');
+  const ninePairRes = parseNsysStatsCsv(ninePairAmbiguousCsv);
+  assert.equal(ninePairRes.verdict, 'PINNED_HOST_ALLOC_CHURN');
+  assert.equal(ninePairRes.causeConfirmed, false,
+    '9 startup/teardown pinned slots produce the exact same summary CSV as 9 per-request pairs and must stay causeConfirmed=false');
+  assert.equal(ninePairRes.apiSummary.pinnedHostAllocPairs, 9);
+  const ninePairPlan = buildAgentPlan({ schema: 'mousetrap-ir/0.4', mode: 'nsys', sourceFile: 'nine_pair.csv', ...ninePairRes });
+  assert.equal(ninePairPlan.status, 'VERIFY_CAUSE');
+  assert.equal(ninePairPlan.primaryTarget.verdict, 'PINNED_HOST_ALLOC_CHURN');
 });
 
 function mkEqRun(id, wallUs, eq) {
