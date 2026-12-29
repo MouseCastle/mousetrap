@@ -31,7 +31,7 @@ import { scanPythonFile, resolvePythonInterpreter } from '../src/adapters/python
 import { loadLutRules, matchPythonLut, validateLutDocument } from '../src/adapters/python/lut.mjs';
 import { analyzeOpChains } from '../src/analyzer/python-chain.mjs';
 import { diagnosePython } from '../src/analyzer/python-verdict.mjs';
-import { runAnalysis } from '../src/core/engine.mjs';
+import { runAnalysis, runDiffFiles } from '../src/core/engine.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../src/report/markdown.mjs';
 import { renderExportHtml } from '../src/report/export-html.mjs';
 
@@ -2159,6 +2159,244 @@ test('v0.9.5-9: evaluateCheckGate with pre-built NO_ACTIONABLE_FINDINGS agentPla
     `Expected clean CONTRACT_WEAKENED: prefix without REGRESSION: double-prefix; got ${JSON.stringify(gate.reasons)}`);
   assert.ok(!gate.reasons.some(r => r.startsWith('REGRESSION: CONTRACT_WEAKENED:')),
     `Must NOT double-prefix REGRESSION: CONTRACT_WEAKENED:; got ${JSON.stringify(gate.reasons)}`);
+});
+
+// =============================================================================
+// v0.9.6 — Field Bug Regressions (ncu cuda,sass 2x double-count, Python IR diff, kineto_capture)
+// =============================================================================
+
+test('v0.9.6-1: ncu --page source --print-source cuda,sass with repeated Line No on SASS child rows does NOT 2x double-count', () => {
+  // Real ncu 2024.3.2 format: CUDA summary row has Line No=8 & blank Address;
+  // subsequent SASS child rows ALSO repeat Line No=8 WITH hex Address.
+  const csvWithRepeatedLine = [
+    '"File Path","/workspace/strided_k1.cu"',
+    '"Function Name","strided_load_k1(const float*, float*, int, int)"',
+    '"Line No","Source","Address","Source","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive"',
+    '"8","    out[tid] = in[tid * stride];","","","147456","114688"',
+    '"8","","0x000000c0","LDG.E R4, [R2.64]","131072","114688"',
+    '"8","","0x000000d0","STG.E [R6.64], R4","16384","0"',
+    '"9","}","","","0","0"'
+  ].join('\n');
+
+  const parsed = parseNcuSourceCsv(csvWithRepeatedLine);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.sourceSchemaHealth, 'ok');
+  assert.equal(parsed.uncoalescedLines.length, 1);
+  assert.equal(parsed.uncoalescedLines[0].line, 8);
+  assert.equal(parsed.uncoalescedLines[0].sectors, 147456,
+    `Expected exact 147456 sectors (not 2x double-counted); got ${parsed.uncoalescedLines[0].sectors}`);
+  assert.equal(parsed.uncoalescedLines[0].excessiveSectors, 114688,
+    `Expected exact 114688 excessiveSectors (not 229376); got ${parsed.uncoalescedLines[0].excessiveSectors}`);
+  assert.equal(parsed.uncoalescedLines[0].excessivePct, 77.8);
+  assert.match(parsed.uncoalescedLines[0].code, /in\[tid \* stride\]/);
+
+  // Negative/fallback check: when CUDA summary row carries 0 metrics and only SASS child rows have metrics,
+  // line-level attribution still aggregates SASS rows cleanly.
+  const sassOnlyMetricsCsv = [
+    '"File Path","/workspace/strided_k2.cu"',
+    '"Function Name","strided_load_k2"',
+    '"Line No","Source","Address","Source","L2 Theoretical Sectors Global","L2 Theoretical Sectors Global Excessive"',
+    '"7","    float v = in[tid * 8];","","","0","0"',
+    '"7","","0x000000a0","LDG.E R4, [R2.64]","1048576","917504"',
+    '"7","","0x000000b0","STG.E [R6.64], R4","131072","0"'
+  ].join('\n');
+
+  const parsedFallback = parseNcuSourceCsv(sassOnlyMetricsCsv);
+  assert.equal(parsedFallback.ok, true);
+  assert.equal(parsedFallback.uncoalescedLines.length, 1);
+  assert.equal(parsedFallback.uncoalescedLines[0].line, 7);
+  assert.equal(parsedFallback.uncoalescedLines[0].sectors, 1179648);
+  assert.equal(parsedFallback.uncoalescedLines[0].excessiveSectors, 917504);
+  assert.match(parsedFallback.uncoalescedLines[0].code, /in\[tid \* 8\]/);
+});
+
+test('v0.9.6-2: mousetrap diff handles mode:"python" profiler IR JSONs without runs[] (and enforces SILENT_FUSION_REGRESSION & CONTRACT_WEAKENED)', () => {
+  withTmpDir('mt-v096-pydiff-', (dir) => {
+    const baseIr = {
+      schema: 'mousetrap-ir/0.4',
+      mode: 'python',
+      submode: 'profiler-fused',
+      sourceFile: 'decode_loop.py',
+      verdict: 'PY_IMPLICIT_GPU_SYNC',
+      agentPlan: { schemaVersion: 2, status: 'ACTION_REQUIRED' },
+      summary: {
+        traceWallUs: 480000,
+        gpuBusyUs: 310000,
+        totalSyncUs: 124270,
+        syncCalls: 412,
+        totalAtenCopyUs: 18500,
+        kernelInstances: 42341,
+        cpuProf: { totalWallUs: 475000 }
+      },
+      priorities: [
+        {
+          verdict: 'PY_IMPLICIT_GPU_SYNC',
+          target: 'decode_loop.py:L142 (decode_step)',
+          wallSharePct: 25.9,
+          syncCalls: 412
+        }
+      ],
+      equivalence: {
+        pass: true,
+        casesTested: 6,
+        casesPassed: 6,
+        maxAbsDiff: 0,
+        rtol: 1e-5,
+        atol: 1e-6,
+        inputImmutabilityChecked: true,
+        inputMutationViolations: 0
+      }
+    };
+
+    const headImprovedIr = {
+      ...baseIr,
+      verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+      agentPlan: { schemaVersion: 2, status: 'NO_ACTIONABLE_FINDINGS' },
+      summary: {
+        traceWallUs: 345000,
+        gpuBusyUs: 308000,
+        totalSyncUs: 7830,
+        syncCalls: 12,
+        totalAtenCopyUs: 6200,
+        kernelInstances: 41506,
+        cpuProf: { totalWallUs: 340000 }
+      },
+      priorities: [
+        {
+          verdict: 'PY_NATIVE_KERNEL_HANDOFF',
+          target: 'decode_loop.py:L142 (decode_step)',
+          wallSharePct: 89.3,
+          syncCalls: 12
+        }
+      ]
+    };
+
+    const basePath = path.join(dir, 'base.json');
+    const headPath = path.join(dir, 'head.json');
+    fs.writeFileSync(basePath, JSON.stringify(baseIr), 'utf8');
+    fs.writeFileSync(headPath, JSON.stringify(headImprovedIr), 'utf8');
+
+    const { diff, markdown } = runDiffFiles(basePath, headPath);
+    assert.equal(diff.baseWallUs, 480000);
+    assert.equal(diff.headWallUs, 345000);
+    assert.equal(diff.speedup, 1.39);
+    assert.equal(diff.contractWeakened, false);
+    assert.equal(diff.regressions.length, 0);
+    assert.ok(diff.pythonMetricDiff, 'Expected pythonMetricDiff on Python profiler IR diff');
+    assert.equal(diff.pythonMetricDiff.totalSyncUs.base, 124270);
+    assert.equal(diff.pythonMetricDiff.totalSyncUs.head, 7830);
+    assert.equal(diff.pythonMetricDiff.kernelInstances.base, 42341);
+    assert.equal(diff.pythonMetricDiff.kernelInstances.head, 41506);
+    assert.match(markdown, /124270.*7830/);
+    assert.match(markdown, /PY_IMPLICIT_GPU_SYNC.*PY_NATIVE_KERNEL_HANDOFF/);
+
+    // Trigger SILENT_FUSION_REGRESSION + CONTRACT_WEAKENED on Python IR diff
+    const headRegressedIr = {
+      ...baseIr,
+      summary: {
+        ...baseIr.summary,
+        traceWallUs: 540000,
+        gpuBusyUs: 390000,
+        kernelInstances: 70000
+      },
+      equivalence: {
+        ...baseIr.equivalence,
+        casesTested: 2
+      }
+    };
+    const regPath = path.join(dir, 'reg.json');
+    fs.writeFileSync(regPath, JSON.stringify(headRegressedIr), 'utf8');
+
+    const { diff: regDiff } = runDiffFiles(basePath, regPath);
+    assert.equal(regDiff.contractWeakened, true);
+    assert.ok(regDiff.regressions.some(r => r.includes('SILENT_FUSION_REGRESSION')),
+      `Expected SILENT_FUSION_REGRESSION; got ${JSON.stringify(regDiff.regressions)}`);
+    assert.ok(regDiff.regressions.some(r => r.startsWith('CONTRACT_WEAKENED:')),
+      `Expected CONTRACT_WEAKENED; got ${JSON.stringify(regDiff.regressions)}`);
+
+    const gate = evaluateCheckGate({ report: headRegressedIr, diff: regDiff });
+    assert.equal(gate.pass, false);
+    assert.equal(gate.exitCode, 2);
+
+    // Static-only Python IR JSONs (wallUs === 0) must also diff cleanly without crash or "nullx"
+    const staticBasePath = path.join(dir, 'static_base.json');
+    const staticHeadPath = path.join(dir, 'static_head.json');
+    fs.writeFileSync(staticBasePath, JSON.stringify({ schema: 'mousetrap-ir/0.4', mode: 'python', submode: 'static', sourceFile: 'app.py', verdict: 'PY_IMPLICIT_GPU_SYNC', priorities: [] }), 'utf8');
+    fs.writeFileSync(staticHeadPath, JSON.stringify({ schema: 'mousetrap-ir/0.4', mode: 'python', submode: 'static', sourceFile: 'app.py', verdict: 'PY_NON_CRITICAL_COLD', priorities: [] }), 'utf8');
+    const staticRes = runDiffFiles(staticBasePath, staticHeadPath);
+    assert.equal(staticRes.diff.baseWallUs, 0);
+    assert.equal(staticRes.diff.headWallUs, 0);
+    assert.ok(!staticRes.markdown.includes('nullx'), `Markdown must not print "nullx": ${staticRes.markdown}`);
+  });
+});
+
+test('v0.9.6-3: kineto_capture() uses signature-aware discovery to skip legacy autograd.profiler lacking activities=', () => {
+  const py = resolvePythonInterpreter();
+  assert.ok(py, 'Python 3 interpreter is required for kineto_capture test');
+  withTmpDir('mt-v096-kineto-', (dir) => {
+    const traceOut = path.join(dir, 'trace.json');
+    const probeDir = path.join(ROOT, 'include');
+    const script = [
+      'import contextlib, json, sys, types',
+      `sys.path.insert(0, ${JSON.stringify(probeDir)})`,
+      'import mousetrap_probe as mt',
+      '',
+      '# Register a nested submodule FIRST whose .profiler.profile(use_cuda=True) lacks activities=',
+      'legacy_parent = types.ModuleType("mlfw_mock.autograd")',
+      'legacy_prof_mod = types.ModuleType("mlfw_mock.autograd.profiler")',
+      'class LegacyActivity: CPU = "CPU"',
+      'def legacy_profile(enabled=True, use_cuda=False):',
+      '    raise AssertionError("Legacy autograd.profiler.profile must NOT be selected")',
+      'legacy_prof_mod.profile = legacy_profile',
+      'legacy_prof_mod.ProfilerActivity = LegacyActivity',
+      'legacy_parent.profiler = legacy_prof_mod',
+      'sys.modules["mlfw_mock.autograd"] = legacy_parent',
+      '',
+      '# Register top-level module SECOND whose .profiler.profile(activities=None, ...) accepts activities=',
+      'top_mod = types.ModuleType("mlfw_mock")',
+      'modern_prof_mod = types.ModuleType("mlfw_mock.profiler")',
+      'class ModernActivity:',
+      '    CPU = "CPU"',
+      '    CUDA = "CUDA"',
+      'class FakeProf:',
+      '    def __init__(self, activities): self.activities = list(activities)',
+      '    def export_chrome_trace(self, p):',
+      '        with open(p, "w", encoding="utf-8") as f:',
+      '            json.dump({"traceEvents": [], "activities": self.activities}, f)',
+      '@contextlib.contextmanager',
+      'def modern_profile(activities=None, with_stack=False, profile_memory=False, record_shapes=False):',
+      '    yield FakeProf(activities or [])',
+      'modern_prof_mod.profile = modern_profile',
+      'modern_prof_mod.ProfilerActivity = ModernActivity',
+      'cuda_mod = types.ModuleType("mlfw_mock.cuda")',
+      'cuda_mod.is_available = lambda: False',
+      'top_mod.profiler = modern_prof_mod',
+      'top_mod.cuda = cuda_mod',
+      'sys.modules["mlfw_mock"] = top_mod',
+      '',
+      `with mt.kineto_capture(${JSON.stringify(traceOut)}):`,
+      '    pass',
+      'with open(' + JSON.stringify(traceOut) + ', "r", encoding="utf-8") as f:',
+      '    data = json.load(f)',
+      'assert data["activities"] == ["CPU"], f"unexpected activities: {data}"',
+      '',
+      '# Also verify explicit profiler_mod accepts both top-level root and direct .profiler module',
+      `trace2 = ${JSON.stringify(path.join(dir, 'trace2.json'))}`,
+      'with mt.kineto_capture(trace2, profiler_mod=top_mod):',
+      '    pass',
+      `trace3 = ${JSON.stringify(path.join(dir, 'trace3.json'))}`,
+      'with mt.kineto_capture(trace3, profiler_mod=modern_prof_mod):',
+      '    pass',
+      'print("OK")'
+    ].join('\n');
+
+    const res = spawnSync(py.bin, [...py.prefixArgs, '-B', '-c', script], {
+      encoding: 'utf8',
+      windowsHide: true
+    });
+    assert.equal(res.status, 0, `kineto_capture test failed (exit ${res.status}):\n${res.stderr || res.stdout}`);
+    assert.match(res.stdout, /OK/);
+  });
 });
 
 

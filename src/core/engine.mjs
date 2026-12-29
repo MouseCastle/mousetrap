@@ -1155,11 +1155,127 @@ export function runAnalysis({
   return emitOutputs(report);
 }
 
+function extractComparableRun(ir) {
+  if (!ir || typeof ir !== 'object') {
+    return { id: 'unknown', wallUs: 0, stages: [], priorities: [] };
+  }
+  if (Array.isArray(ir.runs) && ir.runs.length > 0) {
+    return ir.runs[ir.runs.length - 1];
+  }
+  if (Array.isArray(ir.stages)) {
+    return ir;
+  }
+
+  const isPythonIr = ir.mode === 'python' || Boolean(ir.kineto || ir.cpuProfile || ir.pythonAnalysis || ir.summary?.cpuProf || ir.summary?.traceWallUs != null);
+  if (isPythonIr) {
+    const pyRoot = ir.pythonAnalysis || ir;
+    const kinetoSum = ir.kineto?.summary || ir.kineto || pyRoot.summary || {};
+    const cpuSum = ir.cpuProfile?.summary || ir.cpuProfile || pyRoot.summary?.cpuProf || {};
+    const wallUs = Number(kinetoSum.traceWallUs ?? cpuSum.totalWallUs ?? 0) || 0;
+    const priorities = Array.isArray(pyRoot.priorities) ? pyRoot.priorities : [];
+
+    const hasKinetoMetrics =
+      kinetoSum.traceWallUs != null ||
+      kinetoSum.totalSyncUs != null ||
+      kinetoSum.totalAtenCopyUs != null ||
+      kinetoSum.kernelInstances != null ||
+      kinetoSum.gpuBusyUs != null;
+
+    const stages = [];
+    if (hasKinetoMetrics) {
+      const syncUs = Number(kinetoSum.totalSyncUs || 0);
+      const copyUs = Number(kinetoSum.totalAtenCopyUs || 0);
+      const gpuUs = Number(kinetoSum.gpuBusyUs ?? kinetoSum.totalGpuKernelUs ?? 0);
+      const kernelInstances = Number(kinetoSum.kernelInstances || 0);
+      stages.push(
+        {
+          id: 'cuda_sync',
+          role: 'cuda_sync',
+          us: syncUs,
+          waitUs: syncUs,
+          facts: {},
+          diagnosis: { verdict: syncUs > 0 ? 'PY_IMPLICIT_GPU_SYNC' : 'CLEAN' }
+        },
+        {
+          id: 'aten_copy',
+          role: 'aten_copy',
+          us: copyUs,
+          facts: {},
+          diagnosis: { verdict: copyUs > 0 ? 'PY_PAGEABLE_OR_HIDDEN_COPY' : 'CLEAN' }
+        },
+        {
+          id: 'gpu_kernels',
+          role: 'gpu_kernels',
+          us: gpuUs,
+          gpuLaunches: kernelInstances,
+          facts: {},
+          diagnosis: { verdict: pyRoot.verdict || priorities[0]?.verdict || 'GPU_KERNELS' }
+        }
+      );
+    } else if (priorities.length > 0) {
+      for (const p of priorities.slice(0, 5)) {
+        const estUs = wallUs > 0 && p.wallSharePct != null ? +((Number(p.wallSharePct) / 100) * wallUs).toFixed(2) : 0;
+        const stageId = p.target || p.func || p.verdict || 'python_hot';
+        stages.push({
+          id: stageId,
+          role: stageId,
+          us: estUs,
+          facts: {},
+          diagnosis: { verdict: p.verdict || '-' }
+        });
+      }
+    }
+
+    const syncCallsFromPriorities = priorities.some(p => typeof p.syncCalls === 'number')
+      ? priorities.reduce((acc, p) => acc + Number(p.syncCalls || 0), 0)
+      : null;
+    const syncCalls = kinetoSum.syncCalls != null ? Number(kinetoSum.syncCalls) : syncCallsFromPriorities;
+    const kernelInstances = kinetoSum.kernelInstances != null ? Number(kinetoSum.kernelInstances) : null;
+    const totalSyncUs = kinetoSum.totalSyncUs != null ? Number(kinetoSum.totalSyncUs) : null;
+    const totalAtenCopyUs = kinetoSum.totalAtenCopyUs != null ? Number(kinetoSum.totalAtenCopyUs) : null;
+    const gpuBusyUs = kinetoSum.gpuBusyUs != null ? Number(kinetoSum.gpuBusyUs) : null;
+    const verdict = pyRoot.verdict || priorities[0]?.verdict || null;
+    const agentPlanStatus = ir.agentPlan?.status || null;
+
+    return {
+      id: ir.sourceFile || 'python-profile',
+      name: ir.sourceFile || 'python-profile',
+      wallUs,
+      ...(kernelInstances != null ? { gpuLaunches: kernelInstances } : {}),
+      stages,
+      priorities,
+      verdict,
+      agentPlanStatus,
+      pythonMetrics: {
+        totalSyncUs,
+        syncCalls,
+        totalAtenCopyUs,
+        kernelInstances,
+        gpuBusyUs,
+        verdict,
+        agentPlanStatus
+      },
+      ...(ir.equivalence ? { equivalence: ir.equivalence } : {}),
+      ...(ir.pass === false ? { pass: false } : {})
+    };
+  }
+
+  return {
+    id: ir.sourceFile || 'report',
+    name: ir.sourceFile || 'report',
+    wallUs: Number(ir.wallUs || 0),
+    stages: [],
+    priorities: Array.isArray(ir.priorities) ? ir.priorities : [],
+    ...(ir.equivalence ? { equivalence: ir.equivalence } : {}),
+    ...(ir.pass === false ? { pass: false } : {})
+  };
+}
+
 export function runDiffFiles(baseJsonPath, headJsonPath) {
   const base = JSON.parse(fs.readFileSync(path.resolve(baseJsonPath), 'utf8'));
   const head = JSON.parse(fs.readFileSync(path.resolve(headJsonPath), 'utf8'));
-  const baseRun = base.runs ? base.runs[base.runs.length - 1] : base;
-  const headRun = head.runs ? head.runs[head.runs.length - 1] : head;
+  const baseRun = extractComparableRun(base);
+  const headRun = extractComparableRun(head);
   const diff = diffRuns(baseRun, headRun);
   return { diff, markdown: formatDiffMarkdown(diff) };
 }
@@ -1178,8 +1294,8 @@ export function runCheck({
       throw new Error(`Baseline IR JSON not found: ${absBase}`);
     }
     const base = JSON.parse(fs.readFileSync(absBase, 'utf8'));
-    const baseRun = base.runs ? base.runs[base.runs.length - 1] : base;
-    const headRun = report.runs ? report.runs[report.runs.length - 1] : null;
+    const baseRun = extractComparableRun(base);
+    const headRun = extractComparableRun(report);
     if (baseRun && headRun) {
       diff = diffRuns(baseRun, headRun);
     }

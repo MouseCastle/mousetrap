@@ -468,30 +468,34 @@ export function analyzeRun({
  * and compiler vectorization regressions (C5001 -> C5002)!
  */
 export function diffRuns(baseRun, headRun) {
-  const wallDeltaUs = +(headRun.wallUs - baseRun.wallUs).toFixed(2);
-  const speedup = headRun.wallUs > 0 ? +(baseRun.wallUs / headRun.wallUs).toFixed(2) : null;
+  const baseWallUs = Number(baseRun?.wallUs || 0);
+  const headWallUs = Number(headRun?.wallUs || 0);
+  const wallDeltaUs = +(headWallUs - baseWallUs).toFixed(2);
+  const speedup = headWallUs > 0 && baseWallUs > 0 ? +(baseWallUs / headWallUs).toFixed(2) : null;
 
-  const baseByRole = new Map(baseRun.stages.map(s => [s.role, s]));
-  const baseById = new Map(baseRun.stages.map(s => [s.id, s]));
+  const baseStages = Array.isArray(baseRun?.stages) ? baseRun.stages : [];
+  const headStages = Array.isArray(headRun?.stages) ? headRun.stages : [];
+  const baseByRole = new Map(baseStages.map(s => [s.role, s]));
+  const baseById = new Map(baseStages.map(s => [s.id, s]));
   const regressions = [];
   const improvements = [];
   const stageDiffs = [];
 
-  const baseWi = Number(baseRun.workItems || 0);
-  const headWi = Number(headRun.workItems || 0);
+  const baseWi = Number(baseRun?.workItems || 0);
+  const headWi = Number(headRun?.workItems || 0);
   const comparableWorkItems = (baseWi === 0 && headWi === 0) ||
     (baseWi > 0 && headWi > 0 && Math.abs(headWi - baseWi) / Math.max(baseWi, headWi) <= 0.05);
   let stageFlaggedFusionRegression = false;
 
-  for (let i = 0; i < headRun.stages.length; i++) {
-    const hs = headRun.stages[i];
-    const bs = baseById.get(hs.id) || baseByRole.get(hs.role) || baseRun.stages[i];
+  for (let i = 0; i < headStages.length; i++) {
+    const hs = headStages[i];
+    const bs = baseById.get(hs.id) || baseByRole.get(hs.role) || baseStages[i];
     if (!bs) continue;
 
-    const deltaUs = +(hs.us - bs.us).toFixed(2);
-    const ratio = hs.us > 0 ? +(bs.us / hs.us).toFixed(2) : null;
+    const deltaUs = +(Number(hs.us || 0) - Number(bs.us || 0)).toFixed(2);
+    const ratio = Number(hs.us || 0) > 0 && Number(bs.us || 0) > 0 ? +(Number(bs.us) / Number(hs.us)).toFixed(2) : null;
     const vecShift = `${bs.facts?.vecRemark?.tag || (bs.facts?.vectorized ? 'AVX2' : 'scalar')} -> ${hs.facts?.vecRemark?.tag || (hs.facts?.vectorized ? 'AVX2' : 'scalar')}`;
-    const verdictShift = `${bs.diagnosis.verdict} -> ${hs.diagnosis.verdict}`;
+    const verdictShift = `${bs.diagnosis?.verdict || '-'} -> ${hs.diagnosis?.verdict || '-'}`;
 
     if (bs.facts?.vectorized && !hs.facts?.vectorized) {
       regressions.push(`Vectorization regression in ${hs.id}: ${vecShift}`);
@@ -532,29 +536,47 @@ export function diffRuns(baseRun, headRun) {
   }
 
   if (comparableWorkItems && !stageFlaggedFusionRegression) {
-    const baseRunLaunches = Number(baseRun.gpuLaunches ?? baseRun.launchCount ?? 0);
-    const headRunLaunches = Number(headRun.gpuLaunches ?? headRun.launchCount ?? 0);
+    const baseRunLaunches = Number(baseRun?.gpuLaunches ?? baseRun?.launchCount ?? 0);
+    const headRunLaunches = Number(headRun?.gpuLaunches ?? headRun?.launchCount ?? 0);
     if (
       baseRunLaunches > 0 &&
       headRunLaunches >= baseRunLaunches * 1.5 &&
       (headRunLaunches - baseRunLaunches) >= 10 &&
-      Number(headRun.wallUs || 0) > Number(baseRun.wallUs || 0) * 1.03
+      headWallUs > baseWallUs * 1.03
     ) {
       const pct = Math.round(((headRunLaunches - baseRunLaunches) / baseRunLaunches) * 100);
       regressions.push(
-        `SILENT_FUSION_REGRESSION in ${headRun.id || 'run'}: GPU kernel launches increased ${baseRunLaunches} -> ${headRunLaunches} (+${pct}%) with ${baseRun.wallUs} -> ${headRun.wallUs} us — check for allocator/view byte-range overlap or fusion-guard bailout.`
+        `SILENT_FUSION_REGRESSION in ${headRun?.id || 'run'}: GPU kernel launches increased ${baseRunLaunches} -> ${headRunLaunches} (+${pct}%) with ${baseWallUs} -> ${headWallUs} us — check for allocator/view byte-range overlap or fusion-guard bailout.`
       );
     }
   }
 
-  const baseTop = (baseRun.priorities || [])[0];
-  const headTop = (headRun.priorities || [])[0];
+  const baseTop = (baseRun?.priorities || [])[0];
+  const headTop = (headRun?.priorities || [])[0];
+
+  let pythonMetricDiff = null;
+  if (baseRun?.pythonMetrics || headRun?.pythonMetrics) {
+    const bm = baseRun?.pythonMetrics || {};
+    const hm = headRun?.pythonMetrics || {};
+    const mkPair = (b, h) => (b != null || h != null)
+      ? { base: b ?? null, head: h ?? null, delta: (b != null && h != null) ? +(h - b).toFixed(2) : null }
+      : null;
+    pythonMetricDiff = {
+      ...(mkPair(bm.totalSyncUs, hm.totalSyncUs) ? { totalSyncUs: mkPair(bm.totalSyncUs, hm.totalSyncUs) } : {}),
+      ...(mkPair(bm.syncCalls, hm.syncCalls) ? { syncCalls: mkPair(bm.syncCalls, hm.syncCalls) } : {}),
+      ...(mkPair(bm.totalAtenCopyUs, hm.totalAtenCopyUs) ? { totalAtenCopyUs: mkPair(bm.totalAtenCopyUs, hm.totalAtenCopyUs) } : {}),
+      ...(mkPair(bm.kernelInstances, hm.kernelInstances) ? { kernelInstances: mkPair(bm.kernelInstances, hm.kernelInstances) } : {}),
+      ...(mkPair(bm.gpuBusyUs, hm.gpuBusyUs) ? { gpuBusyUs: mkPair(bm.gpuBusyUs, hm.gpuBusyUs) } : {}),
+      verdictShift: `${bm.verdict || baseTop?.verdict || '-'} -> ${hm.verdict || headTop?.verdict || '-'}`,
+      agentPlanStatusShift: `${bm.agentPlanStatus || '-'} -> ${hm.agentPlanStatus || '-'}`
+    };
+  }
 
   let semanticDrift = false;
   let contractWeakened = false;
   const contractWeakeningReasons = [];
-  const baseEq = baseRun.equivalence || null;
-  const eq = headRun.equivalence || null;
+  const baseEq = baseRun?.equivalence || null;
+  const eq = headRun?.equivalence || null;
 
   if (baseEq) {
     if (!eq) {
@@ -608,27 +630,31 @@ export function diffRuns(baseRun, headRun) {
       .map(v => `${v.code}@case#${v.caseIndex}: ${v.detail}`)
       .join(' | ');
     regressions.push(`SEMANTIC_DRIFT: Equivalence gate FAILED (${eq.casesPassed}/${eq.casesTested} cases) — ${summary}`);
-  } else if (headRun.pass === false) {
+  } else if (headRun?.pass === false) {
     semanticDrift = true;
-    regressions.push(`SEMANTIC_DRIFT: Candidate run "${headRun.id}" failed functional/equivalence check (pass=false).`);
+    regressions.push(`SEMANTIC_DRIFT: Candidate run "${headRun?.id || 'head'}" failed functional/equivalence check (pass=false).`);
   } else if (eq && eq.pass === true && !contractWeakened) {
     improvements.push(
       `Equivalence gate PASSED (${eq.casesPassed}/${eq.casesTested} cases, maxAbsDiff=${eq.maxAbsDiff}, inputImmutability=${eq.inputImmutabilityChecked ? 'OK' : 'skipped'})`
     );
   }
 
+  const baseVerdict = baseTop?.verdict || baseRun?.verdict || '-';
+  const headVerdict = headTop?.verdict || headRun?.verdict || '-';
+
   return {
-    baseId: baseRun.id,
-    headId: headRun.id,
-    baseWallUs: baseRun.wallUs,
-    headWallUs: headRun.wallUs,
+    baseId: baseRun?.id || baseRun?.name || 'baseline',
+    headId: headRun?.id || headRun?.name || 'candidate',
+    baseWallUs,
+    headWallUs,
     wallDeltaUs,
     speedup,
     semanticDrift,
     contractWeakened,
     ...(contractWeakeningReasons.length > 0 ? { contractWeakeningReasons } : {}),
     ...(eq ? { equivalence: eq } : {}),
-    bottleneckShift: `${baseTop?.target || 'none'} [${baseTop?.verdict || '-'}] -> ${headTop?.target || 'none'} [${headTop?.verdict || '-'}]`,
+    ...(pythonMetricDiff ? { pythonMetricDiff } : {}),
+    bottleneckShift: `${baseTop?.target || 'none'} [${baseVerdict}] -> ${headTop?.target || 'none'} [${headVerdict}]`,
     regressions,
     improvements,
     stageDiffs

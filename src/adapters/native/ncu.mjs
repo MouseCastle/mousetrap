@@ -975,7 +975,6 @@ export function parseNcuSourceCsv(csvText) {
   let curUnits = [];
   let curLineNo = null;
   let curLineCode = '';
-  let curLineHasDirectMetrics = false;
   let foundAnyHeader = false;
   const matchedFields = ['sourceFile', 'line'];
   const agg = new Map(); // `${kernelName}::${file}:${line}` -> stats
@@ -989,7 +988,6 @@ export function parseNcuSourceCsv(csvText) {
       curKernel = String(r[1]).trim();
       curLineNo = null;
       curLineCode = '';
-      curLineHasDirectMetrics = false;
       continue;
     }
 
@@ -999,7 +997,6 @@ export function parseNcuSourceCsv(csvText) {
       curUnits = [];
       curLineNo = null;
       curLineCode = '';
-      curLineHasDirectMetrics = false;
       continue;
     }
 
@@ -1012,7 +1009,6 @@ export function parseNcuSourceCsv(csvText) {
         curUnits = [];
         curLineNo = null;
         curLineCode = '';
-        curLineHasDirectMetrics = false;
         foundAnyHeader = true;
         if (spec.excessiveCols.length > 0 && !matchedFields.includes('excessiveSectors')) {
           matchedFields.push('excessiveSectors');
@@ -1036,7 +1032,8 @@ export function parseNcuSourceCsv(csvText) {
       : (curFile || '');
     const parsedLineNo = parseInt(r[curSpec.lineCol], 10);
     const hasExplicitLine = Number.isFinite(parsedLineNo) && parsedLineNo > 0;
-    const isSassChildRow = !hasExplicitLine && curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim()) && curLineNo != null;
+    const hasAddress = curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim());
+    const isSassChildRow = !hasExplicitLine && hasAddress && curLineNo != null;
 
     if (!rawFile || (!hasExplicitLine && !isSassChildRow)) continue;
 
@@ -1059,22 +1056,21 @@ export function parseNcuSourceCsv(csvText) {
       if (idealSectors > 0 || excessiveSectors > 0) sectors = idealSectors + excessiveSectors;
     }
 
-    const hasAddress = curSpec.addressCol >= 0 && Boolean(String(r[curSpec.addressCol] || '').trim());
     const rowCode = curSpec.codeCol >= 0 ? String(r[curSpec.codeCol] || '').trim() : '';
     if (hasExplicitLine) {
+      const lineChanged = parsedLineNo !== curLineNo;
       curLineNo = parsedLineNo;
-      curLineCode = rowCode;
-      // Only treat the CUDA row as a pre-aggregated parent when it carries no SASS Address on the same row.
-      curLineHasDirectMetrics = !hasAddress && (sectors > 0 || excessiveSectors > 0);
-    } else if (curLineHasDirectMetrics) {
-      // CUDA source row already carried aggregated metrics; skip SASS child rows to avoid double counting
-      continue;
+      if (!hasAddress) {
+        curLineCode = rowCode;
+      } else if (lineChanged || !curLineCode) {
+        curLineCode = rowCode;
+      }
     }
 
     if (sectors <= 0 && excessiveSectors <= 0) continue;
 
     const lineNo = hasExplicitLine ? parsedLineNo : curLineNo;
-    const effectiveCode = hasExplicitLine ? rowCode : curLineCode;
+    const effectiveCode = (!hasAddress && rowCode) ? rowCode : (curLineCode || rowCode);
     const kName = curSpec.kernelCol >= 0 ? (r[curSpec.kernelCol] || curKernel || null) : (curKernel || null);
     const key = `${kName || ''}::${rawFile}:${lineNo}`;
     let rec = agg.get(key);
@@ -1084,15 +1080,27 @@ export function parseNcuSourceCsv(csvText) {
         basename: rawFile.split('/').pop(),
         line: lineNo,
         kernelName: kName,
-        sectors: 0,
-        excessiveSectors: 0,
-        code: effectiveCode
+        directSectors: 0,
+        directExcessive: 0,
+        sassSectors: 0,
+        sassExcessive: 0,
+        hasCudaCode: false,
+        code: ''
       };
       agg.set(key, rec);
     }
-    rec.sectors += sectors;
-    rec.excessiveSectors += excessiveSectors;
-    if (!rec.code && effectiveCode) rec.code = effectiveCode;
+    if (hasAddress) {
+      rec.sassSectors += sectors;
+      rec.sassExcessive += excessiveSectors;
+      if (!rec.code && effectiveCode) rec.code = effectiveCode;
+    } else {
+      rec.directSectors += sectors;
+      rec.directExcessive += excessiveSectors;
+      if (effectiveCode && (!rec.code || !rec.hasCudaCode)) {
+        rec.code = effectiveCode;
+        rec.hasCudaCode = true;
+      }
+    }
   }
 
   if (!foundAnyHeader) {
@@ -1119,12 +1127,21 @@ export function parseNcuSourceCsv(csvText) {
   }
 
   const uncoalescedLines = [...agg.values()]
-    .map(rec => ({
-      ...rec,
-      sectors: Math.round(rec.sectors),
-      excessiveSectors: Math.round(rec.excessiveSectors),
-      excessivePct: rec.sectors > 0 ? +((rec.excessiveSectors / rec.sectors) * 100).toFixed(1) : (rec.excessiveSectors > 0 ? 100 : 0)
-    }))
+    .map(rec => {
+      const useDirect = rec.directSectors > 0 || rec.directExcessive > 0;
+      const rawSectors = useDirect ? rec.directSectors : rec.sassSectors;
+      const rawExcessive = useDirect ? rec.directExcessive : rec.sassExcessive;
+      return {
+        file: rec.file,
+        basename: rec.basename,
+        line: rec.line,
+        kernelName: rec.kernelName,
+        sectors: Math.round(rawSectors),
+        excessiveSectors: Math.round(rawExcessive),
+        code: rec.code,
+        excessivePct: rawSectors > 0 ? +((rawExcessive / rawSectors) * 100).toFixed(1) : (rawExcessive > 0 ? 100 : 0)
+      };
+    })
     .sort((a, b) => b.excessiveSectors - a.excessiveSectors || b.sectors - a.sectors)
     .slice(0, 16);
 

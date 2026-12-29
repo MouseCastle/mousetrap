@@ -30,6 +30,7 @@ import contextlib
 import copy
 import ctypes
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -268,6 +269,24 @@ def reset_session() -> None:
     _SESSION.clear()
 
 
+def _kineto_profile_signature_score(cand: Any) -> int:
+    """Return 2 if cand.profile explicitly accepts `activities`, 1 for **kwargs fallback, 0 if incompatible."""
+    if cand is None or not hasattr(cand, "ProfilerActivity"):
+        return 0
+    prof_fn = getattr(cand, "profile", None)
+    if not callable(prof_fn):
+        return 0
+    try:
+        sig = inspect.signature(prof_fn)
+    except (TypeError, ValueError):
+        return 0
+    if "activities" in sig.parameters:
+        return 2
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return 1
+    return 0
+
+
 @contextlib.contextmanager
 def kineto_capture(
     trace_path: str,
@@ -277,24 +296,40 @@ def kineto_capture(
 ):
     """
     Optional Kineto Chrome-trace helper (zero hardcoded framework imports).
-    Uses `profiler_mod` if passed, or discovers an already-loaded module exposing
-    `.profiler.profile` and `.profiler.ProfilerActivity` in `sys.modules`.
+    Uses `profiler_mod` if passed (either a framework root exposing `.profiler` or the
+    `.profiler` module itself), or discovers an already-loaded module exposing a compatible
+    `.profiler.profile(activities=...)` and `.profiler.ProfilerActivity` in `sys.modules`.
     Exports Chrome Trace JSON ready for: `node src/cli.mjs analyze model.py --kineto <trace_path>`.
     """
-    prof_api = profiler_mod
+    prof_api = None
     cuda_mod = None
-    if prof_api is None:
-        for mod in list(sys.modules.values()):
+    if profiler_mod is not None:
+        if _kineto_profile_signature_score(profiler_mod) > 0:
+            prof_api = profiler_mod
+            cuda_mod = getattr(profiler_mod, "cuda", None)
+        else:
+            nested = getattr(profiler_mod, "profiler", None)
+            if _kineto_profile_signature_score(nested) > 0:
+                prof_api = nested
+                cuda_mod = getattr(profiler_mod, "cuda", None)
+    else:
+        best_rank = None
+        for mod_name, mod in list(sys.modules.items()):
             if mod is None:
                 continue
             cand = getattr(mod, "profiler", None)
-            if cand is not None and callable(getattr(cand, "profile", None)) and hasattr(cand, "ProfilerActivity"):
+            sig_score = _kineto_profile_signature_score(cand)
+            if sig_score <= 0:
+                continue
+            name_str = str(mod_name or "")
+            rank = (1 if "." not in name_str else 0, sig_score, -name_str.count("."))
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
                 prof_api = cand
                 cuda_mod = getattr(mod, "cuda", None)
-                break
     if prof_api is None:
         raise RuntimeError(
-            "kineto_capture requires an active profiler module exposing `.profiler.profile` "
+            "kineto_capture requires an active profiler module exposing `.profiler.profile(activities=...)` "
             "(import your ML framework first or pass `profiler_mod=...`)."
         )
 

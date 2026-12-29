@@ -163,10 +163,24 @@ export function formatRunMarkdown(run, opts = {}) {
 export function formatDiffMarkdown(diff) {
   const out = [];
   out.push(`## A/B Diff: \`${diff.baseId}\` -> \`${diff.headId}\``);
+  const speedupStr = diff.speedup != null ? `**${diff.speedup}x**` : 'n/a';
   out.push(
-    `- **Wall**: ${diff.baseWallUs} us -> **${diff.headWallUs} us** (${diff.wallDeltaUs >= 0 ? '+' : ''}${diff.wallDeltaUs} us, **${diff.speedup}x**)`
+    `- **Wall**: ${diff.baseWallUs} us -> **${diff.headWallUs} us** (${diff.wallDeltaUs >= 0 ? '+' : ''}${diff.wallDeltaUs} us, ${speedupStr})`
   );
   out.push(`- **Bottleneck Shift**: ${diff.bottleneckShift}`);
+  if (diff.pythonMetricDiff) {
+    const pm = diff.pythonMetricDiff;
+    const parts = [];
+    if (pm.totalSyncUs) parts.push(`sync ${pm.totalSyncUs.base} -> ${pm.totalSyncUs.head} us`);
+    if (pm.syncCalls) parts.push(`syncCalls ${pm.syncCalls.base} -> ${pm.syncCalls.head}`);
+    if (pm.totalAtenCopyUs) parts.push(`copy ${pm.totalAtenCopyUs.base} -> ${pm.totalAtenCopyUs.head} us`);
+    if (pm.kernelInstances) parts.push(`kernels ${pm.kernelInstances.base} -> ${pm.kernelInstances.head}`);
+    if (pm.verdictShift) parts.push(`verdict ${pm.verdictShift}`);
+    if (pm.agentPlanStatusShift && pm.agentPlanStatusShift !== '- -> -') parts.push(`plan ${pm.agentPlanStatusShift}`);
+    if (parts.length > 0) {
+      out.push(`- **Python Profiler Deltas**: ${parts.join(' · ')}`);
+    }
+  }
   if (diff.equivalence || diff.contractWeakened) {
     const eq = diff.equivalence;
     const weakenDetail = (diff.contractWeakeningReasons || ['equivalence check removed']).join('; ');
@@ -192,17 +206,19 @@ export function formatDiffMarkdown(diff) {
     for (const reg of diff.regressions) out.push(`- **REGRESSION**: ${reg}`);
   }
   out.push('');
-  out.push('| Stage | Base | Head | Ratio | Wait (Base -> Head) | Vec Shift | Verdict Shift |');
-  out.push('|---|---:|---:|---:|---|---|---|');
-  for (const s of diff.stageDiffs) {
-    const waitCol = (s.baseWaitUs != null || s.headWaitUs != null)
-      ? `${s.baseWaitUs ?? '-'} -> ${s.headWaitUs ?? '-'} us`
-      : '-';
-    out.push(
-      `| ${s.role} | ${s.baseUs} us | ${s.headUs} us | ${s.ratio ? `${s.ratio}x` : '-'} | ${waitCol} | \`${s.vecShift}\` | ${s.verdictShift} |`
-    );
+  if (Array.isArray(diff.stageDiffs) && diff.stageDiffs.length > 0) {
+    out.push('| Stage | Base | Head | Ratio | Wait (Base -> Head) | Vec Shift | Verdict Shift |');
+    out.push('|---|---:|---:|---:|---|---|---|');
+    for (const s of diff.stageDiffs) {
+      const waitCol = (s.baseWaitUs != null || s.headWaitUs != null)
+        ? `${s.baseWaitUs ?? '-'} -> ${s.headWaitUs ?? '-'} us`
+        : '-';
+      out.push(
+        `| ${s.role} | ${s.baseUs} us | ${s.headUs} us | ${s.ratio ? `${s.ratio}x` : '-'} | ${waitCol} | \`${s.vecShift}\` | ${s.verdictShift} |`
+      );
+    }
+    out.push('');
   }
-  out.push('');
   return out.join('\n');
 }
 

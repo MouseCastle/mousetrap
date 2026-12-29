@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.9.6 (2026-12-29)
+
+- **Order-Independent `ncu --page source --print-source cuda,sass` Line Aggregation (`src/adapters/native/ncu.mjs`)**:
+  - Tracked direct CUDA summary rows (`!hasAddress`) separately from SASS child rows (`hasAddress`) per `(kernelName, file, line)` in `parseNcuSourceCsv()`, preferring direct CUDA summary metrics when non-zero and falling back to SASS totals otherwise. Eliminates 2x double-counting when live `ncu 2024.3.2` repeats `"Line No"` on SASS child rows while preserving SASS-only fallback attribution.
+- **Graceful `mousetrap diff` & `check --baseline` on Python Profiler IR JSONs (`src/core/engine.mjs`, `src/analyzer/critical-path.mjs`, `src/report/markdown.mjs`)**:
+  - Defensively normalized `stages[]` in `diffRuns()` and added `extractComparableRun()` in `engine.mjs` so `mode: "python"` profiler IR JSONs without `runs[]` diff cleanly without crashing.
+  - Synthesizes normalized `cuda_sync`, `aten_copy`, and `gpu_kernels` stages (plus `pythonMetricDiff` for `totalSyncUs`, `syncCalls`, `totalAtenCopyUs`, `kernelInstances`, `verdictShift`, and `agentPlanStatusShift`), preserves `SILENT_FUSION_REGRESSION` and `SEMANTIC_DRIFT`/`CONTRACT_WEAKENED` (`exit 2`) enforcement, and formats static-only (`wallUs === 0`) diffs without `"nullx"`.
+- **Signature-Verified Library-Agnostic `kineto_capture()` Discovery (`include/mousetrap_probe.py`)**:
+  - Added `inspect.signature()` verification in `kineto_capture()` to require an explicit `activities` parameter (or `**kwargs` fallback) and rank top-level modules ahead of nested submodules (e.g., legacy `*.autograd.profiler`), while supporting both framework-root and direct `.profiler` `profiler_mod` arguments with zero hardcoded framework names.
+- **Verification**: Full `npm test` suite runs **112/112** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 52).
+
 ## v0.9.5 (2026-12-28)
 
 - **Mechanical Equivalence Contract-Weakening Gate (`CONTRACT_WEAKENED`) (`src/analyzer/critical-path.mjs`, `src/analyzer/agent-plan.mjs`, `src/report/markdown.mjs`)**:
