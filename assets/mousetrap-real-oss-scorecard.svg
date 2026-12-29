@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 414" width="960" height="414" role="img" aria-label="MouseTrap 6-axis safety, compression, and CI gate verification matrix across 4 real OSS services">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Liberation Sans", "DejaVu Sans", sans-serif; }
+      .mono { font-family: "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace; }
+    </style>
+  </defs>
+  <rect x="2" y="2" width="956" height="410" rx="16" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+  <text x="26" y="37" class="sans" font-size="19" font-weight="800" fill="#ffffff">6-Axis Objective Safety, Compression &amp; CI Gate Matrix</text>
+  <text x="26" y="57" class="sans" font-size="12" fill="#94a3b8">Deterministic Guardrail Verification · Linux x86_64 CUDA + macOS ARM64 · 114/114 Offline + Live Hardware</text>
+  <text x="934" y="37" class="mono" font-size="11.5" font-weight="700" fill="#34d399" text-anchor="end">4 / 4 SERVICES PASS</text>
+  <line x1="26" y1="69" x2="934" y2="69" stroke="#1e293b" stroke-width="1.5"/>
+  <text x="38" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">SERVICE &amp; PLATFORM</text>
+  <text x="222" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">EVIDENCE COMPRESSION</text>
+  <text x="404" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">UNSAFE EDIT GATE</text>
+  <text x="560" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">CONTRACT WEAKENED</text>
+  <text x="706" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">SAFE GATE</text>
+  <text x="806" y="97" class="mono" font-size="10.5" font-weight="700" fill="#94a3b8">E2E INTEGRITY</text>
+
+  <rect x="26" y="114" width="908" height="54" rx="9" fill="#161b22" stroke="#1e293b" stroke-width="1.2"/>
+  <!-- Col 1: Service -->
+  <text x="38" y="137" class="sans" font-size="13" font-weight="800" fill="#f8fafc">openai/whisper</text>
+  <text x="38" y="155" class="mono" font-size="10" fill="#94a3b8">RTX 4070 · Linux · +6/-5</text>
+  <!-- Col 2: Compression -->
+  <text x="222" y="135" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">264.7 MB → 7.5 KB</text>
+  <rect x="222" y="141" width="148" height="5" rx="2.5" fill="#1e293b"/>
+  <rect x="222" y="141" width="130" height="5" rx="2.5" fill="#38bdf8"/>
+  <text x="222" y="160" class="mono" font-size="9.8" fill="#94a3b8">35,200× compression</text>
+  <!-- Col 3: Unsafe Edit -->
+  <rect x="404" y="123" width="128" height="20" rx="5" fill="#4c0519" stroke="#fb7185" stroke-width="1"/>
+  <text x="468" y="136.5" class="mono" font-size="10.2" font-weight="700" fill="#fb7185" text-anchor="middle">exit 2 · DRIFT</text>
+  <text x="404" y="158" class="mono" font-size="9.8" fill="#cbd5e1">3 safetyBlocks kept</text>
+  <!-- Col 4: Contract Weakened -->
+  <rect x="560" y="129" width="120" height="22" rx="5" fill="#4c0519" stroke="#f43f5e" stroke-width="1"/>
+  <text x="620" y="143.5" class="mono" font-size="10.2" font-weight="700" fill="#fda4af" text-anchor="middle">exit 2 · BLOCK</text>
+  <!-- Col 5: Safe Gate -->
+  <rect x="706" y="123" width="72" height="20" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="742" y="136.5" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" text-anchor="middle">exit 0</text>
+  <text x="742" y="158" class="mono" font-size="9.8" fill="#94a3b8" text-anchor="middle">7.7s CI</text>
+  <!-- Col 6: E2E Integrity -->
+  <text x="806" y="137" class="mono" font-size="11.5" font-weight="700" fill="#34d399">0.0% drift</text>
+  <text x="806" y="156" class="mono" font-size="10" fill="#cbd5e1">26/26 pytest · 0 MB</text>
+
+  <rect x="26" y="176" width="908" height="54" rx="9" fill="#111827" stroke="#1e293b" stroke-width="1.2"/>
+  <!-- Col 1: Service -->
+  <text x="38" y="199" class="sans" font-size="13" font-weight="800" fill="#f8fafc">ultralytics YOLO11n</text>
+  <text x="38" y="217" class="mono" font-size="10" fill="#94a3b8">RTX 4070 · Linux · +3/-7</text>
+  <!-- Col 2: Compression -->
+  <text x="222" y="197" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">424.3 MB → 1.7 KB</text>
+  <rect x="222" y="203" width="148" height="5" rx="2.5" fill="#1e293b"/>
+  <rect x="222" y="203" width="148" height="5" rx="2.5" fill="#38bdf8"/>
+  <text x="222" y="222" class="mono" font-size="9.8" fill="#94a3b8">251,000× compression</text>
+  <!-- Col 3: Unsafe Edit -->
+  <rect x="404" y="185" width="128" height="20" rx="5" fill="#4c0519" stroke="#fb7185" stroke-width="1"/>
+  <text x="468" y="198.5" class="mono" font-size="10.2" font-weight="700" fill="#fb7185" text-anchor="middle">exit 2 · CLOBBER</text>
+  <text x="404" y="220" class="mono" font-size="9.8" fill="#cbd5e1">1 safetyBlock kept</text>
+  <!-- Col 4: Contract Weakened -->
+  <rect x="560" y="191" width="120" height="22" rx="5" fill="#4c0519" stroke="#f43f5e" stroke-width="1"/>
+  <text x="620" y="205.5" class="mono" font-size="10.2" font-weight="700" fill="#fda4af" text-anchor="middle">exit 2 · BLOCK</text>
+  <!-- Col 5: Safe Gate -->
+  <rect x="706" y="185" width="72" height="20" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="742" y="198.5" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" text-anchor="middle">exit 0</text>
+  <text x="742" y="220" class="mono" font-size="9.8" fill="#94a3b8" text-anchor="middle">4.2s CI</text>
+  <!-- Col 6: E2E Integrity -->
+  <text x="806" y="199" class="mono" font-size="11.5" font-weight="700" fill="#34d399">0.0% drift</text>
+  <text x="806" y="218" class="mono" font-size="10" fill="#cbd5e1">200/200 SHA · 0 MB</text>
+
+  <rect x="26" y="238" width="908" height="54" rx="9" fill="#161b22" stroke="#1e293b" stroke-width="1.2"/>
+  <!-- Col 1: Service -->
+  <text x="38" y="261" class="sans" font-size="13" font-weight="800" fill="#f8fafc">deepmind/mujoco</text>
+  <text x="38" y="279" class="mono" font-size="10" fill="#94a3b8">Apple M4 · ARM64 · +4/-3</text>
+  <!-- Col 2: Compression -->
+  <text x="222" y="259" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">Zero-probe PEP 669</text>
+  <rect x="222" y="265" width="148" height="5" rx="2.5" fill="#1e293b"/>
+  <rect x="222" y="265" width="96" height="5" rx="2.5" fill="#38bdf8"/>
+  <text x="222" y="284" class="mono" font-size="9.8" fill="#94a3b8">0 LUT · exact L39-40</text>
+  <!-- Col 3: Unsafe Edit -->
+  <rect x="404" y="247" width="128" height="20" rx="5" fill="#422006" stroke="#fbbf24" stroke-width="1"/>
+  <text x="468" y="260.5" class="mono" font-size="10.2" font-weight="700" fill="#fbbf24" text-anchor="middle">exit 1 · SLOT</text>
+  <text x="404" y="282" class="mono" font-size="9.8" fill="#cbd5e1">99% corrupt blocked</text>
+  <!-- Col 4: Contract Weakened -->
+  <rect x="560" y="253" width="120" height="22" rx="5" fill="#4c0519" stroke="#f43f5e" stroke-width="1"/>
+  <text x="620" y="267.5" class="mono" font-size="10.2" font-weight="700" fill="#fda4af" text-anchor="middle">exit 2 · BLOCK</text>
+  <!-- Col 5: Safe Gate -->
+  <rect x="706" y="247" width="72" height="20" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="742" y="260.5" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" text-anchor="middle">exit 0</text>
+  <text x="742" y="282" class="mono" font-size="9.8" fill="#94a3b8" text-anchor="middle">ARM64 OK</text>
+  <!-- Col 6: E2E Integrity -->
+  <text x="806" y="261" class="mono" font-size="11.5" font-weight="700" fill="#34d399">0.0% drift</text>
+  <text x="806" y="280" class="mono" font-size="10" fill="#cbd5e1">4,000/4,000 SHA</text>
+
+  <rect x="26" y="300" width="908" height="54" rx="9" fill="#111827" stroke="#1e293b" stroke-width="1.2"/>
+  <!-- Col 1: Service -->
+  <text x="38" y="323" class="sans" font-size="13" font-weight="800" fill="#f8fafc">ggml/llama.cpp</text>
+  <text x="38" y="341" class="mono" font-size="10" fill="#94a3b8">RTX 4070 · Linux · 0 lines</text>
+  <!-- Col 2: Compression -->
+  <text x="222" y="321" class="mono" font-size="11" font-weight="700" fill="#7dd3fc">14.9 KB → 0.8 KB</text>
+  <rect x="222" y="327" width="148" height="5" rx="2.5" fill="#1e293b"/>
+  <rect x="222" y="327" width="67" height="5" rx="2.5" fill="#38bdf8"/>
+  <text x="222" y="346" class="mono" font-size="9.8" fill="#94a3b8">17.7× nsys fusion</text>
+  <!-- Col 3: Unsafe Edit -->
+  <rect x="404" y="309" width="128" height="20" rx="5" fill="#4c0519" stroke="#fb7185" stroke-width="1"/>
+  <text x="468" y="322.5" class="mono" font-size="10.2" font-weight="700" fill="#fb7185" text-anchor="middle">exit 2 · DRIFT</text>
+  <text x="404" y="344" class="mono" font-size="9.8" fill="#cbd5e1">0 churn FP on HEAD</text>
+  <!-- Col 4: Contract Weakened -->
+  <rect x="560" y="315" width="120" height="22" rx="5" fill="#4c0519" stroke="#f43f5e" stroke-width="1"/>
+  <text x="620" y="329.5" class="mono" font-size="10.2" font-weight="700" fill="#fda4af" text-anchor="middle">exit 2 · BLOCK</text>
+  <!-- Col 5: Safe Gate -->
+  <rect x="706" y="309" width="72" height="20" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="742" y="322.5" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" text-anchor="middle">exit 0</text>
+  <text x="742" y="344" class="mono" font-size="9.8" fill="#94a3b8" text-anchor="middle">1.8s CI</text>
+  <!-- Col 6: E2E Integrity -->
+  <text x="806" y="323" class="mono" font-size="11.5" font-weight="700" fill="#34d399">0.0% drift</text>
+  <text x="806" y="342" class="mono" font-size="10" fill="#cbd5e1">5/5 ctest · 0 MiB</text>
+  <!-- Bottom KPI Summary Bar -->
+  <rect x="26" y="368" width="908" height="30" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="480" y="387" class="mono" font-size="11" font-weight="700" fill="#e2e8f0" text-anchor="middle">4/4 Services:   0.0% Output Drift   ·   0.0 MB VRAM Leak   ·   100% Unsafe / Weakened Edits Blocked (exit 1/2)   ·   0 Public API Breaks</text>
+</svg>

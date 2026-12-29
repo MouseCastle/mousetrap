@@ -32,6 +32,27 @@ PyTorch `Decoder.forward` 루프에서 MouseTrap은 **지우면 안 되는 방�
 
 ---
 
+## 실존 오픈소스 서비스 4종 검증 결과
+
+수정하지 않은 업스트림 오픈소스 서비스 4종을 **Linux RTX 4070 (`sm_89`)**과 **macOS Apple Silicon M4 (`arm64`)** 환경에서 3계층 프로토콜(증거 압축·안전 및 계약 우회 방지 게이트·최소 패치 무결성 검증)로 검증했습니다.
+
+<p align="center">
+  <img src="./assets/mousetrap-real-oss-benchmarks.svg" alt="openai/whisper, ultralytics YOLO11n, google-deepmind/mujoco, ggml-org/llama.cpp 4종 실존 오픈소스 벤치마크 변화 요약" width="100%">
+</p>
+
+<p align="center">
+  <img src="./assets/mousetrap-real-oss-scorecard.svg" alt="4종 오픈소스 서비스 6축 검증 스코어카드: 증거 압축률, 안전 차단, 지연 변화, 출력 드리프트, VRAM 변화, 게이트 종료 코드" width="100%">
+</p>
+
+- **`openai/whisper`** (`base` FP16 CUDA, RTX 4070) — `264.7 MB` 트레이스 → `7.51 KB` `agentPlan` (~35,200× 압축); `+6/-5`줄 최소 패치로 `totalSyncUs` **`-93.7%`** (`124.27 → 7.83 ms`), 웜업 E2E `p50`/`p99` **`-2.6%`/`-2.9%`** 개선 (`pytest 26/26`, 드리프트 `0%`, VRAM Δ `0.0 MB`; `whisper/model.py:45` 가중치 캐스트는 의도적으로 유지).
+- **`ultralytics` YOLO11n + OpenCV** (200프레임 스트림, RTX 4070) — `424.3 MB` → `1.69 KB` (~251,000× 압축); `+3/-7`줄 패치로 `totalSyncUs` **`-35.4%`** 감소, 열 제어 `A-B-B-A` 기준 처리량 **`265.53 → 281.62 FPS` (`+6.1%`)** 향상 및 아카이브 복사 `snap = work_buf.copy()` 보호 (`0/200` 손상, 삭제 시 `exit 2`).
+- **`google-deepmind/mujoco`** (`mujoco==4.2.0`, Apple Silicon M4) — LUT 없이 동작하는 PEP 669 스니퍼가 단순 버퍼 재사용을 `RUNTIME_LOOP_SLOT_CLOBBER` (`exit 1`)로 차단해 `99.0%` 무음 프레임 손상을 예방; 안전한 200-슬롯 풀(`+4/-3`줄) 적용 시 20회 교대 `A-B-B-A`에서 `p50`/`p99` **`-14.4%` (`1.17×`) / `-21.9%` (`1.28×`)** 단축 (`4,000/4,000`프레임 SHA-256 드리프트 `0.0%`).
+- **`ggml-org/llama.cpp`** (`b13805` 무수정 `llama-server`, RTX 4070) — 정상 기준선 보정 (`14.89 KB` `nsys` → `0.84 KB` `agentPlan`, `678`회 CUDA Graph 및 3쌍 핀드 풀로 `368.33 tok/s` 동작 확인, `PINNED_HOST_ALLOC_CHURN` 오탐 `0`건, 인위적 패치 미생성 `0`파일 수정; `ctest 5/5`, 토큰 드리프트 `0%`, 드리프트·계약 약화 주입 시 `exit 2`).
+
+전체 검증 절차, 세부 수치, 범위 주석, 그리고 실전 검증 중 `v0.9.6`–`v0.9.7`에서 수정한 필드 버그 내역은 [**`docs/real-oss-verification.md`**](./docs/real-oss-verification.md)(영문)에서 확인할 수 있습니다.
+
+---
+
 ## 두 단계 중 어디에 시간이 더 걸렸을까?
 
 [첫 번째 예제](./examples/pipeline_bench.cpp)에는 서로 다른 두 작업이 들어 있습니다. 첫 번째 작업은 누적값을 계산해 출력에 반영한 뒤, 별도의 구조체 배열을 순회하며 각 원소에서 필요한 값을 읽습니다. 두 번째 작업은 입력값에 계수를 곱하고 상수를 더하는 연산만 수행합니다.
@@ -201,6 +222,7 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 
 아래 심화 문서는 영문으로 제공됩니다.
 
+- [**실존 오픈소스 서비스 4종 검증 보고서 (`docs/real-oss-verification.md`)**](./docs/real-oss-verification.md) (영문) — `openai/whisper`, `ultralytics` YOLO11n, `google-deepmind/mujoco`, `ggml-org/llama.cpp` 3계층 검증 절차, 6축 스코어카드, 범위 주석, `v0.9.6`–`v0.9.7` 필드 버그 수정 내역
 - [**동등 작업 A/B 비교 재현 문서 (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) (영문) — 비교 계약, Clang 18 어셈블리 확인, 드리프트 주입 음성 대조군, 20회 교대 측정 원자료
 - [**분석 레퍼런스 · 툴체인 · Probe 가이드 (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) (영문) — 플랫폼별 툴체인 표, Nsight/PTX/Python 세부 정규화, `agentPlan` v2 상태표, `mousetrap_probe.h` 코드 예시, 확장 CLI
 - [**선언형 Python LUT 가이드 (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) (영문) — 프로젝트별 `.mousetrap.lut.json`(`mousetrap-lut/1`) 작성 및 검증 방법

@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 486" width="960" height="486" role="img" aria-label="MouseTrap real-world unmodified OSS verification across whisper, ultralytics, mujoco, and llama.cpp">
+  <defs>
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Liberation Sans", "DejaVu Sans", sans-serif; }
+      .mono { font-family: "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace; }
+    </style>
+  </defs>
+  <rect x="2" y="2" width="956" height="482" rx="16" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+  <text x="26" y="37" class="sans" font-size="19" font-weight="800" fill="#ffffff">Real-World Unmodified OSS Verification (4 Production Services)</text>
+  <text x="26" y="57" class="sans" font-size="12" fill="#94a3b8">Linux RTX 4070 (sm_89) + macOS Apple M4 (ARM64) · Thermal-Controlled A-B-B-A · Zero Fabricated Bottlenecks</text>
+  <text x="934" y="37" class="mono" font-size="11.5" font-weight="700" fill="#38bdf8" text-anchor="end">MouseTrap v0.9.6–v0.9.7</text>
+  <line x1="26" y1="69" x2="934" y2="69" stroke="#1e293b" stroke-width="1.5"/>
+
+  <!-- Row 1: openai/whisper -->
+  <rect x="26" y="84" width="908" height="82" rx="11" fill="#161b22" stroke="#334155" stroke-width="1.4"/>
+  <!-- Left: Repo & Tag -->
+  <text x="42" y="111" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">openai/whisper</text>
+  <text x="42" y="129" class="mono" font-size="10.5" fill="#94a3b8">86098128 · RTX 4070 · +6/-5L</text>
+  <rect x="42" y="137" width="166" height="20" rx="5" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="125" y="150.5" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" text-anchor="middle">SYNC -93.7%</text>
+
+  <!-- Center: Paired Before / After Bars -->
+  <text x="344" y="104" class="sans" font-size="11.5" font-weight="700" fill="#cbd5e1">CUDA Sync (totalSyncUs)</text>
+  <!-- Baseline bar -->
+  <text x="336" y="125" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">BASE</text>
+  <rect x="344" y="114" width="282" height="15" rx="4" fill="#334155"/>
+  <text x="618" y="125" class="mono" font-size="10" font-weight="700" fill="#e2e8f0" text-anchor="end">124.27 ms</text>
+  <!-- Candidate bar -->
+  <text x="336" y="148" class="mono" font-size="10" fill="#34d399" font-weight="700" text-anchor="end">SAFE</text>
+  <rect x="344" y="137" width="282" height="15" rx="4" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <rect x="344" y="137" width="18" height="15" rx="4" fill="#34d399" fill-opacity="0.88"/>
+  <text x="370" y="148" class="mono" font-size="10" font-weight="700" fill="#34d399" text-anchor="start">7.83 ms</text>
+
+  <!-- Right: E2E & Integrity Callout -->
+  <line x1="646" y1="96" x2="646" y2="154" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="662" y="111" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc">E2E p50 -2.6% · p99 -2.9%</text>
+  <text x="662" y="130" class="mono" font-size="10.5" fill="#cbd5e1">88.9 → 86.6 ms (442.7 ms cast kept)</text>
+  <text x="662" y="148" class="mono" font-size="10.5" fill="#34d399">pytest 26/26 · 0% drift · 0.0 MB VRAM Δ</text>
+
+  <!-- Row 2: ultralytics YOLO11n -->
+  <rect x="26" y="178" width="908" height="82" rx="11" fill="#161b22" stroke="#334155" stroke-width="1.4"/>
+  <!-- Left: Repo & Tag -->
+  <text x="42" y="205" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">ultralytics YOLO11n</text>
+  <text x="42" y="223" class="mono" font-size="10.5" fill="#94a3b8">v8.4.265 · RTX 4070 · +3/-7L</text>
+  <rect x="42" y="231" width="166" height="20" rx="5" fill="#082f49" stroke="#38bdf8" stroke-width="1"/>
+  <text x="125" y="244.5" class="mono" font-size="10.5" font-weight="700" fill="#7dd3fc" text-anchor="middle">p99 -5.8% · +6.1% FPS</text>
+
+  <!-- Center: Paired Before / After Bars -->
+  <text x="344" y="198" class="sans" font-size="11.5" font-weight="700" fill="#cbd5e1">Frame p99 (A-B-B-A 43→47°C)</text>
+  <!-- Baseline bar -->
+  <text x="336" y="219" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">BASE</text>
+  <rect x="344" y="208" width="282" height="15" rx="4" fill="#334155"/>
+  <text x="618" y="219" class="mono" font-size="10" font-weight="700" fill="#e2e8f0" text-anchor="end">4.330 ms</text>
+  <!-- Candidate bar -->
+  <text x="336" y="242" class="mono" font-size="10" fill="#38bdf8" font-weight="700" text-anchor="end">SAFE</text>
+  <rect x="344" y="231" width="282" height="15" rx="4" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <rect x="344" y="231" width="266" height="15" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+  <text x="602" y="242" class="mono" font-size="10" font-weight="700" fill="#0f172a" text-anchor="end">4.078 ms</text>
+
+  <!-- Right: E2E & Integrity Callout -->
+  <line x1="646" y1="190" x2="646" y2="248" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="662" y="205" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc">265.5 → 281.6 FPS (+6.1%)</text>
+  <text x="662" y="224" class="mono" font-size="10.5" fill="#cbd5e1">Sync -35.4% · p50 3.65 → 3.46 ms</text>
+  <text x="662" y="242" class="mono" font-size="10.5" fill="#34d399">200/200 BBox 0.0 diff · 0/200 SHA drift</text>
+
+  <!-- Row 3: google-deepmind/mujoco -->
+  <rect x="26" y="272" width="908" height="82" rx="11" fill="#161b22" stroke="#334155" stroke-width="1.4"/>
+  <!-- Left: Repo & Tag -->
+  <text x="42" y="299" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">google-deepmind/mujoco</text>
+  <text x="42" y="317" class="mono" font-size="10.5" fill="#94a3b8">v4.2.0 · Apple M4 · 200-slot pool</text>
+  <rect x="42" y="325" width="166" height="20" rx="5" fill="#082f49" stroke="#38bdf8" stroke-width="1"/>
+  <text x="125" y="338.5" class="mono" font-size="10.5" font-weight="700" fill="#7dd3fc" text-anchor="middle">p99 -21.9% (1.28×)</text>
+
+  <!-- Center: Paired Before / After Bars -->
+  <text x="344" y="292" class="sans" font-size="11.5" font-weight="700" fill="#cbd5e1">200-Step Rollout p99 (20 A-B-B-A)</text>
+  <!-- Baseline bar -->
+  <text x="336" y="313" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">BASE</text>
+  <rect x="344" y="302" width="282" height="15" rx="4" fill="#334155"/>
+  <text x="618" y="313" class="mono" font-size="10" font-weight="700" fill="#e2e8f0" text-anchor="end">777.07 ms</text>
+  <!-- Candidate bar -->
+  <text x="336" y="336" class="mono" font-size="10" fill="#38bdf8" font-weight="700" text-anchor="end">SAFE</text>
+  <rect x="344" y="325" width="282" height="15" rx="4" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <rect x="344" y="325" width="220" height="15" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+  <text x="556" y="336" class="mono" font-size="10" font-weight="700" fill="#0f172a" text-anchor="end">606.85 ms</text>
+
+  <!-- Right: E2E & Integrity Callout -->
+  <line x1="646" y1="284" x2="646" y2="342" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="662" y="299" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc">p50 -14.4% (586.4 → 501.9 ms)</text>
+  <text x="662" y="318" class="mono" font-size="10.5" fill="#cbd5e1">Naive out= reuse (99% corrupt) → exit 1</text>
+  <text x="662" y="336" class="mono" font-size="10.5" fill="#34d399">4,000/4,000 frames SHA-256 0% drift</text>
+
+  <!-- Row 4: ggml-org/llama.cpp -->
+  <rect x="26" y="366" width="908" height="82" rx="11" fill="#161b22" stroke="#334155" stroke-width="1.4"/>
+  <!-- Left: Repo & Tag -->
+  <text x="42" y="393" class="sans" font-size="14.5" font-weight="800" fill="#f8fafc">ggml-org/llama.cpp</text>
+  <text x="42" y="411" class="mono" font-size="10.5" fill="#94a3b8">7bbd213 (llama-server) · RTX 4070</text>
+  <rect x="42" y="419" width="166" height="20" rx="5" fill="#422006" stroke="#f59e0b" stroke-width="1"/>
+  <text x="125" y="432.5" class="mono" font-size="10.5" font-weight="700" fill="#fde68a" text-anchor="middle">CLEAN HEAD (0 FP)</text>
+
+  <!-- Center: Paired Before / After Bars -->
+  <text x="344" y="386" class="sans" font-size="11.5" font-weight="700" fill="#cbd5e1">Unmodified HEAD (678 CUDA Graphs)</text>
+  <!-- Baseline bar -->
+  <text x="336" y="407" class="mono" font-size="10" fill="#94a3b8" text-anchor="end">HEAD</text>
+  <rect x="344" y="396" width="282" height="15" rx="4" fill="#334155"/>
+  <text x="618" y="407" class="mono" font-size="10" font-weight="700" fill="#e2e8f0" text-anchor="end">172.54 ms p50</text>
+  <!-- Candidate bar -->
+  <text x="336" y="430" class="mono" font-size="10" fill="#fbbf24" font-weight="700" text-anchor="end">GATE</text>
+  <rect x="344" y="419" width="282" height="15" rx="4" fill="#0f172a" stroke="#1e293b" stroke-width="1"/>
+  <rect x="344" y="419" width="282" height="15" rx="4" fill="#fbbf24" fill-opacity="0.28"/>
+  <text x="618" y="430" class="mono" font-size="10" font-weight="700" fill="#fbbf24" text-anchor="end">368.3 tok/s</text>
+
+  <!-- Right: E2E & Integrity Callout -->
+  <line x1="646" y1="378" x2="646" y2="436" stroke="#1e293b" stroke-width="1.2"/>
+  <text x="662" y="393" class="sans" font-size="12.5" font-weight="700" fill="#f8fafc">Honest Abstention (No Fake Patch)</text>
+  <text x="662" y="412" class="mono" font-size="10.5" fill="#cbd5e1">3-pair pinned pool → 0 churn FP</text>
+  <text x="662" y="430" class="mono" font-size="10.5" fill="#34d399">ctest 5/5 · 0% token drift · 0.0 MiB Δ</text>
+  <text x="26" y="472" class="mono" font-size="10.5" fill="#64748b">All 4 cases verified on unmodified upstream repos/wheels with 0.0% E2E output drift, 0.0 MB VRAM leak, and 0 public API breaks.</text>
+</svg>

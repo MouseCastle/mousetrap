@@ -32,6 +32,27 @@ Side-by-side live code edits and verbatim CLI / `mousetrap_probe.verify_equivale
 
 ---
 
+## Verified on 4 Real-World Open-Source Services
+
+Evaluated across 4 unmodified upstream services on **Linux RTX 4070 (`sm_89`)** and **macOS Apple Silicon M4 (`arm64`)** under a 3-layer protocol (evidence compression, safety & anti-bypass gates, and minimal-patch integrity verification):
+
+<p align="center">
+  <img src="./assets/mousetrap-real-oss-benchmarks.svg" alt="Real-world 4-service OSS verification benchmark deltas across openai/whisper, ultralytics YOLO11n, google-deepmind/mujoco, and ggml-org/llama.cpp" width="100%">
+</p>
+
+<p align="center">
+  <img src="./assets/mousetrap-real-oss-scorecard.svg" alt="6-axis verification scorecard across openai/whisper, ultralytics YOLO11n, google-deepmind/mujoco, and ggml-org/llama.cpp covering compression, safety blocks, latency delta, drift, VRAM delta, and gate exits" width="100%">
+</p>
+
+- **`openai/whisper`** (`base` FP16 CUDA, RTX 4070) — Compressed `264.7 MB` traces → `7.51 KB` `agentPlan` (~35,200×); a `+6/-5` line fix cut `totalSyncUs` by **`-93.7%`** (`124.27 → 7.83 ms`) and warmed E2E `p50`/`p99` by **`-2.6%`/`-2.9%`** (`pytest 26/26`, `0%` drift, `0.0 MB` VRAM Δ; weight cast at `whisper/model.py:45` intentionally kept).
+- **`ultralytics` YOLO11n + OpenCV** (200-frame stream, RTX 4070) — Compressed `424.3 MB` → `1.69 KB` (~251,000×); a `+3/-7` line fix cut `totalSyncUs` by **`-35.4%`** and improved thermal-controlled `A-B-B-A` throughput **`265.53 → 281.62 FPS` (`+6.1%`)** while preserving archival `snap = work_buf.copy()` (`0/200` corruption, `exit 2` if removed).
+- **`google-deepmind/mujoco`** (`mujoco==4.2.0`, Apple Silicon M4) — Zero-probe PEP 669 sniffer (`0` LUTs) blocked naive buffer reuse via `RUNTIME_LOOP_SLOT_CLOBBER` (`exit 1`, preventing `99.0%` silent frame corruption); a safe 200-slot pool (`+4/-3` lines) cut 20-trial `A-B-B-A` `p50`/`p99` by **`-14.4%` (`1.17×`) / `-21.9%` (`1.28×`)** with `4,000/4,000` frames at `0.0%` SHA-256 drift.
+- **`ggml-org/llama.cpp`** (`b13805` unmodified `llama-server`, RTX 4070) — Honest clean HEAD calibration (`14.89 KB` `nsys` → `0.84 KB` `agentPlan`, `678` CUDA Graphs + `3`-pair pinned pool at `368.33 tok/s`, `0` false `PINNED_HOST_ALLOC_CHURN`, `0` files changed; `ctest 5/5`, `0%` token drift, `exit 2` on injected drift/weakening).
+
+Full methodology, exact metrics, honest scope notes, and field bugs fixed in `v0.9.6`–`v0.9.7`: [**`docs/real-oss-verification.md`**](./docs/real-oss-verification.md).
+
+---
+
 ## A Real Diagnosis in One Run
 
 The two runs in [this example](./examples/pipeline_bench.cpp) perform different work. The first includes a running sum and a separate pass over an array of structures. The second runs only a scale-and-bias loop.
@@ -206,6 +227,7 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 
 ## Further Reading
 
+- [**Real-World 4-Service OSS Verification (`docs/real-oss-verification.md`)**](./docs/real-oss-verification.md) — 3-layer verification protocol, 6-axis scorecard across `openai/whisper`, `ultralytics` YOLO11n, `google-deepmind/mujoco`, and `ggml-org/llama.cpp`, honest scope notes, and `v0.9.6`–`v0.9.7` field fixes.
 - [**Equivalent-Workload Case Study (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) — Exact comparison contract, Clang 18 assembly analysis, negative drift control, and 20 alternating trial measurements.
 - [**Analysis Reference, Toolchains & Probe Guide (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) — Full cross-platform toolchain matrix, Nsight/PTX/Python hardening details, `agentPlan` v2 status taxonomy, `mousetrap_probe.h` instrumentation snippet, extended CLI recipes, and planned roadmap.
 - [**Declarative Python LUT Guide (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) — Writing and validating project-local `.mousetrap.lut.json` files (`mousetrap-lut/1`).
