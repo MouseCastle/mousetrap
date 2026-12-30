@@ -20,6 +20,7 @@ const CLEAN_VERDICTS = new Set([
   'GPU_COMPUTE_ACTIVE',
   'PY_STATIC_CLEAN',
   'PY_NON_CRITICAL_COLD',
+  'ACCEL_BALANCED_OK',
   'MINOR_STAGE',
   'NON_CRITICAL_IDLE'
 ]);
@@ -170,6 +171,15 @@ function hasUsableEvidence(report) {
     (Array.isArray(pyObj.wastedEffortWarnings) && pyObj.wastedEffortWarnings.length > 0) ||
     (Array.isArray(pyObj.opChains) && pyObj.opChains.length > 0) ||
     Boolean(pyObj.verdict)
+  )) {
+    return true;
+  }
+
+  const accelObj = report.accelAnalysis || null;
+  if (accelObj && (
+    Boolean(accelObj.verdict) ||
+    (accelObj.schemaHealth?.matchedEvents || 0) > 0 ||
+    (accelObj.irFactCount || 0) > 0
   )) {
     return true;
   }
@@ -474,6 +484,25 @@ function selectPrimaryTarget(report) {
     }
   }
 
+  // Accelerator boundary verdict (GPU/NPU/TPU/LPU/FPGA/custom)
+  const accelObj = report?.accelAnalysis || null;
+  if (accelObj && accelObj.verdict && !CLEAN_VERDICTS.has(accelObj.verdict) && accelObj.verdict !== 'VERIFY_SCHEMA') {
+    const unresolvedAccel = accelObj.causeConfirmed === false || accelObj.verdict === 'ACCEL_VERIFY_OVERLAP';
+    return {
+      kind: 'accelerator',
+      target: `${accelObj.target?.name || accelObj.profileName || 'accelerator'} (${accelObj.target?.kind || 'custom'})`,
+      file: report.sourceFile || null,
+      line: null,
+      verdict: accelObj.verdict,
+      causeConfirmed: !unresolvedAccel,
+      expectedMaxWallGainPct: null,
+      action: accelObj.action,
+      requiredContractChecks: unresolvedAccel
+        ? ['Capture full device compute and DMA lanes before acting on accelerator overlap verdicts.']
+        : ['Verify output numerical equivalence via verify_equivalence() and re-capture accelerator trace to confirm improvement.']
+    };
+  }
+
   return null;
 }
 
@@ -605,6 +634,20 @@ export function buildAgentPlan(report) {
       verificationSteps: [
         ...(report.schemaHealth.warnings || []),
         'Re-capture profiler output with full required columns/stack frames before trusting optimization verdicts.'
+      ]
+    };
+  }
+
+  // 2a. Accelerator trace schema invalid / zero matched events
+  if (report?.accelAnalysis && (report.accelAnalysis.verdict === 'VERIFY_SCHEMA' || report.accelAnalysis.schemaHealth?.status === 'invalid')) {
+    return {
+      ...baseFields,
+      status: 'VERIFY_SCHEMA',
+      stopReason: null,
+      primaryTarget: null,
+      verificationSteps: [
+        ...(report.accelAnalysis.schemaHealth?.warnings || report.accelAnalysis.findings || []),
+        report.accelAnalysis.action || 'Verify accelerator trace JSON format and traceMapping regexes in the accelerator profile.'
       ]
     };
   }

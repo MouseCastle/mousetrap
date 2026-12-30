@@ -1,6 +1,6 @@
 {
   "name": "mousetrap",
-  "version": "0.9.7",
+  "version": "0.10.0",
   "description": "Zero-LLM deterministic performance safety gate and cross-layer evidence engine (CLI + MCP) for C/C++, CUDA, and Python — fuse compiler, PTX, Nsight, and profiler evidence while blocking unsafe edits (safetyBlocks, pointer aliasing, SEMANTIC_DRIFT, CONTRACT_WEAKENED).",
   "type": "module",
   "license": "MIT",
@@ -14,7 +14,7 @@
     ".": "./src/mcp/server.mjs"
   },
   "scripts": {
-    "test": "node test/mousetrap.test.mjs && node --test test/evidence-pipeline.test.mjs && node --test test/real-workload-regressions.test.mjs",
+    "test": "node test/mousetrap.test.mjs && node --test test/evidence-pipeline.test.mjs && node --test test/real-workload-regressions.test.mjs && node --test test/accel-boundary.test.mjs",
     "analyze": "node src/cli.mjs analyze",
     "check": "node src/cli.mjs check",
     "diff": "node src/cli.mjs diff",

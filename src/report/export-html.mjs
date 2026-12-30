@@ -21,6 +21,8 @@ function badgeClass(verdict) {
     case 'RUNTIME_LOOP_SLOT_CLOBBER':
     case 'RUNTIME_PTR_STABILITY_VIOLATION':
     case 'BLOCK_LOOP_SLOT_CLOBBER':
+    case 'ACCEL_SRAM_WORKING_SET_SPILL':
+    case 'ACCEL_RECOMPILE_STORM':
     case 'CONTRACT_FAILED': return 'b-crit';
     case 'MEMORY_BW_BOUND':
     case 'PY_LAUNCH_OVERHEAD':
@@ -30,12 +32,19 @@ function badgeClass(verdict) {
     case 'WARN_ATTR_PTR_REBIND':
     case 'PINNED_HOST_ALLOC_CHURN':
     case 'GPU_ALLOC_CHURN':
+    case 'ACCEL_CPU_FALLBACK_SPLIT':
+    case 'ACCEL_UNFUSED_DRAM_ROUNDTRIP':
+    case 'ACCEL_SFU_DOMINATED':
+    case 'ACCEL_DMA_SERIALIZED':
+    case 'ACCEL_SYNC_STALL':
+    case 'ACCEL_HOST_STARVATION':
     case 'ACTION_REQUIRED': return 'b-high';
     case 'SYNC_OVERHEAD':
     case 'COMPUTE_BOUND':
     case 'PY_HOT_FUNCTION':
     case 'GPU_VERIFY_OVERLAP':
     case 'NCU_VERIFY_COALESCING':
+    case 'ACCEL_VERIFY_OVERLAP':
     case 'VERIFY_CAUSE':
     case 'VERIFY_SCHEMA':
     case 'NO_USABLE_EVIDENCE':
@@ -283,20 +292,60 @@ function renderAgentPlanSection(agentPlan) {
     </section>`;
 }
 
+function renderAccelSection(accel) {
+  if (!accel || typeof accel !== 'object') return '';
+  const s = accel.summary || {};
+  const t = accel.target || {};
+  const findingsHtml = (accel.findings || []).map(f => `<li>${esc(f)}</li>`).join('\n');
+  const laneRows = [
+    ['matrix_compute', s.matrixBusyUs ?? 0, `${s.matrixUtilPct ?? 0}%`],
+    ['special_fn', s.sfuBusyUs ?? 0, `${s.sfuSharePct ?? 0}%`],
+    ['dma_dram_sram', s.dmaDramSramBusyUs ?? 0, '-'],
+    ['dma_h2d', s.dmaH2dBusyUs ?? 0, '-'],
+    ['dma_d2h', s.dmaD2hBusyUs ?? 0, '-'],
+    ['host_fallback', s.hostFallbackBusyUs ?? 0, `${s.hostFallbackSharePct ?? 0}%`],
+    ['compile_or_capture (steady)', s.steadyStateCompileUs ?? 0, `${s.steadyStateCompileSharePct ?? 0}%`],
+    ['sync_wait', s.syncWaitBusyUs ?? 0, `${s.syncWaitSharePct ?? 0}%`]
+  ].map(([lane, us, share]) => `<tr><td class="mono">${esc(lane)}</td><td class="num">${esc(us)} us</td><td class="num">${esc(share)}</td></tr>`).join('\n');
+
+  const ir = accel.irSummary;
+  const irHtml = ir
+    ? `<div class="warn-box"><strong>IR Summary (${esc(ir.irFormat)}):</strong> matrix=${esc(ir.matrixOps)}, special_fn=${esc(ir.specialFnOps)}, dma=${esc(ir.dmaOps)}, spill=${esc(ir.spillOps)}${ir.maxIrWorkingSetBytes != null ? `, maxWorkingSet=${esc(ir.maxIrWorkingSetBytes)} B` : ''}</div>`
+    : '';
+
+  return `
+    <section class="card">
+      <h2>Accelerator Analysis · <span class="badge ${badgeClass(accel.verdict)}">${esc(accel.verdict)}</span></h2>
+      <div class="kpis">
+        <div class="kpi"><span class="kl">Target</span><span class="kv">${esc(t.name || accel.profileName || t.kind || 'custom')} (${esc(t.kind || 'custom')})</span></div>
+        <div class="kpi"><span class="kl">Steady Wall</span><span class="kv">${esc(s.steadyWallUs ?? s.traceWallUs ?? 0)} us</span></div>
+        <div class="kpi"><span class="kl">Device Compute</span><span class="kv">${esc(s.deviceUtilPct ?? 0)}%</span></div>
+        <div class="kpi"><span class="kl">DMA Overlap</span><span class="kv">${esc(s.dmaComputeOverlapPct ?? 0)}%</span></div>
+        <div class="kpi"><span class="kl">Sync Idle</span><span class="kv">${esc(s.syncIdleUs ?? 0)} us</span></div>
+      </div>
+      ${irHtml}
+      <table><thead><tr><th>Lane</th><th class="num">Union Busy</th><th class="num">Wall Share</th></tr></thead><tbody>${laneRows}</tbody></table>
+      ${findingsHtml ? `<h3>Findings</h3><ul>${findingsHtml}</ul>` : ''}
+      ${accel.action ? `<p><strong>Action:</strong> ${esc(accel.action)}</p>` : ''}
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
   let bodyContent = '';
-  if (report.mode === 'python') bodyContent = renderPythonSection(report);
+  if (report.mode === 'accel') bodyContent = renderAccelSection(report.accelAnalysis);
+  else if (report.mode === 'python') bodyContent = renderPythonSection(report) + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
   else if (report.mode === 'ncu') bodyContent = renderNcuSection(report);
   else if (report.mode === 'nsys') bodyContent = renderNsysSection(report);
   else if (report.mode === 'cuda') {
     bodyContent = renderCudaSection(report)
       + (report.ncu ? renderNcuSection(report.ncu) : '')
-      + (report.nsys ? renderNsysSection(report.nsys) : '');
+      + (report.nsys ? renderNsysSection(report.nsys) : '')
+      + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
   } else if (report.mode === 'static' || report.mode === 'project-static' || report.mode === 'binary-unprobed') {
-    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>`;
+    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
   } else {
-    bodyContent = `${renderDiffSection(report.diff)}\n${(report.runs || []).map(renderRunSection).join('\n')}`;
+    bodyContent = `${renderDiffSection(report.diff)}\n${(report.runs || []).map(renderRunSection).join('\n')}` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
   }
   if (report.agentPlan) {
     bodyContent += `\n${renderAgentPlanSection(report.agentPlan)}`;

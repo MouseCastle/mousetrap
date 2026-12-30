@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.10.0 (2026-12-30)
+
+- **Accelerator-Agnostic Performance Boundary (`src/adapters/accel/*`, `src/analyzer/accel-verdict.mjs`, `templates/accel/*`)**:
+  - Added strict declarative accelerator profile schema (`mousetrap-accel/1`, `validateAccelProfile()`, `loadAccelProfile()`) supporting 8 neutral execution lanes (`matrix_compute`, `special_fn`, `dma_dram_sram`, `dma_h2d`, `dma_d2h`, `host_fallback`, `compile_or_capture`, `sync_wait`), positive & negative (`exclude*Regex`) matchers, and hardware target specs (`sramBytes`, `dramBandwidthGBs`, `tileAlignDims`, AXI4 `dmaAlignBytes`/`dmaBoundaryBytes`) with **zero hardcoded vendor/chip/runtime/SDK strings** in core.
+  - Added 4 external starter profiles in `templates/accel/` (`generic-transformer-gpu`, `generic-systolic-npu`, `generic-static-lpu`, `generic-ort-ep`), calibrated on live Linux RTX 4070 (`sm_89`) and macOS Apple M4 (`arm64`) traces.
+  - Added $O(N \log N)$ sweep-line Chrome Trace / Execution-Provider interval adapter (`src/adapters/accel/chrome-trace.mjs`) supporting `{ traceEvents }` and top-level `[...]` arrays, `X` + `B/E` pairs, `steadyWallUs` cold-init denominator separation, `syncIdleUs` active compute+DMA overlap subtraction, and sequence pattern counters (`fallbackSplits`, `unfusedDramRoundtrips`).
+  - Added deterministic 9-tier verdict engine & `diffAccelReports()` (`steadyWallRatio`, `ACCEL_REGRESSION`) with honest abstention (`VERIFY_SCHEMA` on compile-only/unmatched traces, `ACCEL_VERIFY_OVERLAP` / `VERIFY_CAUSE` when compute lanes are missing).
+  - Added pluggable neutral IR fact contract (`mousetrap-accel-ir/1`, `src/adapters/accel/ir-contract.mjs`) and built-in **MLIR** (`.mlir`) & **HLO** (`.hlo`) text IR adapters (`src/adapters/accel/text-ir.mjs`), wired into CLI (`--accel-trace`, `--accel-profile`, `--accel-ir`), MCP (`accelTracePath`, `accelProfilePath`, `accelIrPath`), `agentPlan` v2, Markdown, and HTML export.
+- **Documentation (`docs/accelerator-boundary.md`, `README.md`, `README.ko.md`)**:
+  - Documented the 2-machine live hardware verification (RTX 4070 `4.48×` diff / `p50 4.26×` / `-552.0 MB` VRAM; Apple M4 `8.5×` steady diff / `p50 6.03×` / `maxAbsDiff = 0.0`) and the sequential bottleneck model vs. system-level harmony scope boundary.
+- **Verification**: Full `npm test` suite runs **123/123** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 54 + `accel-boundary.test.mjs` 9).
+
 ## v0.9.7 (2026-12-29)
 
 - **Placeholder Address Handling in `ncu --page source --print-source cuda,sass` (`src/adapters/native/ncu.mjs`)**:

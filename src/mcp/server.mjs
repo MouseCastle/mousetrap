@@ -11,7 +11,7 @@ import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
 export { runAnalysis, runDiffFiles, runCheck };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let SERVER_VERSION = '0.9.7';
+let SERVER_VERSION = '0.10.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
   if (pkg?.version) SERVER_VERSION = pkg.version;
@@ -47,6 +47,9 @@ export const TOOLS = [
         scalenePath: { type: 'string', description: 'Optional Scalene JSON profile path to fuse with a .py file' },
         pyspyPath: { type: 'string', description: 'Optional py-spy Speedscope JSON profile path to fuse with a .py file' },
         cprofilePath: { type: 'string', description: 'Optional mousetrap-cprofile/1 JSON profile path to fuse with a .py file' },
+        accelTracePath: { type: 'string', description: 'Optional accelerator Chrome Trace JSON path ({ traceEvents } or top-level array)' },
+        accelProfilePath: { type: 'string', description: 'Optional declarative accelerator profile JSON path (mousetrap-accel/1)' },
+        accelIrPath: { type: 'string', description: 'Optional accelerator IR file path (.mlir, .hlo, or mousetrap-accel-ir/1 .json)' },
         profileCpu: { type: 'boolean', description: 'If true on a .py input, execute under zero-dependency stdlib cProfile and fuse with Python AST + LUT' },
         lutPaths: { type: 'array', items: { type: 'string' }, description: 'Optional project LUT JSON file paths (mousetrap-lut/1); auto-discovers .mousetrap.lut.json if omitted' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for AST scanning / execution' },
@@ -102,6 +105,9 @@ export const TOOLS = [
         autoProfile: { type: 'boolean', description: 'Optional: attempt Linux perf srcline sampling on unprobed --bin' },
         ncuCsvPath: { type: 'string', description: 'Optional Nsight Compute CSV path' },
         ncuSourceCsvPath: { type: 'string', description: 'Optional Nsight Compute --page source CSV path' },
+        accelTracePath: { type: 'string', description: 'Optional accelerator Chrome Trace JSON path' },
+        accelProfilePath: { type: 'string', description: 'Optional declarative accelerator profile JSON path (mousetrap-accel/1)' },
+        accelIrPath: { type: 'string', description: 'Optional accelerator IR file path (.mlir, .hlo, or mousetrap-accel-ir/1 .json)' },
         gpuPreset: { type: 'string', description: 'Optional GPU preset (l4, rtx4090, a100, h100, h100pcie, b200)' },
         liveHw: { type: 'boolean', description: 'Optional: auto-calibrate hardware roofline ceilings via local nvidia-smi' },
         noLiveHw: { type: 'boolean', description: 'Optional: disable automatic live nvidia-smi probing' },

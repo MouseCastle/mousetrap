@@ -181,6 +181,20 @@ export function formatDiffMarkdown(diff) {
       out.push(`- **Python Profiler Deltas**: ${parts.join(' · ')}`);
     }
   }
+  if (diff.accelMetricDiff) {
+    const am = diff.accelMetricDiff;
+    const parts = [];
+    if (am.steadyWallRatio != null) parts.push(`steadyWallRatio ${am.steadyWallRatio}x`);
+    if (am.traceWallRatio != null && am.traceWallRatio !== am.steadyWallRatio) parts.push(`traceWallRatio ${am.traceWallRatio}x`);
+    parts.push(`deviceUtil ${am.deviceUtilDeltaPct >= 0 ? '+' : ''}${am.deviceUtilDeltaPct}%`);
+    parts.push(`matrixUtil ${am.matrixUtilDeltaPct >= 0 ? '+' : ''}${am.matrixUtilDeltaPct}%`);
+    parts.push(`sfuShare ${am.sfuShareDeltaPct >= 0 ? '+' : ''}${am.sfuShareDeltaPct}%`);
+    parts.push(`dmaOverlap ${am.dmaOverlapDeltaPct >= 0 ? '+' : ''}${am.dmaOverlapDeltaPct}%`);
+    parts.push(`fallbackSplits ${am.fallbackSplitsDelta >= 0 ? '+' : ''}${am.fallbackSplitsDelta}`);
+    parts.push(`steadyCompiles ${am.steadyStateCompileDelta >= 0 ? '+' : ''}${am.steadyStateCompileDelta}`);
+    parts.push(`verdict ${am.verdictShift}`);
+    out.push(`- **Accelerator Deltas**: ${parts.join(' · ')}`);
+  }
   if (diff.equivalence || diff.contractWeakened) {
     const eq = diff.equivalence;
     const weakenDetail = (diff.contractWeakeningReasons || ['equivalence check removed']).join('; ');
@@ -711,9 +725,70 @@ export function formatBinaryUnprobedMarkdown(report) {
   return out.join('\n');
 }
 
+export function formatAccelMarkdown(accel, title = null) {
+  if (!accel || typeof accel !== 'object') return '';
+  const s = accel.summary || {};
+  const t = accel.target || {};
+  const out = [];
+  out.push(title ? `# ${title}` : `## Accelerator Analysis: \`${t.name || accel.profileName || t.kind || 'custom'}\``);
+  out.push(...formatSchemaWarningCallout(accel.schemaHealth));
+  out.push(
+    `- **Target**: ${t.name || accel.profileName || 'custom'} (\`${t.kind || 'custom'}\`)` +
+    (t.sramBytes ? ` | **On-chip SRAM**: ${t.sramBytes} B` : '') +
+    (t.dramBandwidthGBs ? ` | **DRAM BW**: ${t.dramBandwidthGBs} GB/s` : '') +
+    ` | **Verdict**: \`${accel.verdict}\``
+  );
+  out.push(
+    `- **Steady Wall**: ${s.steadyWallUs ?? s.traceWallUs ?? 0} us (total trace ${s.traceWallUs ?? 0} us${s.coldInitCompileUs ? `, coldInit ${s.coldInitCompileUs} us / ${s.coldInitSharePct ?? 0}%` : ''})` +
+    ` | **Device Compute**: ${s.deviceUtilPct ?? 0}% (Matrix ${s.matrixUtilPct ?? 0}%, SFU ${s.sfuSharePct ?? 0}%)` +
+    ` | **DMA Overlap**: ${s.dmaComputeOverlapPct ?? 0}% | **Sync Idle**: ${s.syncIdleUs ?? 0} us`
+  );
+  if (accel.irSummary) {
+    const ir = accel.irSummary;
+    out.push(
+      `- **IR Summary** (\`${ir.irFormat}\`): matrix=${ir.matrixOps}, special_fn=${ir.specialFnOps}, dma=${ir.dmaOps}, spill=${ir.spillOps}` +
+      (ir.maxIrWorkingSetBytes != null ? `, maxIrWorkingSet=${ir.maxIrWorkingSetBytes} B` : '')
+    );
+  }
+  out.push(
+    `- **Patterns**: fallbackSplits=${s.fallbackSplits ?? 0}, steadyCompiles=${s.steadyStateCompileCount ?? 0} (cold=${s.coldInitCompileCount ?? 0}), unfusedRoundtrips=${s.unfusedDramRoundtrips ?? 0}` +
+    (s.maxWorkingSetBytes != null ? `, maxWorkingSet=${s.maxWorkingSetBytes} B` : '')
+  );
+  out.push('');
+  out.push('| Execution Lane | Union Busy (us) | Wall Share |');
+  out.push('|---|---:|---:|');
+  out.push(`| \`matrix_compute\` | ${s.matrixBusyUs ?? 0} | ${s.matrixUtilPct ?? 0}% |`);
+  out.push(`| \`special_fn\` | ${s.sfuBusyUs ?? 0} | ${s.sfuSharePct ?? 0}% |`);
+  out.push(`| \`dma_dram_sram\` | ${s.dmaDramSramBusyUs ?? 0} | - |`);
+  out.push(`| \`dma_h2d\` | ${s.dmaH2dBusyUs ?? 0} | - |`);
+  out.push(`| \`dma_d2h\` | ${s.dmaD2hBusyUs ?? 0} | - |`);
+  out.push(`| \`host_fallback\` | ${s.hostFallbackBusyUs ?? 0} | ${s.hostFallbackSharePct ?? 0}% |`);
+  out.push(`| \`compile_or_capture\` (steady) | ${s.steadyStateCompileUs ?? 0} | ${s.steadyStateCompileSharePct ?? 0}% |`);
+  out.push(`| \`sync_wait\` | ${s.syncWaitBusyUs ?? 0} | ${s.syncWaitSharePct ?? 0}% |`);
+  out.push('');
+  if ((accel.findings || []).length > 0) {
+    out.push('### Findings');
+    for (const f of accel.findings) out.push(`- ${f}`);
+    out.push('');
+  }
+  if (accel.action) {
+    out.push(`- **Action**: ${accel.action}`);
+    out.push('');
+  }
+  if ((accel.uncertainty || []).length > 0) {
+    out.push('### Uncertainty');
+    for (const u of accel.uncertainty) out.push(`- ${u}`);
+    out.push('');
+  }
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
   const appendPlan = (md) => {
     let outMd = md;
+    if (report?.mode !== 'accel' && report?.accelAnalysis) {
+      outMd = `${outMd}\n${formatAccelMarkdown(report.accelAnalysis)}`;
+    }
     if (Array.isArray(report?.hwWarnings) && report.hwWarnings.length > 0) {
       const hwBlock = [
         '> [HW CALIBRATION]',
@@ -725,6 +800,7 @@ export function formatFullReportMarkdown(report) {
     if (!report?.agentPlan) return outMd;
     return `${outMd}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
   };
+  if (report.mode === 'accel') return appendPlan(formatAccelMarkdown(report.accelAnalysis, `MouseTrap Accelerator Analysis: \`${report.sourceFile}\``));
   if (report.mode === 'binary-unprobed') return appendPlan(formatBinaryUnprobedMarkdown(report));
   if (report.mode === 'project-static') return appendPlan(formatProjectStaticMarkdown(report));
   if (report.mode === 'python') return appendPlan(formatPythonMarkdown(report));

@@ -31,6 +31,35 @@ import {
   isSpeedscopeJsonObject,
   isCProfileJsonObject
 } from './python/cpu-prof.mjs';
+import {
+  ACCEL_PROFILE_SCHEMA_VERSION,
+  VALID_TARGET_KINDS,
+  VALID_LANES,
+  VALID_MATCHER_KEYS,
+  validateAccelProfile,
+  loadAccelProfile
+} from './accel/profile.mjs';
+import {
+  ACCEL_IR_SCHEMA_VERSION,
+  VALID_IR_OP_KINDS,
+  VALID_IR_MEM_SPACES,
+  normalizeAccelIrFacts,
+  registerAccelIrAdapter,
+  findAccelIrAdapter,
+  listAccelIrAdapters
+} from './accel/ir-contract.mjs';
+import {
+  mergeIntervals,
+  totalSpan,
+  intersectionSpan,
+  parseAccelChromeTrace,
+  analyzeAccelTraceFile
+} from './accel/chrome-trace.mjs';
+import {
+  parseMlirText,
+  parseHloText,
+  parseAccelIrFile
+} from './accel/text-ir.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -133,5 +162,26 @@ export {
   analyzeCpuProfFile,
   isScaleneJsonObject,
   isSpeedscopeJsonObject,
-  isCProfileJsonObject
+  isCProfileJsonObject,
+  ACCEL_PROFILE_SCHEMA_VERSION,
+  VALID_TARGET_KINDS,
+  VALID_LANES,
+  VALID_MATCHER_KEYS,
+  validateAccelProfile,
+  loadAccelProfile,
+  ACCEL_IR_SCHEMA_VERSION,
+  VALID_IR_OP_KINDS,
+  VALID_IR_MEM_SPACES,
+  normalizeAccelIrFacts,
+  registerAccelIrAdapter,
+  findAccelIrAdapter,
+  listAccelIrAdapters,
+  mergeIntervals,
+  totalSpan,
+  intersectionSpan,
+  parseAccelChromeTrace,
+  analyzeAccelTraceFile,
+  parseMlirText,
+  parseHloText,
+  parseAccelIrFile
 };

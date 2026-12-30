@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "mousetrap-accel/1",
+  "name": "generic-static-lpu",
+  "description": "Generic deterministic on-chip SRAM LPU starter profile mapping static matrix tiles, vector ops, SRAM spill/transfer, and multi-chip barrier sync.",
+  "target": {
+    "kind": "lpu",
+    "name": "Generic Static-Scheduled LPU",
+    "sramBytes": 241172480,
+    "dramBandwidthGBs": 80000,
+    "peakMatrixFlops": 7.5e14,
+    "peakSfuFlops": 5e13,
+    "tileAlignDims": [32, 32],
+    "dmaAlignBytes": 128,
+    "ptrAlignBytes": 128
+  },
+  "traceMapping": {
+    "matrix_compute": {
+      "nameRegex": "mxm|matrix_tile|matmul|gemm|proj_qkv|ffn_mul"
+    },
+    "special_fn": {
+      "nameRegex": "vxm|vector_sfu|softmax|rmsnorm|layernorm|silu|gelu|rope"
+    },
+    "dma_dram_sram": {
+      "nameRegex": "sram_spill|offchip_fetch|weight_stream|ring_transfer"
+    },
+    "dma_h2d": {
+      "nameRegex": "host_ingest|dma_h2d"
+    },
+    "dma_d2h": {
+      "nameRegex": "host_egress|dma_d2h"
+    },
+    "host_fallback": {
+      "nameRegex": "host_fallback|cpu_op"
+    },
+    "compile_or_capture": {
+      "nameRegex": "static_schedule|compile_plan|recompile"
+    },
+    "sync_wait": {
+      "nameRegex": "chip_barrier|allreduce_wait|sync_wait|ring_sync"
+    }
+  },
+  "fieldMapping": {
+    "bytesArgKey": "bytes",
+    "workingSetBytesArgKey": "working_set_bytes",
+    "memSpaceArgKey": "mem_space",
+    "spillArgKey": "spill"
+  }
+}

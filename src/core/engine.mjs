@@ -34,9 +34,13 @@ import {
   analyzeCpuProfFile,
   isScaleneJsonObject,
   isSpeedscopeJsonObject,
-  isCProfileJsonObject
+  isCProfileJsonObject,
+  loadAccelProfile,
+  analyzeAccelTraceFile,
+  parseAccelIrFile
 } from '../adapters/index.mjs';
 import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
+import { diagnoseAccelerator, diffAccelReports } from '../analyzer/accel-verdict.mjs';
 import {
   parseStructsInText,
   scanIncludedStructs,
@@ -273,6 +277,10 @@ export function runAnalysis({
   scalenePath = null,
   pyspyPath = null,
   cprofilePath = null,
+  accelTracePath = null,
+  accelProfilePath = null,
+  accelIrPath = null,
+  accelIrFacts = null,
   profileCpu = false,
   lutPaths = [],
   pythonBin = '',
@@ -281,17 +289,44 @@ export function runAnalysis({
   exportHtmlPath = null,
   outJsonPath = null
 }) {
-  const absSource = path.resolve(sourcePath);
+  let computedAccelAnalysis = null;
+  if (accelTracePath || accelIrPath || (accelProfilePath && Array.isArray(accelIrFacts))) {
+    const accelProfile = accelProfilePath ? loadAccelProfile(accelProfilePath) : null;
+    const accelTimeline = accelTracePath
+      ? analyzeAccelTraceFile({ tracePath: accelTracePath, profilePath: accelProfilePath, profile: accelProfile })
+      : null;
+    const parsedIrEnvelope = accelIrPath ? parseAccelIrFile(accelIrPath) : null;
+    const mergedIrFacts = parsedIrEnvelope || accelIrFacts || [];
+    computedAccelAnalysis = diagnoseAccelerator({
+      timeline: accelTimeline,
+      irFacts: mergedIrFacts,
+      profile: accelProfile
+    });
+  }
+
+  const effectiveSourcePath = sourcePath || accelTracePath || accelIrPath || accelProfilePath;
+  if (!effectiveSourcePath) {
+    throw new Error('Source file, directory, `--accel-trace`, or `--accel-ir` path is required.');
+  }
+  const absSource = path.resolve(effectiveSourcePath);
   if (!fs.existsSync(absSource)) {
     throw new Error(`Source file or directory not found: ${absSource}`);
   }
+  const isStandaloneAccel = Boolean(
+    computedAccelAnalysis &&
+    (!sourcePath ||
+      (accelTracePath && path.resolve(sourcePath) === path.resolve(accelTracePath)) ||
+      (accelIrPath && path.resolve(sourcePath) === path.resolve(accelIrPath)))
+  );
   const sourceIsDir = fs.statSync(absSource).isDirectory();
   const effectiveBuildDir = buildDir || path.join(sourceIsDir ? absSource : path.dirname(absSource), '.mousetrap-build');
   const allIncludes = [PROBE_INCLUDE_DIR, ...includeDirs.map(d => path.resolve(d))];
   const explicitPreset = resolveGpuPreset(gpuPreset);
   const isLiveGpuRun = Boolean(
-    (isCudaSource(absSource) && !staticOnly) ||
-    (binPath && (ncuCsvPath || nsysCsvPath))
+    !isStandaloneAccel && (
+      (isCudaSource(absSource) && !staticOnly) ||
+      (binPath && (ncuCsvPath || nsysCsvPath))
+    )
   );
   const shouldProbeLiveHw = Boolean(
     nvidiaSmiCsv ||
@@ -318,6 +353,9 @@ export function runAnalysis({
   }
 
   const emitOutputs = (report) => {
+    if (computedAccelAnalysis && !report.accelAnalysis) {
+      report.accelAnalysis = computedAccelAnalysis;
+    }
     if (hwCalibration && !report.hwCalibration) {
       report.hwCalibration = hwCalibration;
       if (hwCalibration.hwWarnings?.length > 0) {
@@ -339,6 +377,19 @@ export function runAnalysis({
     }
     return { report, markdown: formatFullReportMarkdown(report) };
   };
+
+  if (isStandaloneAccel) {
+    return emitOutputs({
+      schema: 'mousetrap-ir/0.4',
+      mode: 'accel',
+      generatedAt: new Date().toISOString(),
+      sourceFile: path.basename(absSource),
+      sourcePath: absSource,
+      ...(accelProfilePath ? { accelProfilePath: path.resolve(accelProfilePath) } : {}),
+      schemaHealth: computedAccelAnalysis.schemaHealth,
+      accelAnalysis: computedAccelAnalysis
+    });
+  }
 
   // Pre-built executable fusion (`--bin <exePath>`): works for single file OR multi-file project directory
   if (binPath) {
@@ -1260,6 +1311,21 @@ function extractComparableRun(ir) {
     };
   }
 
+  if (ir.accelAnalysis) {
+    const accel = ir.accelAnalysis;
+    const s = accel.summary || {};
+    return {
+      id: ir.sourceFile || accel.profileName || 'accel',
+      name: ir.sourceFile || accel.profileName || 'accel',
+      wallUs: Number(s.steadyWallUs || s.traceWallUs || 0),
+      stages: [],
+      priorities: accel.verdict ? [{ target: accel.target?.name || accel.profileName || 'accelerator', verdict: accel.verdict }] : [],
+      verdict: accel.verdict || null,
+      ...(ir.equivalence ? { equivalence: ir.equivalence } : {}),
+      ...(ir.pass === false ? { pass: false } : {})
+    };
+  }
+
   return {
     id: ir.sourceFile || 'report',
     name: ir.sourceFile || 'report',
@@ -1271,12 +1337,21 @@ function extractComparableRun(ir) {
   };
 }
 
+function attachAccelDiff(diff, baseIr, headIr) {
+  if (!diff || !baseIr?.accelAnalysis || !headIr?.accelAnalysis) return diff;
+  const accelMetricDiff = diffAccelReports(baseIr.accelAnalysis, headIr.accelAnalysis);
+  diff.accelMetricDiff = accelMetricDiff;
+  for (const r of accelMetricDiff.regressions) diff.regressions.push(r);
+  for (const imp of accelMetricDiff.improvements) diff.improvements.push(imp);
+  return diff;
+}
+
 export function runDiffFiles(baseJsonPath, headJsonPath) {
   const base = JSON.parse(fs.readFileSync(path.resolve(baseJsonPath), 'utf8'));
   const head = JSON.parse(fs.readFileSync(path.resolve(headJsonPath), 'utf8'));
   const baseRun = extractComparableRun(base);
   const headRun = extractComparableRun(head);
-  const diff = diffRuns(baseRun, headRun);
+  const diff = attachAccelDiff(diffRuns(baseRun, headRun), base, head);
   return { diff, markdown: formatDiffMarkdown(diff) };
 }
 
@@ -1297,7 +1372,7 @@ export function runCheck({
     const baseRun = extractComparableRun(base);
     const headRun = extractComparableRun(report);
     if (baseRun && headRun) {
-      diff = diffRuns(baseRun, headRun);
+      diff = attachAccelDiff(diffRuns(baseRun, headRun), base, report);
     }
   }
 

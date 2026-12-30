@@ -1,0 +1,49 @@
+{
+  "schemaVersion": "mousetrap-accel/1",
+  "name": "generic-systolic-npu",
+  "description": "Generic systolic-array NPU starter profile with AXI4 64B alignment, 4KB DMA boundary, on-chip SRAM, matrix array, vector SFU, and DMA channels.",
+  "target": {
+    "kind": "npu",
+    "name": "Generic Systolic NPU",
+    "sramBytes": 33554432,
+    "dramBandwidthGBs": 256,
+    "peakMatrixFlops": 1.28e14,
+    "peakSfuFlops": 8e12,
+    "tileAlignDims": [16, 16],
+    "dmaAlignBytes": 64,
+    "dmaBoundaryBytes": 4096,
+    "ptrAlignBytes": 64
+  },
+  "traceMapping": {
+    "matrix_compute": {
+      "nameRegex": "systolic|mxu|mac_array|matmul|gemm|conv"
+    },
+    "special_fn": {
+      "nameRegex": "vpu|sfu|softmax|layernorm|rmsnorm|gelu|silu|dequant|quantize|lut_act"
+    },
+    "dma_dram_sram": {
+      "nameRegex": "dma_load|dma_store|dram_sram|sram_dram|axi_dma|scratchpad_spill"
+    },
+    "dma_h2d": {
+      "nameRegex": "dma_h2d|pcie_h2d|host_to_npu"
+    },
+    "dma_d2h": {
+      "nameRegex": "dma_d2h|pcie_d2h|npu_to_host"
+    },
+    "host_fallback": {
+      "nameRegex": "cpu_fallback|host_fallback|subgraph_cpu"
+    },
+    "compile_or_capture": {
+      "nameRegex": "compile_subgraph|graph_compile|recompile|lowering"
+    },
+    "sync_wait": {
+      "nameRegex": "dma_wait|fence_wait|sync_barrier|host_sync"
+    }
+  },
+  "fieldMapping": {
+    "bytesArgKey": "bytes",
+    "workingSetBytesArgKey": "working_set_bytes",
+    "memSpaceArgKey": "mem_space",
+    "spillArgKey": "spill"
+  }
+}

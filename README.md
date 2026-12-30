@@ -35,7 +35,7 @@ git clone https://github.com/MouseCastle/mousetrap.git && cd mousetrap
 node src/cli.mjs analyze examples/equivalent_traversal.cpp --out build/ir.json --export-html build/report.html
 node src/cli.mjs diff build/base.json build/head.json
 node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json
-npm test   # 114 tests (core engine, evidence pipeline, real-workload regressions)
+npm test   # 123 tests (core engine, evidence pipeline, real-workload regressions, accelerator boundary)
 ```
 
 For CUDA/PTX, Nsight CSV, Python LUT, and CMake CLI recipes, see [`docs/analysis-reference.md`](./docs/analysis-reference.md).
@@ -107,6 +107,7 @@ Full protocol, exact metrics, and `v0.9.6`–`v0.9.7` field fixes: [**`docs/real
 | :--- | :--- | :--- | :--- |
 | **Static (C++ / CUDA / PTX / Python)** | Vectorization remarks, PTX spills/occupancy/strides, sync/alloc anti-patterns, LUT matches | Defensive copies, live-out aliases, static loop slot clobbers | Runtime wall-time share and hardware counters |
 | **Profilers (`ncu` / `nsys` / Kineto / `cProfile`)** | Confirmed hot lines (`>= 5%`), SM/DRAM/bank stalls, launch/sync/copy bottlenecks | Cold-line noise (`< 5%`), startup/graph-replay false positives | Stream timelines for overlap, or `ncu`/PTX for native kernels |
+| **Accelerator Boundary (`--accel-trace` / `--accel-ir`)** | GPU/NPU/TPU/LPU Chrome Trace & MLIR/HLO across 8 lanes (matrix, SFU, DMA, fallback, recompile, SRAM spill) | Cold-init dilution (`steadyWallUs`), overlapped drain false sync (`syncIdleUs`), compile-only false starvation | Hardware-specific microarchitectural counters & E2E `A-B-B-A`/VRAM checks |
 | **Zero-Probe Runtime Sniffer (PEP 669)** | Non-contiguous views and live pointer/buffer reuse without user-code edits | Runtime pointer instability and loop-slot clobbering (`exit 1`) | Native kernel microarchitecture (`ncu`/PTX) |
 | **Equivalence Gate (`diff` / `check`)** | Input mutation, numerical/schema drift, race nondeterminism, time/vector regressions | Semantic drift and weakened test contracts (`exit 2`) | Caller-supplied contract and representative test inputs |
 
@@ -116,7 +117,7 @@ Whenever evidence is missing or ambiguous, MouseTrap abstains explicitly with `V
 
 ## Further Reading & Related Projects
 
-- **Docs**: [`docs/real-oss-verification.md`](./docs/real-oss-verification.md) · [`docs/equivalent-workload.md`](./docs/equivalent-workload.md) · [`docs/analysis-reference.md`](./docs/analysis-reference.md) · [`docs/LUT_GUIDE.md`](./docs/LUT_GUIDE.md) · [`CHANGELOG.md`](./CHANGELOG.md)
+- **Docs**: [`docs/accelerator-boundary.md`](./docs/accelerator-boundary.md) · [`docs/real-oss-verification.md`](./docs/real-oss-verification.md) · [`docs/equivalent-workload.md`](./docs/equivalent-workload.md) · [`docs/analysis-reference.md`](./docs/analysis-reference.md) · [`docs/LUT_GUIDE.md`](./docs/LUT_GUIDE.md) · [`CHANGELOG.md`](./CHANGELOG.md)
 - [**MouseLens**](https://github.com/MouseCastle/mouselens) — Inline CPU/GPU performance visualization (SIMD, cache, warps, profiler overlays) in VS Code / Cursor & CLI.
 - [**MousePeek**](https://github.com/MouseCastle/mousepeek) — Tree-sitter AST code intelligence and bounded navigation (CLI + MCP).
 - [**MousePad**](https://github.com/MouseCastle/mousepad) — General-purpose knowledge authoring, SVG diagrams, and offline interactive HTML simulations.
