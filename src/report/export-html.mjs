@@ -340,7 +340,7 @@ function renderSystemHarmonySection(sys) {
   const ch = ev.contentionAndHeadroom || {};
   const ob = ev.observerBias || {};
   const stageRows = (ev.stageBreakdown || []).map(st =>
-    `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${st.outputCritical ? 'yes' : 'no'}</td><td class="num">${esc(st.utilPct)}%</td><td class="num">${esc(st.headroomPct)}%</td><td class="num">${esc(st.p50Us ?? '-')}</td><td class="num">${esc(st.p99Us ?? '-')}</td><td class="num">${esc(st.queueSharePct ?? 0)}%</td><td class="num">${esc(st.lockSharePct ?? 0)}%</td><td class="num">${esc(st.ipcSharePct ?? 0)}%</td><td class="num">${esc(st.droppedItems ?? 0)}</td></tr>`
+    `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${st.outputCritical ? 'yes' : 'no'}</td><td class="num">${esc(st.utilPct)}%</td><td class="num">${esc(st.headroomPct)}%</td><td class="num">${esc(st.p50Us ?? '-')}</td><td class="num">${esc(st.p99Us ?? '-')}</td><td class="num">${esc(st.queueWaitSharePct ?? st.queueSharePct ?? 0)}%</td><td class="num">${esc(st.lockWaitSharePct ?? st.lockSharePct ?? 0)}%</td><td class="num">${esc(st.ipcSharePct ?? 0)}%</td><td class="num">${esc(st.droppedItems ?? 0)}</td></tr>`
   ).join('\n');
   const violHtml = (sys.contractViolations || []).map(v => `<li><strong>[${esc(v.code)}]</strong> ${esc(v.detail)}</li>`).join('\n');
   const orderRows = (ev.orderingSummary || []).map(o =>

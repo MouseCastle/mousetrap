@@ -833,7 +833,7 @@ export function formatSystemHarmonyMarkdown(sys, title = null) {
     out.push('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|');
     for (const st of stages) {
       out.push(
-        `| \`${st.id}\` | ${st.kind} | ${st.outputCritical ? 'yes' : 'no'} | ${st.utilPct}% | ${st.headroomPct}% | ${st.p50Us ?? '-'} | ${st.p99Us ?? '-'} | ${st.queueSharePct ?? 0}% | ${st.lockSharePct ?? 0}% | ${st.ipcSharePct ?? 0}% | ${st.droppedItems ?? 0} |`
+        `| \`${st.id}\` | ${st.kind} | ${st.outputCritical ? 'yes' : 'no'} | ${st.utilPct}% | ${st.headroomPct}% | ${st.p50Us ?? '-'} | ${st.p99Us ?? '-'} | ${st.queueWaitSharePct ?? st.queueSharePct ?? 0}% | ${st.lockWaitSharePct ?? st.lockSharePct ?? 0}% | ${st.ipcSharePct ?? 0}% | ${st.droppedItems ?? 0} |`
       );
     }
     out.push('');

@@ -731,28 +731,42 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
     } else if (c.kind === 'mutual_exclusion') {
       const ivsA = getIntervalsForStage(c.stageA);
       const ivsB = getIntervalsForStage(c.stageB);
-      let overlapCount = 0;
-      let maxOverlapUs = 0;
-      for (let i = 0; i < ivsA.length; i++) {
-        const [aStart, aEnd] = ivsA[i];
-        for (let j = 0; j < ivsB.length; j++) {
-          const [bStart, bEnd] = ivsB[j];
-          const ov = Math.min(aEnd, bEnd) - Math.max(aStart, bStart);
-          if (ov > 0) {
-            overlapCount += 1;
-            const ovFixed = +ov.toFixed(2);
-            if (ovFixed > maxOverlapUs) maxOverlapUs = ovFixed;
+      if (ivsA.length === 0 || ivsB.length === 0) {
+        uncertainty.push(
+          `Ordering contract "${c.id}" (mutual_exclusion ${c.stageA} <-> ${c.stageB}) observed 0 interval(s) on one or both sides — unverified.`
+        );
+        orderingEvaluations.push({
+          ...c,
+          status: 'unverified',
+          intervalsACount: ivsA.length,
+          intervalsBCount: ivsB.length,
+          overlapCount: 0,
+          maxOverlapUs: null
+        });
+      } else {
+        let overlapCount = 0;
+        let maxOverlapUs = 0;
+        for (let i = 0; i < ivsA.length; i++) {
+          const [aStart, aEnd] = ivsA[i];
+          for (let j = 0; j < ivsB.length; j++) {
+            const [bStart, bEnd] = ivsB[j];
+            const ov = Math.min(aEnd, bEnd) - Math.max(aStart, bStart);
+            if (ov > 0) {
+              overlapCount += 1;
+              const ovFixed = +ov.toFixed(2);
+              if (ovFixed > maxOverlapUs) maxOverlapUs = ovFixed;
+            }
           }
         }
+        orderingEvaluations.push({
+          ...c,
+          status: overlapCount > 0 ? 'violated' : 'ok',
+          intervalsACount: ivsA.length,
+          intervalsBCount: ivsB.length,
+          overlapCount,
+          maxOverlapUs: overlapCount > 0 ? maxOverlapUs : 0
+        });
       }
-      orderingEvaluations.push({
-        ...c,
-        status: overlapCount > 0 ? 'violated' : 'ok',
-        intervalsACount: ivsA.length,
-        intervalsBCount: ivsB.length,
-        overlapCount,
-        maxOverlapUs: overlapCount > 0 ? maxOverlapUs : 0
-      });
     }
   }
 

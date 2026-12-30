@@ -69,6 +69,7 @@ import { resolveNvccToolchain } from '../adapters/native/cuda.mjs';
 import { DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS, buildDomainCeilings, resolveGpuPreset } from '../analyzer/roofline.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../report/markdown.mjs';
 import { renderExportHtml } from '../report/export-html.mjs';
+import { buildLedgerEntry, appendLedgerEntry, DEFAULT_LEDGER_PATH } from './evidence-ledger.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROBE_INCLUDE_DIR = path.resolve(__dirname, '..', '..', 'include');
@@ -289,6 +290,11 @@ export function runAnalysis({
   systemTracePath = null,
   systemMetricsPath = null,
   systemProfilePath = null,
+  recordLedgerPath = null,
+  decisionNote = null,
+  decidedBy = null,
+  outcome = null,
+  workloadId = null,
   profileCpu = false,
   lutPaths = [],
   pythonBin = '',
@@ -411,6 +417,19 @@ export function runAnalysis({
       const absHtml = path.resolve(exportHtmlPath);
       fs.mkdirSync(path.dirname(absHtml), { recursive: true });
       fs.writeFileSync(absHtml, renderExportHtml(report), 'utf8');
+    }
+    if (recordLedgerPath) {
+      const targetLedger = recordLedgerPath === true ? DEFAULT_LEDGER_PATH : recordLedgerPath;
+      const entry = buildLedgerEntry({
+        report,
+        diff: report.diff || null,
+        gateExitCode: 0,
+        outcome,
+        decidedBy,
+        decisionNote,
+        workloadId
+      });
+      appendLedgerEntry(targetLedger, entry);
     }
     return { report, markdown: formatFullReportMarkdown(report) };
   };
@@ -1425,12 +1444,26 @@ function attachSystemHarmonyDiff(diff, baseIr, headIr) {
   return diff;
 }
 
-export function runDiffFiles(baseJsonPath, headJsonPath) {
+export function runDiffFiles(baseJsonPath, headJsonPath, ledgerOpts = null) {
   const base = JSON.parse(fs.readFileSync(path.resolve(baseJsonPath), 'utf8'));
   const head = JSON.parse(fs.readFileSync(path.resolve(headJsonPath), 'utf8'));
   const baseRun = extractComparableRun(base);
   const headRun = extractComparableRun(head);
   const diff = attachSystemHarmonyDiff(attachAccelDiff(diffRuns(baseRun, headRun), base, head), base, head);
+  if (ledgerOpts?.recordLedgerPath) {
+    const targetLedger = ledgerOpts.recordLedgerPath === true ? DEFAULT_LEDGER_PATH : ledgerOpts.recordLedgerPath;
+    const entry = buildLedgerEntry({
+      report: head,
+      diff,
+      gateExitCode: diff.regressions.length > 0 ? 2 : 0,
+      reasons: diff.regressions,
+      outcome: ledgerOpts.outcome || null,
+      decidedBy: ledgerOpts.decidedBy || null,
+      decisionNote: ledgerOpts.decisionNote || null,
+      workloadId: ledgerOpts.workloadId || null
+    });
+    appendLedgerEntry(targetLedger, entry);
+  }
   return { diff, markdown: formatDiffMarkdown(diff) };
 }
 
@@ -1438,9 +1471,14 @@ export function runCheck({
   baselinePath = null,
   maxArchDefects = 0,
   allowSafetyBlocks = false,
+  recordLedgerPath = null,
+  decisionNote = null,
+  decidedBy = null,
+  outcome = null,
+  workloadId = null,
   ...analyzeOpts
 }) {
-  const { report, markdown: baseMarkdown } = runAnalysis(analyzeOpts);
+  const { report, markdown: baseMarkdown } = runAnalysis({ ...analyzeOpts, recordLedgerPath: null });
   let diff = null;
   if (baselinePath) {
     const absBase = path.resolve(baselinePath);
@@ -1456,6 +1494,21 @@ export function runCheck({
   }
 
   const gate = evaluateCheckGate({ report, diff, maxArchDefects, allowSafetyBlocks });
+  let ledgerRecord = null;
+  if (recordLedgerPath) {
+    const targetLedger = recordLedgerPath === true ? DEFAULT_LEDGER_PATH : recordLedgerPath;
+    const entry = buildLedgerEntry({
+      report,
+      diff,
+      gateExitCode: gate.exitCode,
+      reasons: gate.reasons,
+      outcome,
+      decidedBy,
+      decisionNote,
+      workloadId
+    });
+    ledgerRecord = appendLedgerEntry(targetLedger, entry);
+  }
   const headerLines = [
     `## MouseTrap Check Gate: **${gate.pass ? 'PASS' : `FAIL (exit ${gate.exitCode})`}** | Plan Status: \`${gate.agentPlan.status}\``
   ];
@@ -1473,6 +1526,7 @@ export function runCheck({
     highArchDefectCount: gate.highArchDefectCount,
     criticalKernelDefectCount: gate.criticalKernelDefectCount,
     agentPlan: gate.agentPlan,
+    ...(ledgerRecord ? { ledgerEntry: ledgerRecord.entry, ledgerPath: ledgerRecord.path } : {}),
     report,
     diff,
     markdown

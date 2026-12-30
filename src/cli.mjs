@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAnalysis, runDiffFiles, runCheck } from './core/engine.mjs';
+import { inspectLedger, formatLedgerMarkdown, exportLedgerHtml, DEFAULT_LEDGER_PATH } from './core/evidence-ledger.mjs';
 import { startMcpServer } from './mcp/server.mjs';
 import { DEFAULT_PEAK_BW_GBS } from './analyzer/roofline.mjs';
 
@@ -61,6 +62,11 @@ Usage:
     --system-trace <json>  Optional multi-PID/TID system Chrome Trace JSON for System Harmony analysis
     --system-metrics <j>   Optional pre-aggregated system metrics JSON (mousetrap-system-metrics/1)
     --system-profile <j>   Optional declarative system topology & SLO profile JSON (mousetrap-system/1)
+    --record-ledger [p]    Opt-in: append compact 6-block record to NDJSON ledger (default ${DEFAULT_LEDGER_PATH})
+    --decision-note <txt>  Optional decision rationale stored in ledger judgment.decisionNote
+    --decided-by <who>     Optional ledger decider: machine | human | agent
+    --outcome <status>     Optional ledger outcome: baseline | accepted | rejected_by_gate | rejected_by_tradeoff
+    --workload-id <id>     Optional explicit workload fingerprint seed for ledger comparability
     --profile-cpu          Run .py under zero-dependency stdlib cProfile and fuse with AST + LUT
     --lut <file.json>      Declarative project LUT JSON file (repeatable; auto-discovers .mousetrap.lut.json)
     --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
@@ -76,7 +82,8 @@ Usage:
 
   node cli.mjs check <file_or_dir> [analyze options] [--baseline <base.json>] [--max-arch-defects <N=0>] [--json]
     Exits: 0 = pass | 1 = NO_USABLE_EVIDENCE / incomplete schema / safety block | 2 = SEMANTIC_DRIFT, CONTRACT_WEAKENED, or regression vs --baseline | 3 = high-severity arch defect exceeded
-  node cli.mjs diff <base.json> <head.json> [--json]
+  node cli.mjs diff <base.json> <head.json> [--json] [--record-ledger [path]] [--outcome <o>] [--decision-note <txt>]
+  node cli.mjs ledger [path] [--json] [--export-html <out.html>]
   node cli.mjs init-lut [outPath] [--template minimal|pytorch|data-etl] [--force]
   node cli.mjs init-agent [targetDir] [--domain cpp-cuda|python|mixed] [--with-bench] [--force]
   node cli.mjs mcp         Start stdio JSON-RPC 2.0 MCP server`);
@@ -122,6 +129,11 @@ function parseAnalyzeFlags(argv, startIdx) {
     systemTracePath: null,
     systemMetricsPath: null,
     systemProfilePath: null,
+    recordLedgerPath: null,
+    decisionNote: null,
+    decidedBy: null,
+    outcome: null,
+    workloadId: null,
     profileCpu: false,
     lutPaths: [],
     pythonBin: '',
@@ -173,6 +185,14 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--system-trace' && argv[i + 1]) opts.systemTracePath = argv[++i];
     else if (a === '--system-metrics' && argv[i + 1]) opts.systemMetricsPath = argv[++i];
     else if (a === '--system-profile' && argv[i + 1]) opts.systemProfilePath = argv[++i];
+    else if (a === '--record-ledger') {
+      if (argv[i + 1] && !argv[i + 1].startsWith('-')) opts.recordLedgerPath = argv[++i];
+      else opts.recordLedgerPath = DEFAULT_LEDGER_PATH;
+    }
+    else if (a === '--decision-note' && argv[i + 1]) opts.decisionNote = argv[++i];
+    else if (a === '--decided-by' && argv[i + 1]) opts.decidedBy = argv[++i];
+    else if (a === '--outcome' && argv[i + 1]) opts.outcome = argv[++i];
+    else if (a === '--workload-id' && argv[i + 1]) opts.workloadId = argv[++i];
     else if (a === '--profile-cpu') opts.profileCpu = true;
     else if (a === '--lut' && argv[i + 1]) opts.lutPaths.push(argv[++i]);
     else if (a === '--python' && argv[i + 1]) opts.pythonBin = argv[++i];
@@ -288,10 +308,33 @@ try {
     const base = args[1];
     const head = args[2];
     if (!base || !head) { usage(); process.exit(1); }
-    const asJson = args.includes('--json');
-    const { diff, markdown } = runDiffFiles(base, head);
+    const { asJson, recordLedgerPath, decisionNote, decidedBy, outcome, workloadId } = parseAnalyzeFlags(args, 3);
+    const { diff, markdown } = runDiffFiles(base, head, {
+      recordLedgerPath,
+      decisionNote,
+      decidedBy,
+      outcome,
+      workloadId
+    });
     console.log(asJson ? JSON.stringify(diff, null, 2) : markdown);
     if (diff.regressions.length > 0) process.exitCode = 2;
+  } else if (cmd === 'ledger') {
+    let ledgerPath = DEFAULT_LEDGER_PATH;
+    let asJson = false;
+    let exportHtmlPath = null;
+    for (let i = 1; i < args.length; i++) {
+      const a = args[i];
+      if (a === '--json') asJson = true;
+      else if (a === '--export-html' && args[i + 1]) exportHtmlPath = args[++i];
+      else if (!a.startsWith('-')) ledgerPath = a;
+    }
+    const view = inspectLedger(ledgerPath, { cwd: process.cwd() });
+    if (exportHtmlPath) {
+      const absHtml = path.resolve(exportHtmlPath);
+      fs.mkdirSync(path.dirname(absHtml), { recursive: true });
+      fs.writeFileSync(absHtml, exportLedgerHtml(view), 'utf8');
+    }
+    console.log(asJson ? JSON.stringify(view, null, 2) : formatLedgerMarkdown(view));
   } else if (cmd === 'analyze') {
     const hasPositional = Boolean(args[1] && !args[1].startsWith('-'));
     const sourcePath = hasPositional ? args[1] : null;

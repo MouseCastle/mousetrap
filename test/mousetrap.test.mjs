@@ -232,7 +232,7 @@ try {
     assert.equal(res.status, 0);
     const msgs = res.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l));
     assert.equal(msgs[0].result.serverInfo.name, 'mousetrap');
-    assert.equal(msgs[1].result.tools.length, 4);
+    assert.equal(msgs[1].result.tools.length, 5);
     assert.match(msgs[2].result.content[0].text, /total_energy \+= v;/);
   });
 

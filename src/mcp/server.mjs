@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
+import { inspectLedger, formatLedgerMarkdown, DEFAULT_LEDGER_PATH } from '../core/evidence-ledger.mjs';
 
-export { runAnalysis, runDiffFiles, runCheck };
+export { runAnalysis, runDiffFiles, runCheck, inspectLedger };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let SERVER_VERSION = '0.10.0';
@@ -125,6 +126,17 @@ export const TOOLS = [
       },
       required: ['sourcePath']
     }
+  },
+  {
+    name: 'mousetrap_ledger_status',
+    description: 'Read-only inspection of the Time-Axis System Evidence Ledger (mousetrap-ledger/1 NDJSON). Returns active invariants, rejected dead-end paths (negative evidence), freshness (SHA-256), comparability, timeline, and residual uncertainty so coding agents avoid repeating rejected optimizations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ledgerPath: { type: 'string', description: `Optional path to evidence-ledger.jsonl (default: ${DEFAULT_LEDGER_PATH})` },
+        cwd: { type: 'string', description: 'Optional base working directory for resolving relative paths and SHA-256 freshness checks' }
+      }
+    }
   }
 ];
 
@@ -187,6 +199,12 @@ export function startMcpServer() {
             agentPlan: res.agentPlan,
             ...(res.report?.lineagePaths?.length ? { lineagePaths: res.report.lineagePaths } : {}),
             markdown: res.markdown
+          }, null, 2);
+        } else if (name === 'mousetrap_ledger_status') {
+          const view = inspectLedger(args.ledgerPath || DEFAULT_LEDGER_PATH, { cwd: args.cwd || process.cwd() });
+          text = JSON.stringify({
+            ...view,
+            markdown: formatLedgerMarkdown(view)
           }, null, 2);
         } else {
           throw new Error(`Unknown tool: ${name}`);
