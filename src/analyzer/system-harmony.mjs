@@ -13,16 +13,16 @@
 
 function computeE2eProxy(normalized) {
   if (normalized?.e2eSummary?.count > 0) {
-    return normalized.e2eSummary;
+    return { ...normalized.e2eSummary, isProxySum: Boolean(normalized.e2eSummary.isProxySum) };
   }
   const critical = (normalized?.stages || []).filter(s => s.outputCritical !== false && s.p50Us != null);
-  if (critical.length === 0) return { count: 0, p50Us: null, p95Us: null, p99Us: null, p99Reliable: false };
+  if (critical.length === 0) return { count: 0, p50Us: null, p95Us: null, p99Us: null, p99Reliable: false, isProxySum: false };
   const p50Sum = +critical.reduce((a, s) => a + (s.p50Us || 0), 0).toFixed(2);
   const p95Sum = +critical.reduce((a, s) => a + (s.p95Us || 0), 0).toFixed(2);
   const p99Sum = +critical.reduce((a, s) => a + (s.p99Us || 0), 0).toFixed(2);
   const allReliable = critical.every(s => s.p99Reliable);
   const minCount = Math.min(...critical.map(s => s.count || 0));
-  return { count: minCount, p50Us: p50Sum, p95Us: p95Sum, p99Us: p99Sum, p99Reliable: allReliable };
+  return { count: minCount, p50Us: p50Sum, p95Us: p95Sum, p99Us: p99Sum, p99Reliable: allReliable, isProxySum: true };
 }
 
 /**
@@ -46,6 +46,8 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
       causeConfirmed: false,
       wallUs,
       throughputOpsPerSec: normalized?.throughputOpsPerSec ?? null,
+      sloContract: profile?.sloContract || null,
+      orderingContracts: profile?.orderingContracts || [],
       evidence: null,
       observations: [],
       contractViolations: [],
@@ -84,6 +86,7 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
     droppedItems: s.droppedItems || 0,
     memBytes: s.memBytes
   }));
+  const stageById = new Map(stageBreakdown.map(s => [s.id, s]));
 
   const criticalStages = stages.filter(s => s.outputCritical !== false);
   const rankPool = criticalStages.length > 0 ? criticalStages : stages;
@@ -106,20 +109,23 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
   const peakConcurrentCpuThreads = Number(normalized.peakConcurrentCpuThreads || 0);
   const coreHeadroom = physicalCores != null ? physicalCores - peakConcurrentCpuThreads : null;
 
-  // Non-critical footprint (Case A cold-path tradeoff material)
+  // Per-non-critical-stage footprint (individual slowdown attribution; never smear global max across stages)
   const crossLane = Array.isArray(normalized.crossLaneContention) ? normalized.crossLaneContention : [];
-  const maxSlowdown = crossLane.reduce((acc, c) => (c.slowdownRatio != null ? Math.max(acc, c.slowdownRatio) : acc), 0);
   const nonCriticalFootprint = stages
     .filter(s => s.outputCritical === false)
     .map(s => ({
       id: s.id,
       utilPct: s.utilPct,
       memBytes: s.memBytes,
-      contentionSlowdownRatio: maxSlowdown > 0 ? maxSlowdown : (s.contentionSlowdownRatio ?? null)
+      contentionSlowdownRatio: s.contentionSlowdownRatio ?? null
     }));
 
   const e2eSummary = computeE2eProxy(normalized);
-  if (e2eSummary.count > 0 && e2eSummary.p99Reliable === false && !uncertainty.some(u => /< 10|p99Reliable/i.test(u))) {
+  if (e2eSummary.isProxySum) {
+    const proxyNote = 'E2E latency is a conservative sum proxy across critical stages (no direct e2eSamplesUs or seqId correlation).';
+    if (!uncertainty.includes(proxyNote)) uncertainty.push(proxyNote);
+  }
+  if (e2eSummary.count > 0 && e2eSummary.p99Reliable === false && !uncertainty.some(u => /<\s*10|p99Reliable/i.test(u))) {
     uncertainty.push(`E2E sample count is ${e2eSummary.count} (< 10 minimum); p99Reliable=false.`);
   }
 
@@ -216,13 +222,89 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
     }
   }
 
-  // Decision points (surface tradeoffs for human/agent judgment when no explicit SLO contract failed)
+  // Ordering Contract evaluations (happens_before / monotonic_seq / mutual_exclusion)
+  const orderingEvaluations = Array.isArray(normalized.orderingEvaluations) ? normalized.orderingEvaluations : [];
+  const violatedMutexPairs = new Set();
+  for (const ev of orderingEvaluations) {
+    if (ev.status === 'violated') {
+      if (ev.kind === 'happens_before') {
+        contractViolations.push({
+          code: 'ORDERING_CONTRACT_VIOLATED',
+          contractId: ev.id,
+          kind: ev.kind,
+          violationCount: ev.violationCount,
+          worstInversionUs: ev.worstInversionUs,
+          sampleSeqIds: ev.sampleViolationSeqIds,
+          detail: `Ordering contract "${ev.id}" (happens_before ${ev.beforeStage} -> ${ev.afterStage}) violated ${ev.violationCount}/${ev.matchedPairs} time(s); worst inversion=${ev.worstInversionUs} us (seqId: ${(ev.sampleViolationSeqIds || []).join(', ')}).`
+        });
+      } else if (ev.kind === 'monotonic_seq') {
+        const ex = (ev.sampleInversions || []).map(x => `${x.prevSeqId}->${x.currSeqId}`).join(', ');
+        contractViolations.push({
+          code: 'ORDERING_CONTRACT_VIOLATED',
+          contractId: ev.id,
+          kind: ev.kind,
+          violationCount: ev.violationCount,
+          sampleInversions: ev.sampleInversions,
+          detail: `Ordering contract "${ev.id}" (monotonic_seq on "${ev.stage}") violated ${ev.violationCount} time(s) across ${ev.checkedCount} completions (inversions: ${ex}).`
+        });
+      } else if (ev.kind === 'mutual_exclusion') {
+        violatedMutexPairs.add(`${ev.stageA}::${ev.stageB}`);
+        violatedMutexPairs.add(`${ev.stageB}::${ev.stageA}`);
+        contractViolations.push({
+          code: 'ORDERING_CONTRACT_VIOLATED',
+          contractId: ev.id,
+          kind: ev.kind,
+          overlapCount: ev.overlapCount,
+          maxOverlapUs: ev.maxOverlapUs,
+          detail: `Ordering contract "${ev.id}" (mutual_exclusion ${ev.stageA} <-> ${ev.stageB}) violated: ${ev.overlapCount} concurrent overlap(s), maxOverlap=${ev.maxOverlapUs} us.`
+        });
+      }
+    } else if (ev.status === 'fragile') {
+      observations.push({
+        code: 'ORDERING_TIMING_FRAGILE',
+        contractId: ev.id,
+        stageId: ev.afterStage,
+        minMarginUs: ev.minMarginUs,
+        fragileMarginUs: ev.fragileMarginUs,
+        detail: `Ordering contract "${ev.id}" (${ev.beforeStage} -> ${ev.afterStage}) had narrowest margin ${ev.minMarginUs} us (< ${ev.fragileMarginUs} us) with mechanism="none" (accidental timing order).`
+      });
+    }
+  }
+
+  // Lifecycle / Teardown boundary In-Flight Near-Miss (non-gating observation unless covered by violated mutual_exclusion)
+  const teardownNearMisses = Array.isArray(normalized.teardownNearMisses) ? normalized.teardownNearMisses : [];
+  for (const nm of teardownNearMisses) {
+    const pairKey = `${nm.teardownStageId}::${nm.stageId}`;
+    if (nm.overlapCount > 0 && violatedMutexPairs.has(pairKey)) continue;
+    const timingDesc = nm.overlapCount > 0
+      ? `${nm.overlapCount} active overlap(s) (maxOverlap=${nm.maxOverlapUs} us)`
+      : `closest margin ${nm.minGapUs} us within +/-${nm.nearMissWindowUs} us window (${nm.nearMissCount} call(s))`;
+    observations.push({
+      code: 'TEARDOWN_INFLIGHT_NEAR_MISS',
+      stageId: nm.stageId,
+      teardownStageId: nm.teardownStageId,
+      minGapUs: nm.minGapUs,
+      overlapCount: nm.overlapCount,
+      detail: `Stage "${nm.stageId}" was active near teardown boundary "${nm.teardownStageId}": ${timingDesc}.`
+    });
+  }
+
+  // Decision points (surface tradeoffs for human/agent judgment when no explicit contract failed)
   const decisionPoints = [];
   if (contractViolations.length === 0 && observations.length > 0) {
     for (const obs of observations) {
-      if (obs.code === 'HIGH_UTIL_TAIL_AMPLIFICATION' && bottleneckStage) {
+      if (obs.code === 'HIGH_UTIL_TAIL_AMPLIFICATION') {
+        const st = stageById.get(obs.stageId) || bottleneckStage;
         decisionPoints.push(
-          `Stage "${obs.stageId}" is at util=${bottleneckStage.utilPct}% with p99/p50=${bottleneckStage.jitterRatio}x and no sloContract.maxP99Us is declared: decide whether batch throughput or real-time p99 headroom is your priority.`
+          `Stage "${obs.stageId}" is at util=${st?.utilPct ?? '?'}% with p99/p50=${st?.jitterRatio ?? '?'}x and no sloContract.maxP99Us is declared: decide whether batch throughput or real-time p99 headroom is your priority.`
+        );
+      } else if (obs.code === 'ORDERING_TIMING_FRAGILE') {
+        decisionPoints.push(
+          `${obs.detail} Consider enforcing explicit synchronization (mutex, condition_variable, atomic acquire-release, SPSC ring, or reorder buffer) rather than relying on incidental timing.`
+        );
+      } else if (obs.code === 'TEARDOWN_INFLIGHT_NEAR_MISS') {
+        decisionPoints.push(
+          `${obs.detail} Verify this teardown boundary with ThreadSanitizer (TSan) or Deterministic Jitter Injection, and consider declaring a mutual_exclusion orderingContract if concurrent teardown is unsafe.`
         );
       } else if (obs.code === 'CROSS_LANE_SLOWDOWN_OBSERVED') {
         decisionPoints.push(
@@ -234,15 +316,19 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
         );
       } else {
         decisionPoints.push(
-          `${obs.detail} No explicit sloContract violation was triggered; evaluate against your workload latency/throughput objective.`
+          `${obs.detail} No explicit contract violation was triggered; evaluate against your workload latency/throughput objective.`
         );
       }
     }
   }
 
   let status = 'HARMONY_OBSERVED_CLEAN';
-  if (contractViolations.length > 0) status = 'SLO_CONTRACT_VIOLATED';
-  else if (observations.length > 0) status = 'DECISION_REQUIRED';
+  if (contractViolations.length > 0) {
+    const hasSloViolation = contractViolations.some(v => v.code.startsWith('SLO_'));
+    status = hasSloViolation ? 'SLO_CONTRACT_VIOLATED' : 'ORDERING_CONTRACT_VIOLATED';
+  } else if (observations.length > 0) {
+    status = 'DECISION_REQUIRED';
+  }
 
   return {
     ok: true,
@@ -253,6 +339,7 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
     wallUs,
     throughputOpsPerSec: normalized.throughputOpsPerSec ?? null,
     sloContract: slo,
+    orderingContracts: profile?.orderingContracts || [],
     evidence: {
       stageBreakdown,
       bottleneckStage,
@@ -264,6 +351,8 @@ export function analyzeSystemHarmony({ normalized, profile = null }) {
         nonCriticalFootprint,
         crossLaneContention: crossLane
       },
+      orderingSummary: orderingEvaluations,
+      teardownNearMisses,
       observerBias: normalized.observerBias
     },
     observations,
@@ -368,10 +457,47 @@ export function diffSystemHarmony(baseSys, headSys, profile = null) {
     gains.push(`dropped items reduced by ${droppedItemsDelta}`);
   }
 
+  // Detect CONTRACT_WEAKENED (removing orderingContracts or relaxing declared sloContract vs baseline)
+  let contractWeakened = false;
+  const contractWeakeningReasons = [];
+  const baseOrd = Array.isArray(baseSys?.orderingContracts) ? baseSys.orderingContracts : [];
+  const headOrd = Array.isArray(profile?.orderingContracts)
+    ? profile.orderingContracts
+    : (Array.isArray(headSys?.orderingContracts) ? headSys.orderingContracts : []);
+  if (baseOrd.length > 0) {
+    const headOrdIds = new Set(headOrd.map(c => c.id));
+    for (const bc of baseOrd) {
+      if (!headOrdIds.has(bc.id)) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`orderingContract "${bc.id}" (${bc.kind}) removed`);
+      }
+    }
+  }
+  const baseSlo = baseSys?.sloContract || null;
+  const headSlo = profile?.sloContract || headSys?.sloContract || null;
+  if (baseSlo) {
+    if (baseSlo.maxP99Us != null) {
+      if (headSlo?.maxP99Us == null || headSlo.maxP99Us > baseSlo.maxP99Us) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`sloContract.maxP99Us ${baseSlo.maxP99Us} -> ${headSlo?.maxP99Us ?? 'removed'}`);
+      }
+    }
+    if (baseSlo.minHeadroomPct != null) {
+      if (headSlo?.minHeadroomPct == null || headSlo.minHeadroomPct < baseSlo.minHeadroomPct) {
+        contractWeakened = true;
+        contractWeakeningReasons.push(`sloContract.minHeadroomPct ${baseSlo.minHeadroomPct} -> ${headSlo?.minHeadroomPct ?? 'removed'}`);
+      }
+    }
+    if (baseSlo.dropPolicy === 'none' && headSlo?.dropPolicy !== 'none') {
+      contractWeakened = true;
+      contractWeakeningReasons.push(`sloContract.dropPolicy none -> ${headSlo?.dropPolicy ?? 'removed'}`);
+    }
+  }
+
   // Re-evaluate explicit SLO contract on head if profile supplied
-  const slo = profile?.sloContract || headSys?.sloContract || null;
+  const slo = headSlo;
   const headViolations = Array.isArray(headSys?.contractViolations) ? [...headSys.contractViolations] : [];
-  if (slo && headViolations.length === 0) {
+  if (slo && !headViolations.some(v => v.code.startsWith('SLO_'))) {
     if (slo.maxP99Us != null && headP99 != null && headP99 > slo.maxP99Us) {
       headViolations.push({
         code: 'SLO_MAX_P99_EXCEEDED',
@@ -396,9 +522,15 @@ export function diffSystemHarmony(baseSys, headSys, profile = null) {
   const decisionPoints = [];
   let tradeoffDetected = false;
 
-  // Hard gate 1: Explicit SLO contract violations ONLY
+  // Hard gate 0: Contract weakening
+  if (contractWeakened) {
+    regressions.push(`CONTRACT_WEAKENED: System contract weakened vs baseline (${contractWeakeningReasons.join('; ')}).`);
+  }
+
+  // Hard gate 1: Explicit SLO / Ordering contract violations ONLY
   for (const v of headViolations) {
-    regressions.push(`SYS_SLO_CONTRACT_VIOLATION: ${v.detail}`);
+    const prefix = v.code === 'ORDERING_CONTRACT_VIOLATED' ? 'ORDERING_CONTRACT_VIOLATED' : 'SYS_SLO_CONTRACT_VIOLATION';
+    regressions.push(`${prefix}: ${v.detail}`);
   }
 
   // Hard gate 2: Pure dominated regression (all primary axes worse with zero gains)
@@ -432,6 +564,8 @@ export function diffSystemHarmony(baseSys, headSys, profile = null) {
     marginalElasticity,
     tradeoffLedger: { gains, costs },
     tradeoffDetected,
+    contractWeakened,
+    ...(contractWeakeningReasons.length > 0 ? { contractWeakeningReasons } : {}),
     decisionPoints,
     regressions,
     statusShift: `${baseSys?.status || '-'} -> ${headSys?.status || '-'}`

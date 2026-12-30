@@ -43,7 +43,24 @@ export const VALID_SUB_ROLES = new Set([
   'lock_wait',
   'ipc_serialize',
   'ipc_transfer',
-  'noise_worker'
+  'noise_worker',
+  'lifecycle_teardown'
+]);
+
+export const VALID_ORDERING_KINDS = new Set([
+  'happens_before',
+  'monotonic_seq',
+  'mutual_exclusion'
+]);
+
+export const VALID_ORDERING_MECHANISMS = new Set([
+  'none',
+  'mutex',
+  'cv',
+  'atomic',
+  'spsc_ring',
+  'reorder_buffer',
+  'channel'
 ]);
 
 const POSITIVE_REGEX_KEYS = ['pidRegex', 'tidRegex', 'catRegex', 'nameRegex'];
@@ -61,8 +78,21 @@ const VALID_TOP_KEYS = new Set([
   'description',
   'host',
   'sloContract',
+  'orderingContracts',
   'stages',
   'traceMapping'
+]);
+
+const VALID_ORDERING_KEYS = new Set([
+  'id',
+  'kind',
+  'beforeStage',
+  'afterStage',
+  'stage',
+  'stageA',
+  'stageB',
+  'mechanism',
+  'fragileMarginUs'
 ]);
 
 const VALID_HOST_KEYS = new Set([
@@ -309,6 +339,7 @@ export function validateSystemProfile(doc, origin = '<inline>') {
 
   // Optional traceMapping[]
   const compiledTraceMapping = [];
+  const teardownStageIds = new Set();
   if (doc.traceMapping !== undefined) {
     if (!Array.isArray(doc.traceMapping)) {
       throw new Error(`Invalid system profile (${origin}): "traceMapping" must be an array.`);
@@ -329,7 +360,9 @@ export function validateSystemProfile(doc, origin = '<inline>') {
       if (!stageId) {
         throw new Error(`Invalid system profile (${origin}): traceMapping[${i}].stageId must be a non-empty string.`);
       }
-      if (subRole !== 'noise_worker' && !seenIds.has(stageId)) {
+      if (subRole === 'lifecycle_teardown') {
+        teardownStageIds.add(stageId);
+      } else if (subRole !== 'noise_worker' && !seenIds.has(stageId)) {
         throw new Error(`Invalid system profile (${origin}): traceMapping[${i}].stageId "${stageId}" does not match any declared stage.`);
       }
 
@@ -356,6 +389,89 @@ export function validateSystemProfile(doc, origin = '<inline>') {
     }
   }
 
+  // Optional orderingContracts[]
+  const orderingContracts = [];
+  if (doc.orderingContracts !== undefined) {
+    if (!Array.isArray(doc.orderingContracts)) {
+      throw new Error(`Invalid system profile (${origin}): "orderingContracts" must be an array.`);
+    }
+    const seenContractIds = new Set();
+    for (let i = 0; i < doc.orderingContracts.length; i++) {
+      const c = doc.orderingContracts[i];
+      if (!c || typeof c !== 'object' || Array.isArray(c)) {
+        throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}] must be an object.`);
+      }
+      checkUnknownKeys(c, VALID_ORDERING_KEYS, `orderingContracts[${i}]`, origin);
+      const id = typeof c.id === 'string' ? c.id.trim() : '';
+      if (!id) {
+        throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].id must be a non-empty string.`);
+      }
+      if (seenContractIds.has(id)) {
+        throw new Error(`Invalid system profile (${origin}): duplicate orderingContract id "${id}".`);
+      }
+      seenContractIds.add(id);
+
+      if (!VALID_ORDERING_KINDS.has(c.kind)) {
+        throw new Error(
+          `Invalid system profile (${origin}): orderingContracts[${i}].kind ("${c.kind}") must be one of ${[...VALID_ORDERING_KINDS].join(', ')}.`
+        );
+      }
+
+      const mechanism = c.mechanism === undefined ? 'none' : String(c.mechanism).trim();
+      if (!VALID_ORDERING_MECHANISMS.has(mechanism)) {
+        throw new Error(
+          `Invalid system profile (${origin}): orderingContracts[${i}].mechanism ("${mechanism}") must be one of ${[...VALID_ORDERING_MECHANISMS].join(', ')}.`
+        );
+      }
+
+      let fragileMarginUs = 200;
+      if (c.fragileMarginUs !== undefined) {
+        assertPositiveFinite(c.fragileMarginUs, `orderingContracts[${i}].fragileMarginUs`, origin);
+        fragileMarginUs = c.fragileMarginUs;
+      }
+
+      const norm = { id, kind: c.kind, mechanism, fragileMarginUs };
+      if (c.kind === 'happens_before') {
+        const beforeStage = typeof c.beforeStage === 'string' ? c.beforeStage.trim() : '';
+        const afterStage = typeof c.afterStage === 'string' ? c.afterStage.trim() : '';
+        if (!beforeStage || !seenIds.has(beforeStage)) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].beforeStage "${beforeStage}" must reference a declared stage.`);
+        }
+        if (!afterStage || !seenIds.has(afterStage)) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].afterStage "${afterStage}" must reference a declared stage.`);
+        }
+        if (beforeStage === afterStage) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}] beforeStage and afterStage must be distinct.`);
+        }
+        norm.beforeStage = beforeStage;
+        norm.afterStage = afterStage;
+      } else if (c.kind === 'monotonic_seq') {
+        const stage = typeof c.stage === 'string' ? c.stage.trim() : '';
+        if (!stage || !seenIds.has(stage)) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].stage "${stage}" must reference a declared stage.`);
+        }
+        norm.stage = stage;
+      } else if (c.kind === 'mutual_exclusion') {
+        const stageA = typeof c.stageA === 'string' ? c.stageA.trim() : '';
+        const stageB = typeof c.stageB === 'string' ? c.stageB.trim() : '';
+        const validA = seenIds.has(stageA) || teardownStageIds.has(stageA);
+        const validB = seenIds.has(stageB) || teardownStageIds.has(stageB);
+        if (!stageA || !validA) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].stageA "${stageA}" must reference a declared stage or lifecycle_teardown mapping.`);
+        }
+        if (!stageB || !validB) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}].stageB "${stageB}" must reference a declared stage or lifecycle_teardown mapping.`);
+        }
+        if (stageA === stageB) {
+          throw new Error(`Invalid system profile (${origin}): orderingContracts[${i}] stageA and stageB must be distinct.`);
+        }
+        norm.stageA = stageA;
+        norm.stageB = stageB;
+      }
+      orderingContracts.push(norm);
+    }
+  }
+
   return {
     schemaVersion: SYSTEM_PROFILE_SCHEMA_VERSION,
     name: typeof doc.name === 'string' && doc.name.trim() ? doc.name.trim() : 'system-profile',
@@ -363,6 +479,7 @@ export function validateSystemProfile(doc, origin = '<inline>') {
     origin,
     host,
     sloContract,
+    orderingContracts,
     stages,
     stageMap: new Map(stages.map(s => [s.id, s])),
     traceMapping: doc.traceMapping || [],

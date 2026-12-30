@@ -59,7 +59,12 @@ function dedupDoNotTouch(items) {
     const kind = item.kind === 'safety_block' ? 'safety_block' : 'low_roi';
     const existing = byKey.get(key);
     if (!existing || (existing.kind !== 'safety_block' && kind === 'safety_block')) {
-      byKey.set(key, { target: key, kind, reason: item.reason });
+      byKey.set(key, {
+        target: key,
+        kind,
+        ...(item.rule ? { rule: item.rule } : {}),
+        reason: item.reason
+      });
     }
   }
   return [...byKey.values()];
@@ -137,6 +142,24 @@ function collectDoNotTouch(report) {
         reason: `${p.verdict}: ${p.evidence || 'Runtime memory safety block (slot clobber or pointer-stability violation).'}`
       });
     }
+  }
+
+  // Static inline `@mousetrap:order(...)` markers -> safety_block (ORDERING_CONTRACT_MARKER)
+  const orderMarkers = Array.isArray(report?.orderingMarkers) ? report.orderingMarkers : [];
+  for (const om of orderMarkers) {
+    const loc = `${om.basename || om.file}:L${om.line}`;
+    const detailParts = [`kind=${om.kind}`];
+    if (om.before || om.after) detailParts.push(`${om.before || '?'} -> ${om.after || '?'}`);
+    if (om.stage) detailParts.push(`stage=${om.stage}`);
+    if (om.a || om.b) detailParts.push(`${om.a || '?'} <-> ${om.b || '?'}`);
+    if (om.mechanism) detailParts.push(`mechanism=${om.mechanism}`);
+    if (om.note) detailParts.push(om.note);
+    raw.push({
+      target: `${loc} (${om.kind})`,
+      kind: 'safety_block',
+      rule: 'ORDERING_CONTRACT_MARKER',
+      reason: `Inline @mousetrap:order contract [${detailParts.join(', ')}] — preserve ordering invariant when refactoring.`
+    });
   }
 
   const doNotTouch = dedupDoNotTouch(raw);
@@ -639,17 +662,23 @@ export function buildAgentPlan(report) {
     };
   }
 
-  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED') {
+  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED' || report?.systemHarmony?.status === 'ORDERING_CONTRACT_VIOLATED') {
     const sysViolations = report.systemHarmony.contractViolations || [];
+    const isOrdering = report.systemHarmony.status === 'ORDERING_CONTRACT_VIOLATED';
     return {
       ...baseFields,
       status: 'CONTRACT_FAILED',
-      stopReason: `Declared system SLO contract violated (${sysViolations.map(v => v.code).join(', ')}): ${sysViolations.map(v => v.detail).join(' | ')}`,
+      stopReason: `Declared system ${isOrdering ? 'ordering' : 'SLO'} contract violated (${sysViolations.map(v => v.code).join(', ')}): ${sysViolations.map(v => v.detail).join(' | ')}`,
       primaryTarget: null,
-      verificationSteps: [
-        'Adjust concurrency, queue capacity, or stage placement to satisfy the declared `sloContract` in your `mousetrap-system/1` profile, then re-run `mousetrap check`.',
-        'Or explicitly update `sloContract` if the target SLO has changed.'
-      ]
+      verificationSteps: isOrdering
+        ? [
+            'Enforce the declared ordering invariant with explicit synchronization (mutex, condition_variable, atomic acquire-release, SPSC ring, or reorder buffer) and re-run `mousetrap check`.',
+            'Or verify the `orderingContracts[]` specification in your `mousetrap-system/1` profile.'
+          ]
+        : [
+            'Adjust concurrency, queue capacity, or stage placement to satisfy the declared `sloContract` in your `mousetrap-system/1` profile, then re-run `mousetrap check`.',
+            'Or explicitly update `sloContract` if the target SLO has changed.'
+          ]
     };
   }
 
@@ -886,15 +915,17 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
         reg.startsWith('CONTRACT_WEAKENED:') ||
         reg.startsWith('SEMANTIC_DRIFT:') ||
         reg.startsWith('SYS_SLO_CONTRACT_VIOLATION:') ||
+        reg.startsWith('ORDERING_CONTRACT_VIOLATED:') ||
         reg.startsWith('SYS_DOMINATED_REGRESSION:')
           ? reg
           : `REGRESSION: ${reg}`
       );
     }
   }
-  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED') {
+  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED' || report?.systemHarmony?.status === 'ORDERING_CONTRACT_VIOLATED') {
     for (const v of (report.systemHarmony.contractViolations || [])) {
-      const msg = `SYS_SLO_CONTRACT_VIOLATION: ${v.detail}`;
+      const prefix = v.code === 'ORDERING_CONTRACT_VIOLATED' ? 'ORDERING_CONTRACT_VIOLATED' : 'SYS_SLO_CONTRACT_VIOLATION';
+      const msg = `${prefix}: ${v.detail}`;
       if (!reasons.includes(msg)) reasons.push(msg);
     }
   }

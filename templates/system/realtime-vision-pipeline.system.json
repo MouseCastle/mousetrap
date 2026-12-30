@@ -13,6 +13,22 @@
     "minHeadroomPct": 10,
     "dropPolicy": "drop-oldest"
   },
+  "orderingContracts": [
+    {
+      "id": "preproc_before_infer",
+      "kind": "happens_before",
+      "beforeStage": "preproc",
+      "afterStage": "infer",
+      "mechanism": "spsc_ring",
+      "fragileMarginUs": 200
+    },
+    {
+      "id": "control_monotonic_frame",
+      "kind": "monotonic_seq",
+      "stage": "control",
+      "mechanism": "reorder_buffer"
+    }
+  ],
   "stages": [
     {
       "id": "capture",
@@ -75,6 +91,7 @@
     { "stageId": "infer", "subRole": "queue_wait", "nameRegex": "infer_queue_wait" },
     { "stageId": "postproc", "subRole": "service", "nameRegex": "postproc|decode_boxes" },
     { "stageId": "control", "subRole": "service", "nameRegex": "control_step|publish_cmd" },
-    { "stageId": "viz_logger", "subRole": "noise_worker", "nameRegex": "viz_render|log_encode|telemetry_flush" }
+    { "stageId": "viz_logger", "subRole": "noise_worker", "nameRegex": "viz_render|log_encode|telemetry_flush" },
+    { "stageId": "pipeline_shutdown", "subRole": "lifecycle_teardown", "nameRegex": "pipeline_teardown|session_close|context_destroy" }
   ]
 }

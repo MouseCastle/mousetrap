@@ -24,6 +24,7 @@ function badgeClass(verdict) {
     case 'ACCEL_SRAM_WORKING_SET_SPILL':
     case 'ACCEL_RECOMPILE_STORM':
     case 'SLO_CONTRACT_VIOLATED':
+    case 'ORDERING_CONTRACT_VIOLATED':
     case 'CONTRACT_FAILED': return 'b-crit';
     case 'MEMORY_BW_BOUND':
     case 'PY_LAUNCH_OVERHEAD':
@@ -342,6 +343,12 @@ function renderSystemHarmonySection(sys) {
     `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${st.outputCritical ? 'yes' : 'no'}</td><td class="num">${esc(st.utilPct)}%</td><td class="num">${esc(st.headroomPct)}%</td><td class="num">${esc(st.p50Us ?? '-')}</td><td class="num">${esc(st.p99Us ?? '-')}</td><td class="num">${esc(st.queueSharePct ?? 0)}%</td><td class="num">${esc(st.lockSharePct ?? 0)}%</td><td class="num">${esc(st.ipcSharePct ?? 0)}%</td><td class="num">${esc(st.droppedItems ?? 0)}</td></tr>`
   ).join('\n');
   const violHtml = (sys.contractViolations || []).map(v => `<li><strong>[${esc(v.code)}]</strong> ${esc(v.detail)}</li>`).join('\n');
+  const orderRows = (ev.orderingSummary || []).map(o =>
+    `<tr><td class="mono">${esc(o.id)}</td><td>${esc(o.kind)}</td><td>${esc(o.mechanism)}</td><td><span class="badge ${o.status === 'violated' ? 'b-crit' : (o.status === 'fragile' ? 'b-high' : 'b-low')}">${esc(o.status)}</span></td><td class="num">${esc(o.minMarginUs ?? o.maxOverlapUs ?? o.violationCount ?? '-')}</td></tr>`
+  ).join('\n');
+  const nmHtml = (ev.teardownNearMisses || []).map(nm =>
+    `<li><code>${esc(nm.stageId)}</code> near <code>${esc(nm.teardownStageId)}</code>: nearMiss=${esc(nm.nearMissCount)}, overlap=${esc(nm.overlapCount)}, minGap=${esc(nm.minGapUs)} us</li>`
+  ).join('\n');
   const obsHtml = (sys.observations || []).map(o => `<li><strong>[${esc(o.code)}]</strong> ${esc(o.detail)}</li>`).join('\n');
   const dpHtml = (sys.decisionPoints || []).map(d => `<li>${esc(d)}</li>`).join('\n');
   const uncHtml = (sys.uncertainty || []).map(u => `<li>${esc(u)}</li>`).join('\n');
@@ -356,7 +363,9 @@ function renderSystemHarmonySection(sys) {
         <div class="kpi"><span class="kl">Observer Bias</span><span class="kv">${esc(ob.observerBiasRisk || 'low')}</span></div>
       </div>
       ${stageRows ? `<table><thead><tr><th>Stage</th><th>Kind</th><th>Critical</th><th class="num">Util</th><th class="num">Headroom</th><th class="num">p50</th><th class="num">p99</th><th class="num">Queue</th><th class="num">Lock</th><th class="num">IPC</th><th class="num">Drops</th></tr></thead><tbody>${stageRows}</tbody></table>` : ''}
-      ${violHtml ? `<div class="reg-box">Declared SLO Violations<ul>${violHtml}</ul></div>` : ''}
+      ${orderRows ? `<h3>Ordering Contracts</h3><table><thead><tr><th>Contract</th><th>Kind</th><th>Mechanism</th><th>Status</th><th class="num">Margin / Metric</th></tr></thead><tbody>${orderRows}</tbody></table>` : ''}
+      ${nmHtml ? `<div class="warn-box"><h3>Teardown Boundary Near-Misses (TEARDOWN_INFLIGHT_NEAR_MISS)</h3><ul>${nmHtml}</ul></div>` : ''}
+      ${violHtml ? `<div class="reg-box">Declared Contract Violations<ul>${violHtml}</ul></div>` : ''}
       ${obsHtml ? `<h3>Observations</h3><ul>${obsHtml}</ul>` : ''}
       ${dpHtml ? `<div class="warn-box"><h3>Decision Points</h3><ul>${dpHtml}</ul></div>` : ''}
       ${uncHtml ? `<div class="warn-box"><h3>Uncertainty</h3><ul>${uncHtml}</ul></div>` : ''}

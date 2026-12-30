@@ -281,9 +281,25 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
       observerBias: evaluateObserverBias({ collectionMethod, totalEvents: rawEvents.length, wallUs: 0, threadCount: 1 }),
       stages: [],
       crossLaneContention: [],
+      orderingEvaluations: [],
+      teardownNearMisses: [],
       uncertainty: [...warnings]
     };
   }
+
+  const extractSeqId = (args) => {
+    if (!args || typeof args !== 'object') return null;
+    const raw = args.seq_id ?? args.seqId ?? args.frame_id ?? args.frameId ?? args.request_id ?? args.requestId;
+    if (raw === undefined || raw === null || raw === '') return null;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : String(raw);
+  };
+
+  const isLifecycleTeardownArg = (args) => {
+    if (!args || typeof args !== 'object') return false;
+    const lc = typeof args.lifecycle === 'string' ? args.lifecycle.trim().toLowerCase() : '';
+    return lc === 'teardown' || lc === 'close' || lc === 'destroy';
+  };
 
   const stageBuckets = new Map();
   const ensureBucket = (stageId) => {
@@ -295,6 +311,7 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
         role: def?.role || stageId,
         kind: def?.kind || 'cpu',
         outputCritical: def ? def.outputCritical : true,
+        dependsOn: def?.dependsOn || [],
         channelOut: def?.channelOut || null,
         serviceIntervals: [],
         serviceCalls: [],
@@ -320,6 +337,8 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
   const uniqueThreads = new Set();
   const cpuActiveIntervals = [];
   const noiseIntervalsAll = [];
+  const teardownEvents = [];
+  const teardownByStageId = new Map();
   let minTs = Infinity;
   let maxEndTs = -Infinity;
   let matchedEvents = 0;
@@ -339,6 +358,25 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
         break;
       }
     }
+
+    const args = ev.args || {};
+    const seqId = extractSeqId(args);
+    const isArgTeardown = isLifecycleTeardownArg(args);
+
+    if (matchedRule?.subRole === 'lifecycle_teardown' || (!matchedRule && isArgTeardown)) {
+      matchedEvents += 1;
+      const tdStageId = matchedRule?.stageId || ev.name || 'lifecycle_teardown';
+      const tdEntry = { stageId: tdStageId, start: ev.start, end: ev.end, dur: ev.dur, name: ev.name };
+      teardownEvents.push(tdEntry);
+      let list = teardownByStageId.get(tdStageId);
+      if (!list) {
+        list = [];
+        teardownByStageId.set(tdStageId, list);
+      }
+      list.push([ev.start, ev.end]);
+      continue;
+    }
+
     if (!matchedRule) continue;
     matchedEvents += 1;
 
@@ -348,14 +386,17 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
       bucket.outputCritical = false;
       bucket.noiseIntervals.push([ev.start, ev.end]);
       bucket.serviceIntervals.push([ev.start, ev.end]);
-      bucket.serviceCalls.push({ start: ev.start, end: ev.end, dur: ev.dur });
+      bucket.serviceCalls.push({ start: ev.start, end: ev.end, dur: ev.dur, seqId });
       noiseIntervalsAll.push([ev.start, ev.end]);
       cpuActiveIntervals.push([ev.start, ev.end]);
     } else if (subRole === 'service') {
       bucket.serviceIntervals.push([ev.start, ev.end]);
-      bucket.serviceCalls.push({ start: ev.start, end: ev.end, dur: ev.dur });
+      bucket.serviceCalls.push({ start: ev.start, end: ev.end, dur: ev.dur, seqId });
       if (bucket.kind === 'cpu') cpuActiveIntervals.push([ev.start, ev.end]);
-      if (bucket.outputCritical === false) noiseIntervalsAll.push([ev.start, ev.end]);
+      if (bucket.outputCritical === false) {
+        bucket.noiseIntervals.push([ev.start, ev.end]);
+        noiseIntervalsAll.push([ev.start, ev.end]);
+      }
     } else if (subRole === 'queue_wait') {
       bucket.queueWaitIntervals.push([ev.start, ev.end]);
     } else if (subRole === 'lock_wait') {
@@ -367,7 +408,18 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
       bucket.ipcTransferIntervals.push([ev.start, ev.end]);
     }
 
-    const args = ev.args || {};
+    // Also record teardown boundary if a matched stage event carries args.lifecycle=teardown|close|destroy
+    if (isArgTeardown) {
+      const tdEntry = { stageId: bucket.id, start: ev.start, end: ev.end, dur: ev.dur, name: ev.name };
+      teardownEvents.push(tdEntry);
+      let list = teardownByStageId.get(bucket.id);
+      if (!list) {
+        list = [];
+        teardownByStageId.set(bucket.id, list);
+      }
+      list.push([ev.start, ev.end]);
+    }
+
     const dropped = toFiniteNum(args.dropped_items ?? args.droppedItems);
     if (dropped != null && dropped > 0) bucket.droppedItems += dropped;
     const qd = toFiniteNum(args.queue_depth ?? args.queueDepth);
@@ -393,6 +445,71 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
   const noiseMerged = mergeIntervals(noiseIntervalsAll);
   const peakConcurrentCpuThreads = computePeakConcurrency(cpuActiveIntervals);
 
+  // Per-non-critical-stage interference attribution
+  const nonCriticalSlowdownByStage = new Map();
+  const nonCriticalBuckets = [...stageBuckets.values()].filter(b => b.outputCritical === false);
+  const criticalBuckets = [...stageBuckets.values()].filter(b => b.outputCritical !== false);
+  for (const nb of nonCriticalBuckets) {
+    const nbMerged = mergeIntervals(nb.noiseIntervals.length > 0 ? nb.noiseIntervals : nb.serviceIntervals);
+    if (nbMerged.length === 0) {
+      nonCriticalSlowdownByStage.set(nb.id, null);
+      continue;
+    }
+    let worstRatio = null;
+    for (const cb of criticalBuckets) {
+      if (cb.serviceCalls.length === 0) continue;
+      const contended = [];
+      const quiet = [];
+      for (let i = 0; i < cb.serviceCalls.length; i++) {
+        const c = cb.serviceCalls[i];
+        if (overlapsAnyMerged(c.start, c.end, nbMerged)) contended.push(c.dur);
+        else if (!overlapsAnyMerged(c.start, c.end, noiseMerged)) quiet.push(c.dur);
+      }
+      if (contended.length >= 5 && quiet.length >= 5) {
+        const cMed = summarizeSamples(contended).p50Us;
+        const qMed = summarizeSamples(quiet).p50Us;
+        if (qMed != null && qMed > 0 && cMed != null) {
+          const ratio = +(cMed / qMed).toFixed(2);
+          if (worstRatio == null || ratio > worstRatio) worstRatio = ratio;
+        }
+      } else if (contended.length > 0) {
+        uncertainty.push(
+          `Per-stage contention attribution for non-critical "${nb.id}" vs "${cb.id}" had insufficient bucket samples (contended=${contended.length}, quiet=${quiet.length}; need >=5 each) — slowdownRatio abstained.`
+        );
+      }
+    }
+    nonCriticalSlowdownByStage.set(nb.id, worstRatio);
+  }
+
+  // Real seqId-correlated E2E calculation across critical stages
+  const e2eBySeq = new Map();
+  for (const cb of criticalBuckets) {
+    for (let i = 0; i < cb.serviceCalls.length; i++) {
+      const c = cb.serviceCalls[i];
+      if (c.seqId == null) continue;
+      const key = String(c.seqId);
+      let entry = e2eBySeq.get(key);
+      if (!entry) {
+        entry = { minStart: c.start, maxEnd: c.end, stages: new Set([cb.id]) };
+        e2eBySeq.set(key, entry);
+      } else {
+        if (c.start < entry.minStart) entry.minStart = c.start;
+        if (c.end > entry.maxEnd) entry.maxEnd = c.end;
+        entry.stages.add(cb.id);
+      }
+    }
+  }
+  const minStagesForSeqE2e = criticalBuckets.length >= 2 ? 2 : 1;
+  const seqE2eSamples = [];
+  for (const entry of e2eBySeq.values()) {
+    if (entry.stages.size >= minStagesForSeqE2e && entry.maxEnd >= entry.minStart) {
+      seqE2eSamples.push(+(entry.maxEnd - entry.minStart).toFixed(2));
+    }
+  }
+  const e2eSummary = seqE2eSamples.length > 0
+    ? { ...summarizeSamples(seqE2eSamples), isProxySum: false, source: 'seqId' }
+    : summarizeSamples([]);
+
   const stages = [];
   const crossLaneContention = [];
   let maxSamplesCount = 0;
@@ -415,7 +532,7 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
     if (stats.count > maxSamplesCount) maxSamplesCount = stats.count;
 
     // Cross-lane contention for critical stages when non-critical / noise_worker intervals exist
-    let contentionSlowdownRatio = null;
+    let contentionSlowdownRatio = b.outputCritical === false ? (nonCriticalSlowdownByStage.get(b.id) ?? null) : null;
     if (b.outputCritical !== false && noiseMerged.length > 0 && b.serviceCalls.length > 0) {
       const contended = [];
       const quiet = [];
@@ -453,6 +570,7 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
       role: b.role,
       kind: b.kind,
       outputCritical: b.outputCritical,
+      dependsOn: b.dependsOn,
       channelOut: b.channelOut,
       serviceUs: serviceBusyUs,
       queueWaitUs,
@@ -475,9 +593,219 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
     });
   }
 
-  const throughputOpsPerSec = (wallUs > 0 && maxSamplesCount > 0)
-    ? +((maxSamplesCount / (wallUs / 1e6))).toFixed(2)
+  // Throughput based on critical sink stage(s) so high-frequency non-critical workers never inflate pipeline throughput
+  const criticalStages = stages.filter(s => s.outputCritical !== false);
+  const referencedByCritical = new Set();
+  for (const s of criticalStages) {
+    for (const dep of (s.dependsOn || [])) referencedByCritical.add(dep);
+  }
+  const criticalSinks = criticalStages.filter(s => !referencedByCritical.has(s.id) && s.count > 0);
+  const criticalWithSamples = criticalStages.filter(s => s.count > 0);
+  const throughputSampleCount = criticalSinks.length > 0
+    ? Math.min(...criticalSinks.map(s => s.count))
+    : (criticalWithSamples.length > 0
+        ? Math.min(...criticalWithSamples.map(s => s.count))
+        : maxSamplesCount);
+
+  const throughputOpsPerSec = (wallUs > 0 && throughputSampleCount > 0)
+    ? +((throughputSampleCount / (wallUs / 1e6))).toFixed(2)
     : null;
+
+  // Evaluate declared orderingContracts[]
+  const orderingEvaluations = [];
+  const getIntervalsForStage = (sid) => {
+    const out = [];
+    const b = stageBuckets.get(sid);
+    if (b) {
+      for (const iv of b.serviceIntervals) out.push(iv);
+    }
+    const td = teardownByStageId.get(sid);
+    if (td) {
+      for (const iv of td) out.push(iv);
+    }
+    return out;
+  };
+
+  for (const c of (profile?.orderingContracts || [])) {
+    if (c.kind === 'happens_before') {
+      const beforeBucket = stageBuckets.get(c.beforeStage);
+      const afterBucket = stageBuckets.get(c.afterStage);
+      const beforeBySeq = new Map();
+      for (const call of (beforeBucket?.serviceCalls || [])) {
+        if (call.seqId == null) continue;
+        const k = String(call.seqId);
+        const prev = beforeBySeq.get(k);
+        if (!prev || call.end > prev.end) beforeBySeq.set(k, call);
+      }
+      const afterBySeq = new Map();
+      for (const call of (afterBucket?.serviceCalls || [])) {
+        if (call.seqId == null) continue;
+        const k = String(call.seqId);
+        const prev = afterBySeq.get(k);
+        if (!prev || call.start < prev.start) afterBySeq.set(k, call);
+      }
+      let matchedPairs = 0;
+      let violationCount = 0;
+      let worstInversionUs = 0;
+      let minMarginUs = Infinity;
+      const sampleViolationSeqIds = [];
+      for (const [k, bCall] of beforeBySeq.entries()) {
+        const aCall = afterBySeq.get(k);
+        if (!aCall) continue;
+        matchedPairs += 1;
+        const margin = +(aCall.start - bCall.end).toFixed(2);
+        if (margin < minMarginUs) minMarginUs = margin;
+        if (margin < 0) {
+          violationCount += 1;
+          const inv = +(-margin).toFixed(2);
+          if (inv > worstInversionUs) worstInversionUs = inv;
+          if (sampleViolationSeqIds.length < 5) sampleViolationSeqIds.push(bCall.seqId);
+        }
+      }
+      if (matchedPairs === 0) {
+        uncertainty.push(
+          `Ordering contract "${c.id}" (${c.beforeStage} -> ${c.afterStage}) matched 0 common seqId pairs — unverified.`
+        );
+        orderingEvaluations.push({
+          ...c,
+          status: 'unverified',
+          matchedPairs: 0,
+          violationCount: 0,
+          worstInversionUs: null,
+          minMarginUs: null,
+          sampleViolationSeqIds: []
+        });
+      } else {
+        const status = violationCount > 0
+          ? 'violated'
+          : (minMarginUs < c.fragileMarginUs && c.mechanism === 'none' ? 'fragile' : 'ok');
+        orderingEvaluations.push({
+          ...c,
+          status,
+          matchedPairs,
+          violationCount,
+          worstInversionUs: violationCount > 0 ? worstInversionUs : 0,
+          minMarginUs: Number.isFinite(minMarginUs) ? minMarginUs : null,
+          sampleViolationSeqIds
+        });
+      }
+    } else if (c.kind === 'monotonic_seq') {
+      const b = stageBuckets.get(c.stage);
+      const numericCalls = (b?.serviceCalls || [])
+        .filter(call => typeof call.seqId === 'number' && Number.isFinite(call.seqId))
+        .sort((a, bCall) => (a.end - bCall.end) || (a.start - bCall.start));
+      if (numericCalls.length < 2) {
+        uncertainty.push(
+          `Ordering contract "${c.id}" (monotonic_seq on "${c.stage}") observed ${numericCalls.length} numeric seqId call(s) (< 2 required) — unverified.`
+        );
+        orderingEvaluations.push({
+          ...c,
+          status: 'unverified',
+          checkedCount: numericCalls.length,
+          violationCount: 0,
+          sampleInversions: []
+        });
+      } else {
+        let violationCount = 0;
+        const sampleInversions = [];
+        for (let i = 1; i < numericCalls.length; i++) {
+          if (numericCalls[i].seqId < numericCalls[i - 1].seqId) {
+            violationCount += 1;
+            if (sampleInversions.length < 5) {
+              sampleInversions.push({
+                prevSeqId: numericCalls[i - 1].seqId,
+                currSeqId: numericCalls[i].seqId,
+                endUs: numericCalls[i].end
+              });
+            }
+          }
+        }
+        orderingEvaluations.push({
+          ...c,
+          status: violationCount > 0 ? 'violated' : 'ok',
+          checkedCount: numericCalls.length,
+          violationCount,
+          sampleInversions
+        });
+      }
+    } else if (c.kind === 'mutual_exclusion') {
+      const ivsA = getIntervalsForStage(c.stageA);
+      const ivsB = getIntervalsForStage(c.stageB);
+      let overlapCount = 0;
+      let maxOverlapUs = 0;
+      for (let i = 0; i < ivsA.length; i++) {
+        const [aStart, aEnd] = ivsA[i];
+        for (let j = 0; j < ivsB.length; j++) {
+          const [bStart, bEnd] = ivsB[j];
+          const ov = Math.min(aEnd, bEnd) - Math.max(aStart, bStart);
+          if (ov > 0) {
+            overlapCount += 1;
+            const ovFixed = +ov.toFixed(2);
+            if (ovFixed > maxOverlapUs) maxOverlapUs = ovFixed;
+          }
+        }
+      }
+      orderingEvaluations.push({
+        ...c,
+        status: overlapCount > 0 ? 'violated' : 'ok',
+        intervalsACount: ivsA.length,
+        intervalsBCount: ivsB.length,
+        overlapCount,
+        maxOverlapUs: overlapCount > 0 ? maxOverlapUs : 0
+      });
+    }
+  }
+
+  // Lifecycle / Teardown boundary In-Flight Near-Miss detection (default window = 500 us)
+  const NEAR_MISS_WINDOW_US = 500;
+  const teardownNearMisses = [];
+  if (teardownEvents.length > 0) {
+    const agg = new Map();
+    for (const td of teardownEvents) {
+      for (const b of stageBuckets.values()) {
+        if (b.id === td.stageId || b.serviceCalls.length === 0) continue;
+        for (const call of b.serviceCalls) {
+          const ov = Math.min(call.end, td.end) - Math.max(call.start, td.start);
+          let gapUs = null;
+          let overlapped = false;
+          if (ov > 0) {
+            overlapped = true;
+            gapUs = +(-ov).toFixed(2);
+          } else {
+            const dist = call.end <= td.start ? (td.start - call.end) : (call.start - td.end);
+            if (dist <= NEAR_MISS_WINDOW_US) {
+              gapUs = +dist.toFixed(2);
+            }
+          }
+          if (gapUs === null) continue;
+          const key = `${td.stageId}::${b.id}`;
+          let rec = agg.get(key);
+          if (!rec) {
+            rec = {
+              teardownStageId: td.stageId,
+              stageId: b.id,
+              nearMissCount: 0,
+              overlapCount: 0,
+              minGapUs: Infinity,
+              maxOverlapUs: 0,
+              nearMissWindowUs: NEAR_MISS_WINDOW_US
+            };
+            agg.set(key, rec);
+          }
+          rec.nearMissCount += 1;
+          if (overlapped) {
+            rec.overlapCount += 1;
+            const ovPos = +(-gapUs).toFixed(2);
+            if (ovPos > rec.maxOverlapUs) rec.maxOverlapUs = ovPos;
+          }
+          if (gapUs < rec.minGapUs) rec.minGapUs = gapUs;
+        }
+      }
+    }
+    for (const rec of agg.values()) {
+      teardownNearMisses.push(rec);
+    }
+  }
 
   return {
     ok: matchedEvents > 0 && wallUs > 0,
@@ -492,11 +820,13 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
     },
     wallUs,
     throughputOpsPerSec,
-    e2eSummary: summarizeSamples([]),
+    e2eSummary,
     peakConcurrentCpuThreads,
     observerBias,
     stages,
     crossLaneContention,
+    orderingEvaluations,
+    teardownNearMisses,
     uncertainty
   };
 }
@@ -619,7 +949,10 @@ export function parseSystemMetricsJson(rawJson, profileInput = null) {
     });
   }
 
-  const e2eSummary = summarizeSamples(Array.isArray(rawJson.e2eSamplesUs) ? rawJson.e2eSamplesUs : []);
+  const rawE2e = Array.isArray(rawJson.e2eSamplesUs) ? rawJson.e2eSamplesUs : [];
+  const e2eSummary = rawE2e.length > 0
+    ? { ...summarizeSamples(rawE2e), isProxySum: false, source: 'direct' }
+    : summarizeSamples([]);
   const observerBias = evaluateObserverBias({
     collectionMethod: rawJson.collectionMethod || 'unknown',
     totalEvents: Math.max(totalSampleEvents, stages.length),
@@ -646,6 +979,8 @@ export function parseSystemMetricsJson(rawJson, profileInput = null) {
     observerBias,
     stages,
     crossLaneContention: [],
+    orderingEvaluations: [],
+    teardownNearMisses: [],
     uncertainty
   };
 }

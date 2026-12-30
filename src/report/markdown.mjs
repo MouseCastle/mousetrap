@@ -839,8 +839,36 @@ export function formatSystemHarmonyMarkdown(sys, title = null) {
     out.push('');
   }
   if ((sys.contractViolations || []).length > 0) {
-    out.push('### Declared SLO Contract Violations');
+    out.push('### Declared Contract Violations');
     for (const v of sys.contractViolations) out.push(`- **[${v.code}]** ${v.detail}`);
+    out.push('');
+  }
+  const orderingSummary = Array.isArray(ev.orderingSummary) ? ev.orderingSummary : [];
+  if (orderingSummary.length > 0) {
+    out.push('### Ordering Contracts');
+    out.push('| Contract | Kind | Mechanism | Status | Detail |');
+    out.push('|---|---|---|---|---|');
+    for (const o of orderingSummary) {
+      let detail = '-';
+      if (o.kind === 'happens_before') {
+        detail = `${o.beforeStage} -> ${o.afterStage} (pairs=${o.matchedPairs}, violations=${o.violationCount}, minMargin=${o.minMarginUs ?? '-'} us)`;
+      } else if (o.kind === 'monotonic_seq') {
+        detail = `stage=${o.stage} (checked=${o.checkedCount}, violations=${o.violationCount})`;
+      } else if (o.kind === 'mutual_exclusion') {
+        detail = `${o.stageA} <-> ${o.stageB} (overlaps=${o.overlapCount}, maxOverlap=${o.maxOverlapUs ?? 0} us)`;
+      }
+      out.push(`| \`${o.id}\` | \`${o.kind}\` | \`${o.mechanism}\` | \`${o.status}\` | ${detail} |`);
+    }
+    out.push('');
+  }
+  const teardownNearMisses = Array.isArray(ev.teardownNearMisses) ? ev.teardownNearMisses : [];
+  if (teardownNearMisses.length > 0) {
+    out.push('### Teardown Boundary Near-Misses (`TEARDOWN_INFLIGHT_NEAR_MISS`)');
+    for (const nm of teardownNearMisses) {
+      out.push(
+        `- \`${nm.stageId}\` near \`${nm.teardownStageId}\`: nearMissCount=${nm.nearMissCount}, overlapCount=${nm.overlapCount}, minGap=${nm.minGapUs} us (window +/-${nm.nearMissWindowUs} us)`
+      );
+    }
     out.push('');
   }
   if ((sys.observations || []).length > 0) {

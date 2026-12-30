@@ -66,6 +66,8 @@ import {
   VALID_TRANSPORTS,
   VALID_DROP_POLICIES,
   VALID_SUB_ROLES,
+  VALID_ORDERING_KINDS,
+  VALID_ORDERING_MECHANISMS,
   validateSystemProfile,
   loadSystemProfile
 } from './system/profile.mjs';
@@ -76,6 +78,11 @@ import {
   analyzeSystemTraceFile,
   analyzeSystemMetricsFile
 } from './system/harmony-trace.mjs';
+import {
+  isOrderMarkerScannableFile,
+  scanOrderingMarkersInText,
+  scanOrderingMarkersInFile
+} from './system/order-markers.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -205,11 +212,16 @@ export {
   VALID_TRANSPORTS,
   VALID_DROP_POLICIES,
   VALID_SUB_ROLES,
+  VALID_ORDERING_KINDS,
+  VALID_ORDERING_MECHANISMS,
   validateSystemProfile,
   loadSystemProfile,
   SYSTEM_METRICS_SCHEMA_VERSION,
   parseSystemChromeTrace,
   parseSystemMetricsJson,
   analyzeSystemTraceFile,
-  analyzeSystemMetricsFile
+  analyzeSystemMetricsFile,
+  isOrderMarkerScannableFile,
+  scanOrderingMarkersInText,
+  scanOrderingMarkersInFile
 };

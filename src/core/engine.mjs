@@ -40,7 +40,8 @@ import {
   parseAccelIrFile,
   loadSystemProfile,
   analyzeSystemTraceFile,
-  analyzeSystemMetricsFile
+  analyzeSystemMetricsFile,
+  scanOrderingMarkersInFile
 } from '../adapters/index.mjs';
 import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
 import { diagnoseAccelerator, diffAccelReports } from '../analyzer/accel-verdict.mjs';
@@ -385,6 +386,12 @@ export function runAnalysis({
     }
     if (computedSystemHarmony && !report.systemHarmony) {
       report.systemHarmony = computedSystemHarmony;
+    }
+    if (!sourceIsDir && !isStandaloneAccel && !isStandaloneSystemHarmony && !report.orderingMarkers) {
+      const scannedMarkers = scanOrderingMarkersInFile(absSource);
+      if (scannedMarkers.length > 0) {
+        report.orderingMarkers = scannedMarkers;
+      }
     }
     if (hwCalibration && !report.hwCalibration) {
       report.hwCalibration = hwCalibration;
@@ -1408,6 +1415,11 @@ function attachSystemHarmonyDiff(diff, baseIr, headIr) {
   if (!diff || !baseIr?.systemHarmony || !headIr?.systemHarmony) return diff;
   const systemHarmonyDiff = diffSystemHarmony(baseIr.systemHarmony, headIr.systemHarmony);
   diff.systemHarmonyDiff = systemHarmonyDiff;
+  if (systemHarmonyDiff.contractWeakened) {
+    diff.contractWeakened = true;
+    const prev = Array.isArray(diff.contractWeakeningReasons) ? diff.contractWeakeningReasons : [];
+    diff.contractWeakeningReasons = [...prev, ...(systemHarmonyDiff.contractWeakeningReasons || [])];
+  }
   for (const r of systemHarmonyDiff.regressions) diff.regressions.push(r);
   for (const g of systemHarmonyDiff.tradeoffLedger?.gains || []) diff.improvements.push(g);
   return diff;
