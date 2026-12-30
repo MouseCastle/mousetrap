@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "mousetrap-accel/1",
+  "name": "generic-transformer-gpu",
+  "description": "Generic GPU transformer starter profile mapping matrix GEMM, SFU Softmax/Norm/Act, HBM/SMEM DMA, host fallback, graph capture, and sync barriers.",
+  "target": {
+    "kind": "gpu",
+    "name": "Generic Transformer GPU",
+    "sramBytes": 262144,
+    "dramBandwidthGBs": 900,
+    "peakMatrixFlops": 3e14,
+    "peakSfuFlops": 2e13,
+    "tileAlignDims": [16, 16],
+    "dmaAlignBytes": 128,
+    "ptrAlignBytes": 128
+  },
+  "traceMapping": {
+    "matrix_compute": {
+      "nameRegex": "gemm|matmul|bmm|conv2d|linear|mm_|wmma|mma"
+    },
+    "special_fn": {
+      "nameRegex": "softmax|layernorm|rms_?norm|gelu|silu|swish|rope|rotary|dequant|exp|rsqrt"
+    },
+    "dma_dram_sram": {
+      "nameRegex": "dram_to_sram|sram_to_dram|hbm_spill|smem_spill|memcpy_d2d|device_copy|dram_rw"
+    },
+    "dma_h2d": {
+      "nameRegex": "memcpy_h2d|htod|host_to_device"
+    },
+    "dma_d2h": {
+      "nameRegex": "memcpy_d2h|dtoh|device_to_host"
+    },
+    "host_fallback": {
+      "nameRegex": "cpu_fallback|host_op|fallback_"
+    },
+    "compile_or_capture": {
+      "nameRegex": "graph_capture|graph_compile|jit_compile|kernel_compile|recompile"
+    },
+    "sync_wait": {
+      "nameRegex": "stream_sync|device_sync|barrier_wait|host_wait"
+    }
+  },
+  "fieldMapping": {
+    "bytesArgKey": "bytes",
+    "workingSetBytesArgKey": "working_set_bytes",
+    "memSpaceArgKey": "mem_space",
+    "spillArgKey": "spill"
+  }
+}

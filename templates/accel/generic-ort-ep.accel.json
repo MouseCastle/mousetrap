@@ -1,0 +1,48 @@
+{
+  "schemaVersion": "mousetrap-accel/1",
+  "name": "generic-ort-ep",
+  "description": "ONNX Runtime Execution Provider profiling JSON starter profile using args.provider and args.op_name (reusable across CoreML EP, CUDA EP, and CPU EP).",
+  "target": {
+    "kind": "custom",
+    "name": "ONNX Runtime Execution Provider",
+    "dmaAlignBytes": 64,
+    "ptrAlignBytes": 64
+  },
+  "traceMapping": {
+    "matrix_compute": {
+      "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
+      "opNameRegex": "^(?:MatMul|Gemm|Conv|QLinearMatMul|QLinearConv|MatMulInteger|FusedMatMul|Attention|MultiHeadAttention)$"
+    },
+    "special_fn": {
+      "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
+      "opNameRegex": "^(?:Softmax|LayerNormalization|SimplifiedLayerNormalization|SkipLayerNormalization|Gelu|FastGelu|BiasGelu|Silu|Sigmoid|Tanh|RotaryEmbedding|DequantizeLinear|QuantizeLinear)$"
+    },
+    "dma_dram_sram": {
+      "nameRegex": "Transpose|Reshape_copy|dram_sram|MemcpyD2D"
+    },
+    "dma_h2d": {
+      "opNameRegex": "^MemcpyFromHost$"
+    },
+    "dma_d2h": {
+      "opNameRegex": "^MemcpyToHost$"
+    },
+    "host_fallback": {
+      "providerRegex": "^CPUExecutionProvider$",
+      "opNameRegex": "^(?!MemcpyFromHost$|MemcpyToHost$).+"
+    },
+    "compile_or_capture": {
+      "nameRegex": "session_initialization|model_loading|graph_optimization|compile|CoreML.*Compile|ep_compile"
+    },
+    "sync_wait": {
+      "nameRegex": "fence_before|fence_after|sync|wait_for"
+    }
+  },
+  "fieldMapping": {
+    "providerArgKey": "provider",
+    "opNameArgKey": "op_name",
+    "bytesArgKey": "activation_size",
+    "workingSetBytesArgKey": "working_set_bytes",
+    "memSpaceArgKey": "mem_space",
+    "spillArgKey": "spill"
+  }
+}
