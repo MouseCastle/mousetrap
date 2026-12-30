@@ -1,0 +1,80 @@
+{
+  "schemaVersion": "mousetrap-system/1",
+  "name": "realtime-vision-pipeline",
+  "description": "Multi-stage real-time vision pipeline (Capture -> Preproc -> SHM -> Infer -> Postproc -> Control) with an optional non-critical visualization/logging stage and explicit real-time SLO contract.",
+  "host": {
+    "physicalCores": 8,
+    "dramBandwidthGBs": 64,
+    "pcieBandwidthGBs": 16,
+    "unifiedMemory": false
+  },
+  "sloContract": {
+    "maxP99Us": 33333,
+    "minHeadroomPct": 10,
+    "dropPolicy": "drop-oldest"
+  },
+  "stages": [
+    {
+      "id": "capture",
+      "role": "Sensor Capture",
+      "kind": "io",
+      "process": "sensor_proc",
+      "outputCritical": true,
+      "dependsOn": [],
+      "channelOut": { "transport": "in-proc-queue", "zeroCopy": true, "queueCapacity": 4 }
+    },
+    {
+      "id": "preproc",
+      "role": "Image Preprocess",
+      "kind": "cpu",
+      "process": "sensor_proc",
+      "outputCritical": true,
+      "dependsOn": ["capture"],
+      "channelOut": { "transport": "shm", "zeroCopy": true, "queueCapacity": 4 }
+    },
+    {
+      "id": "infer",
+      "role": "Device Inference",
+      "kind": "gpu",
+      "process": "infer_proc",
+      "outputCritical": true,
+      "dependsOn": ["preproc"],
+      "channelOut": { "transport": "shm", "zeroCopy": true, "queueCapacity": 4 }
+    },
+    {
+      "id": "postproc",
+      "role": "Postprocess",
+      "kind": "cpu",
+      "process": "infer_proc",
+      "outputCritical": true,
+      "dependsOn": ["infer"],
+      "channelOut": { "transport": "in-proc-queue", "zeroCopy": true, "queueCapacity": 8 }
+    },
+    {
+      "id": "control",
+      "role": "Actuator Control",
+      "kind": "cpu",
+      "process": "control_proc",
+      "outputCritical": true,
+      "dependsOn": ["postproc"]
+    },
+    {
+      "id": "viz_logger",
+      "role": "Telemetry & Visualization",
+      "kind": "cpu",
+      "process": "aux_proc",
+      "outputCritical": false,
+      "dependsOn": ["postproc"]
+    }
+  ],
+  "traceMapping": [
+    { "stageId": "capture", "subRole": "service", "nameRegex": "capture_frame|sensor_read" },
+    { "stageId": "preproc", "subRole": "service", "nameRegex": "preproc|resize_norm" },
+    { "stageId": "preproc", "subRole": "ipc_transfer", "nameRegex": "shm_write|shm_publish" },
+    { "stageId": "infer", "subRole": "service", "nameRegex": "infer_exec|device_forward" },
+    { "stageId": "infer", "subRole": "queue_wait", "nameRegex": "infer_queue_wait" },
+    { "stageId": "postproc", "subRole": "service", "nameRegex": "postproc|decode_boxes" },
+    { "stageId": "control", "subRole": "service", "nameRegex": "control_step|publish_cmd" },
+    { "stageId": "viz_logger", "subRole": "noise_worker", "nameRegex": "viz_render|log_encode|telemetry_flush" }
+  ]
+}

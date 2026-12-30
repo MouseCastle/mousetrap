@@ -23,6 +23,7 @@ function badgeClass(verdict) {
     case 'BLOCK_LOOP_SLOT_CLOBBER':
     case 'ACCEL_SRAM_WORKING_SET_SPILL':
     case 'ACCEL_RECOMPILE_STORM':
+    case 'SLO_CONTRACT_VIOLATED':
     case 'CONTRACT_FAILED': return 'b-crit';
     case 'MEMORY_BW_BOUND':
     case 'PY_LAUNCH_OVERHEAD':
@@ -45,6 +46,7 @@ function badgeClass(verdict) {
     case 'GPU_VERIFY_OVERLAP':
     case 'NCU_VERIFY_COALESCING':
     case 'ACCEL_VERIFY_OVERLAP':
+    case 'DECISION_REQUIRED':
     case 'VERIFY_CAUSE':
     case 'VERIFY_SCHEMA':
     case 'NO_USABLE_EVIDENCE':
@@ -330,22 +332,56 @@ function renderAccelSection(accel) {
     </section>`;
 }
 
+function renderSystemHarmonySection(sys) {
+  if (!sys || typeof sys !== 'object') return '';
+  const ev = sys.evidence || {};
+  const e2e = ev.e2eSummary || {};
+  const ch = ev.contentionAndHeadroom || {};
+  const ob = ev.observerBias || {};
+  const stageRows = (ev.stageBreakdown || []).map(st =>
+    `<tr><td class="mono">${esc(st.id)}</td><td>${esc(st.kind)}</td><td>${st.outputCritical ? 'yes' : 'no'}</td><td class="num">${esc(st.utilPct)}%</td><td class="num">${esc(st.headroomPct)}%</td><td class="num">${esc(st.p50Us ?? '-')}</td><td class="num">${esc(st.p99Us ?? '-')}</td><td class="num">${esc(st.queueSharePct ?? 0)}%</td><td class="num">${esc(st.lockSharePct ?? 0)}%</td><td class="num">${esc(st.ipcSharePct ?? 0)}%</td><td class="num">${esc(st.droppedItems ?? 0)}</td></tr>`
+  ).join('\n');
+  const violHtml = (sys.contractViolations || []).map(v => `<li><strong>[${esc(v.code)}]</strong> ${esc(v.detail)}</li>`).join('\n');
+  const obsHtml = (sys.observations || []).map(o => `<li><strong>[${esc(o.code)}]</strong> ${esc(o.detail)}</li>`).join('\n');
+  const dpHtml = (sys.decisionPoints || []).map(d => `<li>${esc(d)}</li>`).join('\n');
+  const uncHtml = (sys.uncertainty || []).map(u => `<li>${esc(u)}</li>`).join('\n');
+  return `
+    <section class="card">
+      <h2>System Harmony Evidence · <span class="badge ${badgeClass(sys.status)}">${esc(sys.status)}</span></h2>
+      <div class="kpis">
+        <div class="kpi"><span class="kl">Wall</span><span class="kv">${esc(sys.wallUs ?? 0)} us</span></div>
+        ${sys.throughputOpsPerSec != null ? `<div class="kpi"><span class="kl">Throughput</span><span class="kv">${esc(sys.throughputOpsPerSec)} ops/s</span></div>` : ''}
+        <div class="kpi"><span class="kl">E2E p50 / p99</span><span class="kv">${esc(e2e.p50Us ?? '-')} / ${esc(e2e.p99Us ?? '-')} us</span></div>
+        <div class="kpi"><span class="kl">Peak CPU Threads</span><span class="kv">${esc(ch.peakConcurrentCpuThreads ?? 0)}${ch.physicalCores != null ? ` / ${esc(ch.physicalCores)}` : ''}</span></div>
+        <div class="kpi"><span class="kl">Observer Bias</span><span class="kv">${esc(ob.observerBiasRisk || 'low')}</span></div>
+      </div>
+      ${stageRows ? `<table><thead><tr><th>Stage</th><th>Kind</th><th>Critical</th><th class="num">Util</th><th class="num">Headroom</th><th class="num">p50</th><th class="num">p99</th><th class="num">Queue</th><th class="num">Lock</th><th class="num">IPC</th><th class="num">Drops</th></tr></thead><tbody>${stageRows}</tbody></table>` : ''}
+      ${violHtml ? `<div class="reg-box">Declared SLO Violations<ul>${violHtml}</ul></div>` : ''}
+      ${obsHtml ? `<h3>Observations</h3><ul>${obsHtml}</ul>` : ''}
+      ${dpHtml ? `<div class="warn-box"><h3>Decision Points</h3><ul>${dpHtml}</ul></div>` : ''}
+      ${uncHtml ? `<div class="warn-box"><h3>Uncertainty</h3><ul>${uncHtml}</ul></div>` : ''}
+    </section>`;
+}
+
 export function renderExportHtml(report) {
   const title = `MouseTrap Report · ${report.sourceFile}`;
   let bodyContent = '';
-  if (report.mode === 'accel') bodyContent = renderAccelSection(report.accelAnalysis);
-  else if (report.mode === 'python') bodyContent = renderPythonSection(report) + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
-  else if (report.mode === 'ncu') bodyContent = renderNcuSection(report);
-  else if (report.mode === 'nsys') bodyContent = renderNsysSection(report);
+  const sysHtml = report.systemHarmony ? renderSystemHarmonySection(report.systemHarmony) : '';
+  if (report.mode === 'system-harmony') bodyContent = sysHtml;
+  else if (report.mode === 'accel') bodyContent = renderAccelSection(report.accelAnalysis) + sysHtml;
+  else if (report.mode === 'python') bodyContent = renderPythonSection(report) + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '') + sysHtml;
+  else if (report.mode === 'ncu') bodyContent = renderNcuSection(report) + sysHtml;
+  else if (report.mode === 'nsys') bodyContent = renderNsysSection(report) + sysHtml;
   else if (report.mode === 'cuda') {
     bodyContent = renderCudaSection(report)
       + (report.ncu ? renderNcuSection(report.ncu) : '')
       + (report.nsys ? renderNsysSection(report.nsys) : '')
-      + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
+      + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '')
+      + sysHtml;
   } else if (report.mode === 'static' || report.mode === 'project-static' || report.mode === 'binary-unprobed') {
-    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
+    bodyContent = `<section class="card"><h2>${report.mode === 'binary-unprobed' ? 'Zero-Probe Binary Analysis' : (report.mode === 'project-static' ? 'Multi-File Project Static Analysis' : 'Static Compiler Analysis')}</h2><pre>${esc(JSON.stringify({ hostFindings: report.hostFindings || [], lineagePaths: report.lineagePaths || [], affineStrideFindings: report.affineStrideFindings || [], functions: report.functions || [], structs: report.structs || [], perfHotspots: report.perfHotspots || [] }, null, 2))}</pre></section>` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '') + sysHtml;
   } else {
-    bodyContent = `${renderDiffSection(report.diff)}\n${(report.runs || []).map(renderRunSection).join('\n')}` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '');
+    bodyContent = `${renderDiffSection(report.diff)}\n${(report.runs || []).map(renderRunSection).join('\n')}` + (report.accelAnalysis ? renderAccelSection(report.accelAnalysis) : '') + sysHtml;
   }
   if (report.agentPlan) {
     bodyContent += `\n${renderAgentPlanSection(report.agentPlan)}`;

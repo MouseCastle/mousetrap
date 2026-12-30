@@ -1,0 +1,66 @@
+{
+  "schemaVersion": "mousetrap-system/1",
+  "name": "multiprocess-ipc-serving",
+  "description": "Multi-process serving pipeline (Ingress -> IPC -> Batcher -> Device Infer -> Reply) without a hardcoded SLO contract for objective-agnostic tradeoff observation.",
+  "host": {
+    "physicalCores": 8,
+    "dramBandwidthGBs": 64,
+    "pcieBandwidthGBs": 32,
+    "unifiedMemory": false
+  },
+  "stages": [
+    {
+      "id": "ingress",
+      "role": "Request Ingress",
+      "kind": "io",
+      "process": "frontend",
+      "outputCritical": true,
+      "dependsOn": [],
+      "channelOut": { "transport": "socket", "zeroCopy": false, "queueCapacity": 64 }
+    },
+    {
+      "id": "ipc_bridge",
+      "role": "IPC Transport",
+      "kind": "ipc",
+      "process": "frontend",
+      "outputCritical": true,
+      "dependsOn": ["ingress"],
+      "channelOut": { "transport": "socket", "zeroCopy": false, "queueCapacity": 64 }
+    },
+    {
+      "id": "batcher",
+      "role": "Dynamic Batcher",
+      "kind": "cpu",
+      "process": "worker",
+      "outputCritical": true,
+      "dependsOn": ["ipc_bridge"],
+      "channelOut": { "transport": "in-proc-queue", "zeroCopy": true, "queueCapacity": 32 }
+    },
+    {
+      "id": "device_infer",
+      "role": "Accelerator Execution",
+      "kind": "gpu",
+      "process": "worker",
+      "outputCritical": true,
+      "dependsOn": ["batcher"],
+      "channelOut": { "transport": "socket", "zeroCopy": false, "queueCapacity": 64 }
+    },
+    {
+      "id": "reply",
+      "role": "Response Egress",
+      "kind": "io",
+      "process": "frontend",
+      "outputCritical": true,
+      "dependsOn": ["device_infer"]
+    }
+  ],
+  "traceMapping": [
+    { "stageId": "ingress", "subRole": "service", "nameRegex": "ingress_recv|http_parse" },
+    { "stageId": "ipc_bridge", "subRole": "ipc_serialize", "nameRegex": "ipc_serialize|marshal_req" },
+    { "stageId": "ipc_bridge", "subRole": "ipc_transfer", "nameRegex": "ipc_send|socket_write|ipc_recv" },
+    { "stageId": "batcher", "subRole": "service", "nameRegex": "batch_assemble|pack_batch" },
+    { "stageId": "batcher", "subRole": "queue_wait", "nameRegex": "batch_queue_wait" },
+    { "stageId": "device_infer", "subRole": "service", "nameRegex": "device_infer|model_exec" },
+    { "stageId": "reply", "subRole": "service", "nameRegex": "reply_send|egress_write" }
+  ]
+}

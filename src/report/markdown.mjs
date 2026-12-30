@@ -195,6 +195,29 @@ export function formatDiffMarkdown(diff) {
     parts.push(`verdict ${am.verdictShift}`);
     out.push(`- **Accelerator Deltas**: ${parts.join(' · ')}`);
   }
+  if (diff.systemHarmonyDiff) {
+    const sh = diff.systemHarmonyDiff;
+    const parts = [];
+    if (sh.e2eP50Ratio != null) parts.push(`e2eP50Ratio ${sh.e2eP50Ratio}x`);
+    if (sh.e2eP99Ratio != null) parts.push(`e2eP99Ratio ${sh.e2eP99Ratio}x`);
+    if (sh.throughputRatio != null) parts.push(`throughputRatio ${sh.throughputRatio}x`);
+    if (sh.headroomDeltaPct != null) parts.push(`headroom ${sh.headroomDeltaPct >= 0 ? '+' : ''}${sh.headroomDeltaPct}%`);
+    if (sh.peakConcurrencyDelta != null) parts.push(`peakThreads ${sh.peakConcurrencyDelta >= 0 ? '+' : ''}${sh.peakConcurrencyDelta}`);
+    if (sh.droppedItemsDelta !== 0) parts.push(`drops ${sh.droppedItemsDelta >= 0 ? '+' : ''}${sh.droppedItemsDelta}`);
+    if (parts.length > 0) {
+      out.push(`- **System Harmony Deltas**: ${parts.join(' · ')}`);
+    }
+    if (sh.marginalElasticity?.summary) {
+      out.push(`- **Marginal Elasticity**: ${sh.marginalElasticity.summary}`);
+    }
+    if (sh.tradeoffDetected) {
+      out.push(`- **Tradeoff Ledger**: Gains (${sh.tradeoffLedger.gains.length}) vs Costs (${sh.tradeoffLedger.costs.length}) — no explicit SLO violated`);
+      for (const c of sh.tradeoffLedger.costs) out.push(`  - **Cost**: ${c}`);
+    }
+    if (Array.isArray(sh.decisionPoints) && sh.decisionPoints.length > 0) {
+      for (const dp of sh.decisionPoints) out.push(`- **Decision Point**: ${dp}`);
+    }
+  }
   if (diff.equivalence || diff.contractWeakened) {
     const eq = diff.equivalence;
     const weakenDetail = (diff.contractWeakeningReasons || ['equivalence check removed']).join('; ');
@@ -783,11 +806,69 @@ export function formatAccelMarkdown(accel, title = null) {
   return out.join('\n');
 }
 
+export function formatSystemHarmonyMarkdown(sys, title = null) {
+  if (!sys || typeof sys !== 'object') return '';
+  const ev = sys.evidence || {};
+  const e2e = ev.e2eSummary || {};
+  const ch = ev.contentionAndHeadroom || {};
+  const ob = ev.observerBias || {};
+  const out = [];
+  out.push(title ? `# ${title}` : `## System Harmony Evidence: \`${sys.profileName || 'system'}\``);
+  out.push(...formatSchemaWarningCallout(sys.schemaHealth));
+  out.push(
+    `- **Status**: \`${sys.status}\`` +
+    (sys.wallUs != null ? ` | **Wall**: ${sys.wallUs} us` : '') +
+    (sys.throughputOpsPerSec != null ? ` | **Throughput**: ${sys.throughputOpsPerSec} ops/s` : '') +
+    (e2e.p50Us != null ? ` | **E2E p50/p99**: ${e2e.p50Us} / ${e2e.p99Us ?? '-'} us${e2e.p99Reliable === false ? ' *(p99 low-n)*' : ''}` : '')
+  );
+  out.push(
+    `- **Concurrency & Headroom**: peakCpuThreads=${ch.peakConcurrentCpuThreads ?? 0}` +
+    (ch.physicalCores != null ? ` / ${ch.physicalCores} cores (headroom=${ch.coreHeadroom ?? 0})` : '') +
+    ` | **Observer Bias**: ${ob.observerBiasRisk || 'low'} (\`${ob.collectionMethod || 'unknown'}\`, ${ob.eventsPerMsPerThread ?? 0} ev/ms/thr)`
+  );
+  out.push('');
+  const stages = Array.isArray(ev.stageBreakdown) ? ev.stageBreakdown : [];
+  if (stages.length > 0) {
+    out.push('| Stage | Kind | Critical | Util | Headroom | p50 (us) | p99 (us) | Queue% | Lock% | IPC% | Drops |');
+    out.push('|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|');
+    for (const st of stages) {
+      out.push(
+        `| \`${st.id}\` | ${st.kind} | ${st.outputCritical ? 'yes' : 'no'} | ${st.utilPct}% | ${st.headroomPct}% | ${st.p50Us ?? '-'} | ${st.p99Us ?? '-'} | ${st.queueSharePct ?? 0}% | ${st.lockSharePct ?? 0}% | ${st.ipcSharePct ?? 0}% | ${st.droppedItems ?? 0} |`
+      );
+    }
+    out.push('');
+  }
+  if ((sys.contractViolations || []).length > 0) {
+    out.push('### Declared SLO Contract Violations');
+    for (const v of sys.contractViolations) out.push(`- **[${v.code}]** ${v.detail}`);
+    out.push('');
+  }
+  if ((sys.observations || []).length > 0) {
+    out.push('### Neutral Observations');
+    for (const o of sys.observations) out.push(`- **[${o.code}]** ${o.detail}`);
+    out.push('');
+  }
+  if ((sys.decisionPoints || []).length > 0) {
+    out.push('### Decision Points');
+    for (const dp of sys.decisionPoints) out.push(`- ${dp}`);
+    out.push('');
+  }
+  if ((sys.uncertainty || []).length > 0) {
+    out.push('### Uncertainty & Observer Bias');
+    for (const u of sys.uncertainty) out.push(`- ${u}`);
+    out.push('');
+  }
+  return out.join('\n');
+}
+
 export function formatFullReportMarkdown(report) {
   const appendPlan = (md) => {
     let outMd = md;
     if (report?.mode !== 'accel' && report?.accelAnalysis) {
       outMd = `${outMd}\n${formatAccelMarkdown(report.accelAnalysis)}`;
+    }
+    if (report?.mode !== 'system-harmony' && report?.systemHarmony) {
+      outMd = `${outMd}\n${formatSystemHarmonyMarkdown(report.systemHarmony)}`;
     }
     if (Array.isArray(report?.hwWarnings) && report.hwWarnings.length > 0) {
       const hwBlock = [
@@ -800,6 +881,7 @@ export function formatFullReportMarkdown(report) {
     if (!report?.agentPlan) return outMd;
     return `${outMd}\n${formatAgentPlanMarkdown(report.agentPlan)}`;
   };
+  if (report.mode === 'system-harmony') return appendPlan(formatSystemHarmonyMarkdown(report.systemHarmony, `MouseTrap System Harmony Report: \`${report.sourceFile}\``));
   if (report.mode === 'accel') return appendPlan(formatAccelMarkdown(report.accelAnalysis, `MouseTrap Accelerator Analysis: \`${report.sourceFile}\``));
   if (report.mode === 'binary-unprobed') return appendPlan(formatBinaryUnprobedMarkdown(report));
   if (report.mode === 'project-static') return appendPlan(formatProjectStaticMarkdown(report));

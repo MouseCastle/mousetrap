@@ -60,6 +60,22 @@ import {
   parseHloText,
   parseAccelIrFile
 } from './accel/text-ir.mjs';
+import {
+  SYSTEM_PROFILE_SCHEMA_VERSION,
+  VALID_STAGE_KINDS,
+  VALID_TRANSPORTS,
+  VALID_DROP_POLICIES,
+  VALID_SUB_ROLES,
+  validateSystemProfile,
+  loadSystemProfile
+} from './system/profile.mjs';
+import {
+  SYSTEM_METRICS_SCHEMA_VERSION,
+  parseSystemChromeTrace,
+  parseSystemMetricsJson,
+  analyzeSystemTraceFile,
+  analyzeSystemMetricsFile
+} from './system/harmony-trace.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -183,5 +199,17 @@ export {
   analyzeAccelTraceFile,
   parseMlirText,
   parseHloText,
-  parseAccelIrFile
+  parseAccelIrFile,
+  SYSTEM_PROFILE_SCHEMA_VERSION,
+  VALID_STAGE_KINDS,
+  VALID_TRANSPORTS,
+  VALID_DROP_POLICIES,
+  VALID_SUB_ROLES,
+  validateSystemProfile,
+  loadSystemProfile,
+  SYSTEM_METRICS_SCHEMA_VERSION,
+  parseSystemChromeTrace,
+  parseSystemMetricsJson,
+  analyzeSystemTraceFile,
+  analyzeSystemMetricsFile
 };

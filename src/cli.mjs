@@ -58,6 +58,9 @@ Usage:
     --accel-trace <json>   Optional accelerator Chrome Trace JSON ({ traceEvents } or top-level array)
     --accel-profile <json> Optional declarative accelerator profile JSON (mousetrap-accel/1)
     --accel-ir <file>      Optional accelerator IR text/JSON (.mlir, .hlo, or mousetrap-accel-ir/1 .json)
+    --system-trace <json>  Optional multi-PID/TID system Chrome Trace JSON for System Harmony analysis
+    --system-metrics <j>   Optional pre-aggregated system metrics JSON (mousetrap-system-metrics/1)
+    --system-profile <j>   Optional declarative system topology & SLO profile JSON (mousetrap-system/1)
     --profile-cpu          Run .py under zero-dependency stdlib cProfile and fuse with AST + LUT
     --lut <file.json>      Declarative project LUT JSON file (repeatable; auto-discovers .mousetrap.lut.json)
     --python <path>        Optional Python 3 interpreter path for .py AST scan / execution
@@ -113,6 +116,12 @@ function parseAnalyzeFlags(argv, startIdx) {
     scalenePath: null,
     pyspyPath: null,
     cprofilePath: null,
+    accelTracePath: null,
+    accelProfilePath: null,
+    accelIrPath: null,
+    systemTracePath: null,
+    systemMetricsPath: null,
+    systemProfilePath: null,
     profileCpu: false,
     lutPaths: [],
     pythonBin: '',
@@ -161,6 +170,9 @@ function parseAnalyzeFlags(argv, startIdx) {
     else if (a === '--accel-trace' && argv[i + 1]) opts.accelTracePath = argv[++i];
     else if (a === '--accel-profile' && argv[i + 1]) opts.accelProfilePath = argv[++i];
     else if (a === '--accel-ir' && argv[i + 1]) opts.accelIrPath = argv[++i];
+    else if (a === '--system-trace' && argv[i + 1]) opts.systemTracePath = argv[++i];
+    else if (a === '--system-metrics' && argv[i + 1]) opts.systemMetricsPath = argv[++i];
+    else if (a === '--system-profile' && argv[i + 1]) opts.systemProfilePath = argv[++i];
     else if (a === '--profile-cpu') opts.profileCpu = true;
     else if (a === '--lut' && argv[i + 1]) opts.lutPaths.push(argv[++i]);
     else if (a === '--python' && argv[i + 1]) opts.pythonBin = argv[++i];
@@ -256,7 +268,7 @@ try {
     const hasPositional = Boolean(args[1] && !args[1].startsWith('-'));
     const sourcePath = hasPositional ? args[1] : null;
     const { asJson, ...opts } = parseAnalyzeFlags(args, hasPositional ? 2 : 1);
-    if (!sourcePath && !opts.accelTracePath && !opts.accelIrPath) { usage(); process.exit(1); }
+    if (!sourcePath && !opts.accelTracePath && !opts.accelIrPath && !opts.systemTracePath && !opts.systemMetricsPath) { usage(); process.exit(1); }
     const res = runCheck({ sourcePath, ...opts });
     if (asJson) {
       console.log(JSON.stringify({
@@ -284,7 +296,7 @@ try {
     const hasPositional = Boolean(args[1] && !args[1].startsWith('-'));
     const sourcePath = hasPositional ? args[1] : null;
     const { asJson, baselinePath: _b, maxArchDefects: _m, ...opts } = parseAnalyzeFlags(args, hasPositional ? 2 : 1);
-    if (!sourcePath && !opts.accelTracePath && !opts.accelIrPath) { usage(); process.exit(1); }
+    if (!sourcePath && !opts.accelTracePath && !opts.accelIrPath && !opts.systemTracePath && !opts.systemMetricsPath) { usage(); process.exit(1); }
     const { report, markdown } = runAnalysis({ sourcePath, ...opts });
     console.log(asJson ? JSON.stringify(report, null, 2) : markdown);
   } else {

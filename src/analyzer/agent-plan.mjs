@@ -21,6 +21,7 @@ const CLEAN_VERDICTS = new Set([
   'PY_STATIC_CLEAN',
   'PY_NON_CRITICAL_COLD',
   'ACCEL_BALANCED_OK',
+  'HARMONY_OBSERVED_CLEAN',
   'MINOR_STAGE',
   'NON_CRITICAL_IDLE'
 ]);
@@ -180,6 +181,15 @@ function hasUsableEvidence(report) {
     Boolean(accelObj.verdict) ||
     (accelObj.schemaHealth?.matchedEvents || 0) > 0 ||
     (accelObj.irFactCount || 0) > 0
+  )) {
+    return true;
+  }
+
+  const sysObj = report.systemHarmony || null;
+  if (sysObj && (
+    Boolean(sysObj.status) ||
+    (sysObj.schemaHealth?.matchedEvents || 0) > 0 ||
+    (sysObj.evidence?.stageBreakdown?.length || 0) > 0
   )) {
     return true;
   }
@@ -583,6 +593,11 @@ export function buildAgentPlan(report) {
       planNotes.push('NCU --ncu-source-csv was invalid or contained profiler errors (sourceSchemaHealth="invalid"); per-line attribution is unavailable.');
     }
   }
+  if (Array.isArray(report?.systemHarmony?.uncertainty) && report.systemHarmony.uncertainty.length > 0) {
+    for (const u of report.systemHarmony.uncertainty) {
+      if (u && !planNotes.includes(u)) planNotes.push(u);
+    }
+  }
   const baseFields = {
     schemaVersion: AGENT_PLAN_SCHEMA_VERSION,
     safetyBlocks,
@@ -594,7 +609,7 @@ export function buildAgentPlan(report) {
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const activeRun = runs.length > 0 ? runs[runs.length - 1] : null;
 
-  // 1. Contract failure (SEMANTIC_DRIFT / CONTRACT_WEAKENED) ALWAYS takes precedence — NEVER report clean/no-actionable on drift or weakening!
+  // 1. Contract failure (SEMANTIC_DRIFT / CONTRACT_WEAKENED / explicit SYS_SLO_CONTRACT_VIOLATION) ALWAYS takes precedence
   const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
   const diffDrift = report?.diff?.equivalence?.pass === false || report?.diff?.semanticDrift === true;
   const diffWeakened = report?.diff?.contractWeakened === true;
@@ -624,6 +639,20 @@ export function buildAgentPlan(report) {
     };
   }
 
+  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED') {
+    const sysViolations = report.systemHarmony.contractViolations || [];
+    return {
+      ...baseFields,
+      status: 'CONTRACT_FAILED',
+      stopReason: `Declared system SLO contract violated (${sysViolations.map(v => v.code).join(', ')}): ${sysViolations.map(v => v.detail).join(' | ')}`,
+      primaryTarget: null,
+      verificationSteps: [
+        'Adjust concurrency, queue capacity, or stage placement to satisfy the declared `sloContract` in your `mousetrap-system/1` profile, then re-run `mousetrap check`.',
+        'Or explicitly update `sloContract` if the target SLO has changed.'
+      ]
+    };
+  }
+
   // 2. Profiler schema mismatch / partial capture
   if (report?.schemaHealth && report.schemaHealth.status !== 'ok') {
     return {
@@ -648,6 +677,20 @@ export function buildAgentPlan(report) {
       verificationSteps: [
         ...(report.accelAnalysis.schemaHealth?.warnings || report.accelAnalysis.findings || []),
         report.accelAnalysis.action || 'Verify accelerator trace JSON format and traceMapping regexes in the accelerator profile.'
+      ]
+    };
+  }
+
+  // 2a-sys. System Harmony trace/metrics schema invalid
+  if (report?.systemHarmony && (report.systemHarmony.status === 'VERIFY_SCHEMA' || report.systemHarmony.schemaHealth?.status === 'invalid')) {
+    return {
+      ...baseFields,
+      status: 'VERIFY_SCHEMA',
+      stopReason: null,
+      primaryTarget: null,
+      verificationSteps: [
+        ...(report.systemHarmony.schemaHealth?.warnings || []),
+        'Verify system trace JSON (`traceEvents` with `X` or `B/E` timestamps) or `mousetrap-system-metrics/1` JSON and `traceMapping` regexes in your system profile.'
       ]
     };
   }
@@ -725,6 +768,22 @@ export function buildAgentPlan(report) {
   }
 
   if (!primaryTarget) {
+    // System Harmony: tradeoffs / observations with no explicit SLO violation -> surface decisionPoints cleanly (never hard-fail)
+    if (report?.systemHarmony?.status === 'DECISION_REQUIRED') {
+      const decisionPoints = report.systemHarmony.decisionPoints || [];
+      return {
+        ...baseFields,
+        status: 'VERIFY_CAUSE',
+        stopReason: 'System harmony observations surfaced without violating a declared sloContract; review decisionPoints against your latency/throughput objective.',
+        primaryTarget: null,
+        decisionPoints,
+        verificationSteps: [
+          ...decisionPoints,
+          'Declare explicit `sloContract` bounds in your `mousetrap-system/1` profile for automated hard gating (`exit 2`), or use `mousetrap diff` to evaluate candidate tradeoffs.'
+        ]
+      };
+    }
+
     // Do NOT emit NO_ACTIONABLE_FINDINGS when coalescing width remains unverified
     const ncuKernels = report?.ncu?.kernels || (report?.mode === 'ncu' ? report.kernels : []) || [];
     const verifyCoalescingKernel = ncuKernels.find(k => k.coalescing?.status === 'verify-coalescing');
@@ -805,9 +864,14 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
   ) {
     agentPlan = buildAgentPlan({ ...report, diff });
   }
+  if (diff?.systemHarmonyDiff?.tradeoffDetected && diff.systemHarmonyDiff.decisionPoints?.length > 0) {
+    const existingDp = Array.isArray(agentPlan.decisionPoints) ? agentPlan.decisionPoints : [];
+    const mergedDp = [...new Set([...existingDp, ...diff.systemHarmonyDiff.decisionPoints])];
+    agentPlan = { ...agentPlan, decisionPoints: mergedDp };
+  }
   const reasons = [];
 
-  // Check 1: SEMANTIC_DRIFT / CONTRACT_WEAKENED (live run equivalence or diff) or baseline regressions -> exit 2
+  // Check 1: SEMANTIC_DRIFT / CONTRACT_WEAKENED / explicit SYS_SLO_CONTRACT_VIOLATION or baseline regressions -> exit 2
   const runs = Array.isArray(report?.runs) ? report.runs : [];
   const failedEqRun = runs.find(r => r?.equivalence?.pass === false);
   if (failedEqRun) {
@@ -819,10 +883,19 @@ export function evaluateCheckGate({ report, diff = null, maxArchDefects = 0, all
   if (Array.isArray(diff?.regressions) && diff.regressions.length > 0) {
     for (const reg of diff.regressions) {
       reasons.push(
-        reg.startsWith('CONTRACT_WEAKENED:') || reg.startsWith('SEMANTIC_DRIFT:')
+        reg.startsWith('CONTRACT_WEAKENED:') ||
+        reg.startsWith('SEMANTIC_DRIFT:') ||
+        reg.startsWith('SYS_SLO_CONTRACT_VIOLATION:') ||
+        reg.startsWith('SYS_DOMINATED_REGRESSION:')
           ? reg
           : `REGRESSION: ${reg}`
       );
+    }
+  }
+  if (report?.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED') {
+    for (const v of (report.systemHarmony.contractViolations || [])) {
+      const msg = `SYS_SLO_CONTRACT_VIOLATION: ${v.detail}`;
+      if (!reasons.includes(msg)) reasons.push(msg);
     }
   }
   // Ignore observability-guarded findings in gate checks even when --include-sinks is passed
