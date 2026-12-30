@@ -426,20 +426,23 @@ test('accel-8: Phase 2 RTX 4070 Kineto mirror (excludes cpu_op, matches FlashAtt
   const unfusedDiag = diagnoseAccelerator({ timeline: unfusedParsed, profile: gpuProfile });
   assert.equal(unfusedDiag.verdict, 'ACCEL_UNFUSED_DRAM_ROUNDTRIP');
 
-  // 8b. Fused FlashAttention + layer_norm + 100%-overlapped async drain cudaDeviceSynchronize -> syncIdleUs === 0, ACCEL_BALANCED_OK
+  // 8b. Fused FlashAttention + dma_dram_sram + layer_norm + 100%-overlapped async drain cudaDeviceSynchronize -> syncIdleUs === 0, ACCEL_BALANCED_OK
   const fusedKineto = {
     traceEvents: [
-      { name: 'pytorch_flash::flash_fwd_kernel', cat: 'kernel', ph: 'X', ts: 0, dur: 800, pid: 2, tid: 7 },
+      { name: 'pytorch_flash::flash_fwd_kernel', cat: 'kernel', ph: 'X', ts: 0, dur: 700, pid: 2, tid: 7 },
+      { name: 'Memcpy DtoD (Device -> Device)', cat: 'gpu_memcpy', ph: 'X', ts: 700, dur: 100, pid: 2, tid: 7 },
       { name: 'vectorized_layer_norm_kernel', cat: 'kernel', ph: 'X', ts: 800, dur: 120, pid: 2, tid: 7 },
-      { name: 'cudaDeviceSynchronize', cat: 'cuda_runtime', ph: 'X', ts: 100, dur: 560, pid: 1, tid: 1 }
+      { name: 'cudaDeviceSynchronize', cat: 'cuda_runtime', ph: 'X', ts: 240, dur: 560, pid: 1, tid: 1 }
     ]
   };
   const fusedParsed = parseAccelChromeTrace(fusedKineto, gpuProfile);
-  assert.equal(fusedParsed.summary.matrixBusyUs, 800);
+  assert.equal(fusedParsed.summary.matrixBusyUs, 700);
   assert.equal(fusedParsed.summary.sfuBusyUs, 120);
+  assert.equal(fusedParsed.summary.dmaDramSramBusyUs, 100);
   assert.equal(fusedParsed.summary.syncWaitBusyUs, 560);
-  assert.equal(fusedParsed.summary.syncOverlapComputeUs, 560);
-  assert.equal(fusedParsed.summary.syncIdleUs, 0, `Overlapped async drain sync must yield syncIdleUs === 0; got ${fusedParsed.summary.syncIdleUs}`);
+  assert.equal(fusedParsed.summary.syncOverlapComputeUs, 460);
+  assert.equal(fusedParsed.summary.syncOverlapActiveUs, 560);
+  assert.equal(fusedParsed.summary.syncIdleUs, 0, `Overlapped async drain sync (compute + DMA) must yield syncIdleUs === 0; got ${fusedParsed.summary.syncIdleUs}`);
   const fusedDiag = diagnoseAccelerator({ timeline: fusedParsed, profile: gpuProfile });
   assert.equal(fusedDiag.verdict, 'ACCEL_BALANCED_OK');
 });

@@ -110,7 +110,7 @@ node src/cli.mjs analyze examples/pipeline_bench.cpp \
 node src/cli.mjs analyze examples/equivalent_traversal.cpp
 ```
 
-생성된 `build/report.html`을 브라우저에서 열면 컴파일러 진단, 단계별 소요 시간, `agentPlan` v2를 한 화면에서 확인할 수 있습니다. 저장소 테스트 전체(`52 + 8 + 54 = 114`건)를 돌리려면 `npm test`를 실행합니다.
+생성된 `build/report.html`을 브라우저에서 열면 컴파일러 진단, 단계별 소요 시간, `agentPlan` v2를 한 화면에서 확인할 수 있습니다. 저장소 테스트 전체(`52 + 8 + 54 + 9 = 123`건)를 돌리려면 `npm test`를 실행합니다.
 
 ---
 
@@ -152,6 +152,9 @@ MouseTrap은 한 단계의 분석 결과만으로 병목을 단정하지 않고,
 
 - **Nsight Systems (`nsys`)**  
   CPU가 CUDA API 호출(런치·동기화·할당·전송)에 쓴 시간 분포를 확인합니다. 초기 `cudaMalloc`과 지연 로딩 스파이크를 분리하고, CUDA Graph 재생 구간을 보호하며, 요약 CSV만으로는 타임스탬프가 없으므로 `PINNED_HOST_ALLOC_CHURN` / `GPU_ALLOC_CHURN`과 `GPU_VERIFY_OVERLAP`을 모두 `causeConfirmed: false` (`VERIFY_CAUSE`)로 표시해 성급한 단정을 피합니다. 실제 반복 할당·해제(churn)나 연산-전송 중첩 여부는 같은 구간의 스트림 타임라인(`cuda_api_trace` + `cuda_gpu_trace`)으로 확인해야 합니다.
+
+- **가속기 공통 경계면 (`--accel-trace`, `--accel-profile`, `--accel-ir`)**  
+  `mousetrap-accel/1` 선언형 프로파일로 GPU/NPU/TPU/LPU/FPGA Chrome Trace 및 MLIR/HLO 텍스트 IR을 8개 중립 실행 레인(Matrix/SFU/DMA 중첩/CPU 폴백/재컴파일/SRAM 스필)으로 분석합니다(`steadyWallUs`·`syncIdleUs` 분리, 근거 부족 시 `VERIFY_SCHEMA`/`VERIFY_CAUSE` 기권). 하드웨어 고유 카운터와 E2E `A-B-B-A`/VRAM 검증은 별도로 병행합니다.
 
 - **Python 정적 분석 및 LUT (`.py --static`, `--lut`)**  
   라이브러리에 종속되지 않는 AST 분석과 엄격히 검증된 선언형 JSON LUT(`mousetrap-lut/1`), 그리고 인플레이스 수정 안전 차단(`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_LOOP_SLOT_CLOBBER`)을 제공합니다. 정적 분석만으로는 실제 실행 시간 비중을 알 수 없으므로 항상 `causeConfirmed: false` (`VERIFY_CAUSE`)로 남깁니다.
@@ -222,11 +225,12 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 
 아래 심화 문서는 영문으로 제공됩니다.
 
+- [**가속기 공통 성능 경계면 (`docs/accelerator-boundary.md`)**](./docs/accelerator-boundary.md) (영문) — `mousetrap-accel/1` 8-Lane 프로파일, MLIR/HLO 텍스트 IR 어댑터, 2대 실물 하드웨어 검증(RTX 4070 & Apple M4), 순차 병목 모델 범위 경계
 - [**실존 오픈소스 서비스 4종 검증 보고서 (`docs/real-oss-verification.md`)**](./docs/real-oss-verification.md) (영문) — `openai/whisper`, `ultralytics` YOLO11n, `google-deepmind/mujoco`, `ggml-org/llama.cpp` 3계층 검증 절차, 6축 스코어카드, 범위 주석, `v0.9.6`–`v0.9.7` 필드 버그 수정 내역
 - [**동등 작업 A/B 비교 재현 문서 (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) (영문) — 비교 계약, Clang 18 어셈블리 확인, 드리프트 주입 음성 대조군, 20회 교대 측정 원자료
 - [**분석 레퍼런스 · 툴체인 · Probe 가이드 (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) (영문) — 플랫폼별 툴체인 표, Nsight/PTX/Python 세부 정규화, `agentPlan` v2 상태표, `mousetrap_probe.h` 코드 예시, 확장 CLI
 - [**선언형 Python LUT 가이드 (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) (영문) — 프로젝트별 `.mousetrap.lut.json`(`mousetrap-lut/1`) 작성 및 검증 방법
-- [**변경 이력 (`CHANGELOG.md`)**](./CHANGELOG.md) (영문) — 버전별 수정 내역 (`v0.9.7` 이하)
+- [**변경 이력 (`CHANGELOG.md`)**](./CHANGELOG.md) (영문) — 버전별 수정 내역 (`v0.10.0` 이하)
 
 ---
 

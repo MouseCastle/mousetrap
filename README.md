@@ -157,7 +157,7 @@ node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/bas
 npm test
 ```
 
-Runs 114 tests across core engine, evidence pipeline, and real-workload regression suites (`52 + 8 + 54`).
+Runs 123 tests across core engine, evidence pipeline, real-workload regression, and accelerator-boundary suites (`52 + 8 + 54 + 9`).
 
 ---
 
@@ -176,6 +176,10 @@ MouseTrap separates **static facts**, **runtime measurements**, **inferred candi
 - **Nsight Systems (`nsys`)**  
   *What it establishes:* Host CUDA API launch, sync, allocation, and transfer breakdown (cold `cudaMalloc` and lazy-load spikes separated; CUDA Graph replay guarded; surfaces `PINNED_HOST_ALLOC_CHURN` / `GPU_ALLOC_CHURN` and `GPU_VERIFY_OVERLAP` with `causeConfirmed: false` / `VERIFY_CAUSE` on summary-only CSVs instead of assuming recurring churn or sync stalls without timestamps).  
   *Additional evidence needed:* Stream timeline intervals (`cuda_api_trace` + `cuda_gpu_trace`) to confirm steady-state recurring churn or compute-transfer overlap, and per-kernel microarchitectural stalls (`ncu`).
+
+- **Accelerator Boundary (`--accel-trace`, `--accel-profile`, `--accel-ir`)**  
+  *What it establishes:* Vendor-agnostic GPU/NPU/TPU/LPU/FPGA Chrome Trace & MLIR/HLO analysis via `mousetrap-accel/1` profiles (8 execution lanes: matrix, SFU, DMA overlap, CPU fallback splits, steady-state recompiles, SRAM working-set spills; `steadyWallUs` & `syncIdleUs` separation; honest `VERIFY_SCHEMA`/`VERIFY_CAUSE` abstention).  
+  *Additional evidence needed:* Hardware-specific microarchitectural counters and end-to-end `A-B-B-A` latency/VRAM validation.
 
 - **Python Static & LUT (`.py --static`, `--lut`)**  
   *What it establishes:* Library-agnostic AST findings, strictly validated declarative JSON LUT matches (`mousetrap-lut/1`), and static in-place safety blocks (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_LOOP_SLOT_CLOBBER`). Static-only hits always keep `causeConfirmed: false` (`VERIFY_CAUSE`).  
@@ -227,11 +231,12 @@ node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench
 
 ## Further Reading
 
+- [**Accelerator-Agnostic Performance Boundary (`docs/accelerator-boundary.md`)**](./docs/accelerator-boundary.md) — `mousetrap-accel/1` 8-lane profiles, MLIR/HLO text IR adapters, 2-machine live hardware verification (RTX 4070 & Apple M4), and sequential vs. system-level scope boundary.
 - [**Real-World 4-Service OSS Verification (`docs/real-oss-verification.md`)**](./docs/real-oss-verification.md) — 3-layer verification protocol, 6-axis scorecard across `openai/whisper`, `ultralytics` YOLO11n, `google-deepmind/mujoco`, and `ggml-org/llama.cpp`, honest scope notes, and `v0.9.6`–`v0.9.7` field fixes.
 - [**Equivalent-Workload Case Study (`docs/equivalent-workload.md`)**](./docs/equivalent-workload.md) — Exact comparison contract, Clang 18 assembly analysis, negative drift control, and 20 alternating trial measurements.
 - [**Analysis Reference, Toolchains & Probe Guide (`docs/analysis-reference.md`)**](./docs/analysis-reference.md) — Full cross-platform toolchain matrix, Nsight/PTX/Python hardening details, `agentPlan` v2 status taxonomy, `mousetrap_probe.h` instrumentation snippet, extended CLI recipes, and planned roadmap.
 - [**Declarative Python LUT Guide (`docs/LUT_GUIDE.md`)**](./docs/LUT_GUIDE.md) — Writing and validating project-local `.mousetrap.lut.json` files (`mousetrap-lut/1`).
-- [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Detailed release notes (`v0.9.7` and earlier).
+- [**Changelog (`CHANGELOG.md`)**](./CHANGELOG.md) — Detailed release notes (`v0.10.0` and earlier).
 
 ---
 

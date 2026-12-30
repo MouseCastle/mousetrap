@@ -399,9 +399,11 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
     ? +((sfuMatrixOverlapUs / sfuBusyUs) * 100).toFixed(1)
     : 0;
 
-  // Async drain sync separation: subtract sync time overlapped with active device compute
+  // Async drain sync separation: subtract sync time overlapped with active device compute OR DMA
   const syncOverlapComputeUs = intersectionSpan(mergedByLane.sync_wait, deviceComputeMerged);
-  const syncIdleUs = +Math.max(0, syncWaitBusyUs - syncOverlapComputeUs).toFixed(2);
+  const deviceActiveMerged = mergeIntervals([...deviceComputeMerged, ...dmaTotalMerged]);
+  const syncOverlapActiveUs = intersectionSpan(mergedByLane.sync_wait, deviceActiveMerged);
+  const syncIdleUs = Math.max(0, +(syncWaitBusyUs - syncOverlapActiveUs).toFixed(2));
 
   // Time-ordered sequence pattern counts
   classified.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -501,6 +503,7 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
       syncWaitBusyUs,
       syncWaitSharePct: steadyPct(syncWaitBusyUs),
       syncOverlapComputeUs,
+      syncOverlapActiveUs,
       syncIdleUs,
       syncIdleSharePct: steadyPct(syncIdleUs),
       dmaComputeOverlapUs,
