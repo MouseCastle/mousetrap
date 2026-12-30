@@ -168,6 +168,19 @@ test('3. Negative Evidence (Anti-Amnesia): ORDERING_CONTRACT_VIOLATED (rejected_
     assert.equal(view.rejectedPaths[1].outcome, 'rejected_by_tradeoff');
     assert.equal(view.rejectedPaths[1].decidedBy, 'human');
     assert.match(view.rejectedPaths[1].decisionNote, /batching=8/);
+
+    // 3) Regression: `analyze --record-ledger` (not just `check`) also records exitCode=2 & outcome='rejected_by_gate' on violation
+    const analyzeLedgerPath = path.join(dir, 'analyze-neg.jsonl');
+    runAnalysis({
+      systemTracePath: badTracePath,
+      systemProfilePath: profPath,
+      recordLedgerPath: analyzeLedgerPath
+    });
+    const analyzeView = inspectLedger(analyzeLedgerPath, { cwd: dir });
+    assert.equal(analyzeView.totalEntries, 1);
+    assert.equal(analyzeView.timeline[0].receipts.gateExitCode, 2);
+    assert.equal(analyzeView.timeline[0].outcome, 'rejected_by_gate');
+    assert.equal(analyzeView.rejectedPaths.length, 1);
   });
 });
 

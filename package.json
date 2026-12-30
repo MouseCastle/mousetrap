@@ -1,6 +1,6 @@
 {
   "name": "mousetrap",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "Zero-LLM deterministic performance safety gate and cross-layer evidence engine (CLI + MCP) for C/C++, CUDA, and Python — fuse compiler, PTX, Nsight, and profiler evidence while blocking unsafe edits (safetyBlocks, pointer aliasing, SEMANTIC_DRIFT, CONTRACT_WEAKENED).",
   "type": "module",
   "license": "MIT",

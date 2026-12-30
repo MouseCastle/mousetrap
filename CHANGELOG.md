@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.11.0] (2026-12-30)
+
+- **System Harmony Evidence Oracle (`src/adapters/system/*`, `src/analyzer/system-harmony.mjs`, `templates/system/*`)**:
+  - Added strict declarative system topology & optional SLO/ordering profile schema (`mousetrap-system/1`, `validateSystemProfile()`, `loadSystemProfile()`) with DAG cycle detection, unique stage IDs, channel transport metadata, and 3 starter templates (`realtime-vision-pipeline`, `multiprocess-ipc-serving`, `multithreaded-worker-pool`) with **zero hardcoded middleware/vendor/framework strings** in core.
+  - Added multi-PID/TID Chrome Trace & `mousetrap-system-metrics/1` parser (`harmony-trace.mjs`) computing union-merged stage utilization/headroom, `seq_id`/`frame_id`/`request_id`-correlated E2E percentiles (with `isProxySum: true` + `uncertainty[]` fallback), critical sink-stage `throughputOpsPerSec`, sweep-line `peakConcurrentCpuThreads`, per-non-critical-stage `contentionSlowdownRatio` (`>= 5` samples/bucket), and honest `observerBiasRisk` / `p99Reliable` flags.
+  - Implemented objective-agnostic `analyzeSystemHarmony()` and `diffSystemHarmony()` (`tradeoffLedger`, `marginalElasticity`, `decisionPoints[]`): hard-gating (`exit 2`) ONLY on declared `sloContract` / `orderingContracts` violations, `CONTRACT_WEAKENED`, or pure dominated regressions (`SYS_DOMINATED_REGRESSION`), while keeping undeclared tradeoffs non-gating (`exit 0`, `DECISION_REQUIRED`).
+- **Ordering Contracts, Inline Static Markers & Teardown Near-Miss**:
+  - Added trace-verified `orderingContracts[]` (`happens_before`, `monotonic_seq`, `mutual_exclusion` with honest `unverified` handling on empty intervals) emitting `ORDERING_CONTRACT_VIOLATED` (`exit 2`) and non-gating `ORDERING_TIMING_FRAGILE` (`exit 0` with neutral synchronization options).
+  - Added static inline `@mousetrap:order(...)` scanner (`order-markers.mjs`) for C/C++/CUDA/Python surfacing `ORDERING_CONTRACT_MARKER` in `agentPlan.safetyBlocks[]`.
+  - Added `lifecycle_teardown` boundary In-Flight Near-Miss detection (`TEARDOWN_INFLIGHT_NEAR_MISS`, `exit 0` with TSan/Deterministic Jitter Injection verification advice).
+- **Time-Axis System Evidence Ledger (`mousetrap-ledger/1`, `src/core/evidence-ledger.mjs`)**:
+  - Added opt-in, append-only 6-block NDJSON ledger (`--record-ledger`, `--decision-note`, `--decided-by`, `--outcome`, `--workload-id`) with automatic `parentEntryId` chaining, SHA-256 `freshness` (`current`/`historical`/`untracked`), `workloadFingerprint` comparability, and `rejectedPaths[]` Negative Evidence.
+  - Added `mousetrap ledger [path] [--json] [--export-html <out.html>]` CLI subcommand and read-only `mousetrap_ledger_status` MCP tool; fixed `analyze --record-ledger` to record `gateExitCode: 2` (`rejected_by_gate`) on contract violations and fixed `Queue%`/`Lock%` column field names in Markdown/HTML reporters.
+- **Documentation & Verification (`docs/system-harmony.md`, `README.md`, `README.ko.md`)**:
+  - Added [`docs/system-harmony.md`](./docs/system-harmony.md). Full `npm test` suite runs **141/141** passing offline tests (`mousetrap.test.mjs` 52 + `evidence-pipeline.test.mjs` 8 + `real-workload-regressions.test.mjs` 54 + `accel-boundary.test.mjs` 9 + `system-harmony.test.mjs` 12 + `evidence-ledger.test.mjs` 6).
+
 ## v0.10.0 (2026-12-30)
 
 - **Accelerator-Agnostic Performance Boundary (`src/adapters/accel/*`, `src/analyzer/accel-verdict.mjs`, `templates/accel/*`)**:

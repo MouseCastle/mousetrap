@@ -420,10 +420,19 @@ export function runAnalysis({
     }
     if (recordLedgerPath) {
       const targetLedger = recordLedgerPath === true ? DEFAULT_LEDGER_PATH : recordLedgerPath;
+      const isContractFailure =
+        report.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED' ||
+        report.systemHarmony?.status === 'ORDERING_CONTRACT_VIOLATED' ||
+        report.agentPlan?.status === 'CONTRACT_FAILED';
+      const inferredExitCode = isContractFailure ? 2 : 0;
+      const inferredReasons = isContractFailure
+        ? (report.systemHarmony?.contractViolations || []).map(v => `${v.code}: ${v.detail}`)
+        : [];
       const entry = buildLedgerEntry({
         report,
         diff: report.diff || null,
-        gateExitCode: 0,
+        gateExitCode: inferredExitCode,
+        reasons: inferredReasons,
         outcome,
         decidedBy,
         decisionNote,
