@@ -1,7 +1,7 @@
 {
   "schemaVersion": "mousetrap-accel/1",
   "name": "generic-transformer-gpu",
-  "description": "Generic GPU transformer starter profile mapping matrix GEMM, SFU Softmax/Norm/Act, HBM/SMEM DMA, host fallback, graph capture, and sync barriers.",
+  "description": "Generic GPU transformer starter profile calibrated on live Kineto/CUDA traces: excludes host cpu_op, matches FlashAttention/SDPA, layer_norm, Memcpy DtoD + copy_kernel, and CUDA runtime sync.",
   "target": {
     "kind": "gpu",
     "name": "Generic Transformer GPU",
@@ -15,14 +15,23 @@
   },
   "traceMapping": {
     "matrix_compute": {
-      "nameRegex": "gemm|matmul|bmm|conv2d|linear|mm_|wmma|mma"
+      "catRegex": "^kernel$",
+      "nameRegex": "gemm|matmul|bmm|conv2d|linear|mm_|wmma|mma|flash_fwd|flash_attn|fmha|sdpa"
     },
     "special_fn": {
-      "nameRegex": "softmax|layernorm|rms_?norm|gelu|silu|swish|rope|rotary|dequant|exp|rsqrt"
+      "catRegex": "^kernel$",
+      "nameRegex": "softmax|layer_?norm|rms_?norm|gelu|silu|swish|rope|rotary|dequant|exp|rsqrt|masked_fill"
     },
-    "dma_dram_sram": {
-      "nameRegex": "dram_to_sram|sram_to_dram|hbm_spill|smem_spill|memcpy_d2d|device_copy|dram_rw"
-    },
+    "dma_dram_sram": [
+      {
+        "catRegex": "^gpu_memcpy$",
+        "nameRegex": "dtod|device\\s*->\\s*device|memcpy_d2d"
+      },
+      {
+        "catRegex": "^kernel$",
+        "nameRegex": "copy_kernel|dram_to_sram|sram_to_dram|hbm_spill|smem_spill|device_copy"
+      }
+    ],
     "dma_h2d": {
       "nameRegex": "memcpy_h2d|htod|host_to_device"
     },
@@ -36,7 +45,8 @@
       "nameRegex": "graph_capture|graph_compile|jit_compile|kernel_compile|recompile"
     },
     "sync_wait": {
-      "nameRegex": "stream_sync|device_sync|barrier_wait|host_wait"
+      "catRegex": "^cuda_runtime$",
+      "nameRegex": "cuda(?:Device|Stream|Event)Synchronize|stream_sync|device_sync|barrier_wait|host_wait"
     }
   },
   "fieldMapping": {

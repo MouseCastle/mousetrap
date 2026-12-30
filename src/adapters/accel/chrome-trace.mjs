@@ -171,6 +171,10 @@ function matchesRule(matcher, fields) {
   if (matcher.opNameRegex && !matcher.opNameRegex.test(fields.opName)) return false;
   if (matcher.pidRegex && !matcher.pidRegex.test(fields.pid)) return false;
   if (matcher.tidRegex && !matcher.tidRegex.test(fields.tid)) return false;
+  if (matcher.excludeCatRegex && matcher.excludeCatRegex.test(fields.cat)) return false;
+  if (matcher.excludeNameRegex && matcher.excludeNameRegex.test(fields.name)) return false;
+  if (matcher.excludeProviderRegex && matcher.excludeProviderRegex.test(fields.provider)) return false;
+  if (matcher.excludeOpNameRegex && matcher.excludeOpNameRegex.test(fields.opName)) return false;
   return true;
 }
 
@@ -347,8 +351,19 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
   ]);
   const deviceComputeBusyUs = totalSpan(deviceComputeMerged);
 
-  // Cold init vs steady-state compile separation
-  const firstComputeTs = deviceComputeMerged.length > 0 ? deviceComputeMerged[0][0] : Infinity;
+  // Cold init vs steady-state compile separation & steady-state execution window
+  let firstExecTs = Infinity;
+  let lastExecEndTs = -Infinity;
+  let executionLaneEventCount = 0;
+  for (let i = 0; i < classified.length; i++) {
+    const ev = classified[i];
+    if (ev.lane === 'compile_or_capture') continue;
+    executionLaneEventCount += 1;
+    if (ev.start < firstExecTs) firstExecTs = ev.start;
+    if (ev.end > lastExecEndTs) lastExecEndTs = ev.end;
+  }
+
+  const firstComputeTs = deviceComputeMerged.length > 0 ? deviceComputeMerged[0][0] : firstExecTs;
   const steadyCompileIntervals = [];
   const coldCompileIntervals = [];
   let steadyStateCompileCount = 0;
@@ -368,6 +383,11 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
   const steadyStateCompileUs = totalSpan(mergeIntervals(steadyCompileIntervals));
   const coldInitCompileUs = totalSpan(mergeIntervals(coldCompileIntervals));
 
+  // Steady-state wall spans first execution event to last execution event (excluding cold init)
+  const steadyWallUs = (coldInitCompileCount > 0 && Number.isFinite(firstExecTs) && Number.isFinite(lastExecEndTs) && lastExecEndTs > firstExecTs)
+    ? +(lastExecEndTs - firstExecTs).toFixed(2)
+    : traceWallUs;
+
   // Real timeline overlap ratios
   const dmaComputeOverlapUs = intersectionSpan(dmaTotalMerged, deviceComputeMerged);
   const dmaComputeOverlapPct = dmaTotalBusyUs > 0
@@ -378,6 +398,10 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
   const sfuMatrixOverlapPct = sfuBusyUs > 0
     ? +((sfuMatrixOverlapUs / sfuBusyUs) * 100).toFixed(1)
     : 0;
+
+  // Async drain sync separation: subtract sync time overlapped with active device compute
+  const syncOverlapComputeUs = intersectionSpan(mergedByLane.sync_wait, deviceComputeMerged);
+  const syncIdleUs = +Math.max(0, syncWaitBusyUs - syncOverlapComputeUs).toFixed(2);
 
   // Time-ordered sequence pattern counts
   classified.sort((a, b) => a.start - b.start || a.end - b.end);
@@ -434,7 +458,8 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
       .slice(0, 5);
   }
 
-  const pct = (us) => (traceWallUs > 0 ? +Math.min(100, (us / traceWallUs) * 100).toFixed(1) : 0);
+  const steadyPct = (us) => (steadyWallUs > 0 ? +Math.min(100, (us / steadyWallUs) * 100).toFixed(1) : 0);
+  const totalPct = (us) => (traceWallUs > 0 ? +Math.min(100, (us / traceWallUs) * 100).toFixed(1) : 0);
 
   return {
     ok: matchedEvents > 0,
@@ -451,28 +476,33 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
     },
     summary: {
       traceWallUs,
+      steadyWallUs,
       deviceComputeBusyUs,
-      deviceUtilPct: pct(deviceComputeBusyUs),
+      deviceUtilPct: steadyPct(deviceComputeBusyUs),
       matrixBusyUs,
-      matrixUtilPct: pct(matrixBusyUs),
+      matrixUtilPct: steadyPct(matrixBusyUs),
       sfuBusyUs,
-      sfuSharePct: pct(sfuBusyUs),
+      sfuSharePct: steadyPct(sfuBusyUs),
       dmaDramSramBusyUs,
       dmaH2dBusyUs,
       dmaD2hBusyUs,
       dmaTotalBusyUs,
-      dmaSharePct: pct(dmaTotalBusyUs),
+      dmaSharePct: steadyPct(dmaTotalBusyUs),
       hostFallbackBusyUs,
-      hostFallbackSharePct: pct(hostFallbackBusyUs),
+      hostFallbackSharePct: steadyPct(hostFallbackBusyUs),
       compileBusyUs,
-      compileSharePct: pct(compileBusyUs),
+      compileSharePct: totalPct(compileBusyUs),
       coldInitCompileCount,
       coldInitCompileUs,
+      coldInitSharePct: totalPct(coldInitCompileUs),
       steadyStateCompileCount,
       steadyStateCompileUs,
-      steadyStateCompileSharePct: pct(steadyStateCompileUs),
+      steadyStateCompileSharePct: steadyPct(steadyStateCompileUs),
       syncWaitBusyUs,
-      syncWaitSharePct: pct(syncWaitBusyUs),
+      syncWaitSharePct: steadyPct(syncWaitBusyUs),
+      syncOverlapComputeUs,
+      syncIdleUs,
+      syncIdleSharePct: steadyPct(syncIdleUs),
       dmaComputeOverlapUs,
       dmaComputeOverlapPct,
       sfuMatrixOverlapUs,
@@ -482,7 +512,8 @@ export function parseAccelChromeTrace(rawJson, profileInput) {
       maxWorkingSetBytes,
       explicitSpillEvents,
       totalObservedBytes: bytesSampleCount > 0 ? totalObservedBytes : null,
-      laneCounts
+      laneCounts,
+      executionLaneEventCount
     },
     topEventsByLane
   };

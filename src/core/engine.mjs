@@ -36,7 +36,8 @@ import {
   isSpeedscopeJsonObject,
   isCProfileJsonObject,
   loadAccelProfile,
-  analyzeAccelTraceFile
+  analyzeAccelTraceFile,
+  parseAccelIrFile
 } from '../adapters/index.mjs';
 import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
 import { diagnoseAccelerator, diffAccelReports } from '../analyzer/accel-verdict.mjs';
@@ -278,6 +279,7 @@ export function runAnalysis({
   cprofilePath = null,
   accelTracePath = null,
   accelProfilePath = null,
+  accelIrPath = null,
   accelIrFacts = null,
   profileCpu = false,
   lutPaths = [],
@@ -288,21 +290,23 @@ export function runAnalysis({
   outJsonPath = null
 }) {
   let computedAccelAnalysis = null;
-  if (accelTracePath || (accelProfilePath && Array.isArray(accelIrFacts))) {
+  if (accelTracePath || accelIrPath || (accelProfilePath && Array.isArray(accelIrFacts))) {
     const accelProfile = accelProfilePath ? loadAccelProfile(accelProfilePath) : null;
     const accelTimeline = accelTracePath
       ? analyzeAccelTraceFile({ tracePath: accelTracePath, profilePath: accelProfilePath, profile: accelProfile })
       : null;
+    const parsedIrEnvelope = accelIrPath ? parseAccelIrFile(accelIrPath) : null;
+    const mergedIrFacts = parsedIrEnvelope || accelIrFacts || [];
     computedAccelAnalysis = diagnoseAccelerator({
       timeline: accelTimeline,
-      irFacts: accelIrFacts || [],
+      irFacts: mergedIrFacts,
       profile: accelProfile
     });
   }
 
-  const effectiveSourcePath = sourcePath || accelTracePath || accelProfilePath;
+  const effectiveSourcePath = sourcePath || accelTracePath || accelIrPath || accelProfilePath;
   if (!effectiveSourcePath) {
-    throw new Error('Source file, directory, or `--accel-trace` path is required.');
+    throw new Error('Source file, directory, `--accel-trace`, or `--accel-ir` path is required.');
   }
   const absSource = path.resolve(effectiveSourcePath);
   if (!fs.existsSync(absSource)) {
@@ -310,7 +314,9 @@ export function runAnalysis({
   }
   const isStandaloneAccel = Boolean(
     computedAccelAnalysis &&
-    (!sourcePath || (accelTracePath && path.resolve(sourcePath) === path.resolve(accelTracePath)))
+    (!sourcePath ||
+      (accelTracePath && path.resolve(sourcePath) === path.resolve(accelTracePath)) ||
+      (accelIrPath && path.resolve(sourcePath) === path.resolve(accelIrPath)))
   );
   const sourceIsDir = fs.statSync(absSource).isDirectory();
   const effectiveBuildDir = buildDir || path.join(sourceIsDir ? absSource : path.dirname(absSource), '.mousetrap-build');
@@ -1311,7 +1317,7 @@ function extractComparableRun(ir) {
     return {
       id: ir.sourceFile || accel.profileName || 'accel',
       name: ir.sourceFile || accel.profileName || 'accel',
-      wallUs: Number(s.traceWallUs || 0),
+      wallUs: Number(s.steadyWallUs || s.traceWallUs || 0),
       stages: [],
       priorities: accel.verdict ? [{ target: accel.target?.name || accel.profileName || 'accelerator', verdict: accel.verdict }] : [],
       verdict: accel.verdict || null,

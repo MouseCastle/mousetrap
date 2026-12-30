@@ -308,16 +308,22 @@ function renderAccelSection(accel) {
     ['sync_wait', s.syncWaitBusyUs ?? 0, `${s.syncWaitSharePct ?? 0}%`]
   ].map(([lane, us, share]) => `<tr><td class="mono">${esc(lane)}</td><td class="num">${esc(us)} us</td><td class="num">${esc(share)}</td></tr>`).join('\n');
 
+  const ir = accel.irSummary;
+  const irHtml = ir
+    ? `<div class="warn-box"><strong>IR Summary (${esc(ir.irFormat)}):</strong> matrix=${esc(ir.matrixOps)}, special_fn=${esc(ir.specialFnOps)}, dma=${esc(ir.dmaOps)}, spill=${esc(ir.spillOps)}${ir.maxIrWorkingSetBytes != null ? `, maxWorkingSet=${esc(ir.maxIrWorkingSetBytes)} B` : ''}</div>`
+    : '';
+
   return `
     <section class="card">
       <h2>Accelerator Analysis · <span class="badge ${badgeClass(accel.verdict)}">${esc(accel.verdict)}</span></h2>
       <div class="kpis">
         <div class="kpi"><span class="kl">Target</span><span class="kv">${esc(t.name || accel.profileName || t.kind || 'custom')} (${esc(t.kind || 'custom')})</span></div>
-        <div class="kpi"><span class="kl">Trace Wall</span><span class="kv">${esc(s.traceWallUs ?? 0)} us</span></div>
+        <div class="kpi"><span class="kl">Steady Wall</span><span class="kv">${esc(s.steadyWallUs ?? s.traceWallUs ?? 0)} us</span></div>
         <div class="kpi"><span class="kl">Device Compute</span><span class="kv">${esc(s.deviceUtilPct ?? 0)}%</span></div>
         <div class="kpi"><span class="kl">DMA Overlap</span><span class="kv">${esc(s.dmaComputeOverlapPct ?? 0)}%</span></div>
-        <div class="kpi"><span class="kl">SFU Overlap</span><span class="kv">${esc(s.sfuMatrixOverlapPct ?? 0)}%</span></div>
+        <div class="kpi"><span class="kl">Sync Idle</span><span class="kv">${esc(s.syncIdleUs ?? 0)} us</span></div>
       </div>
+      ${irHtml}
       <table><thead><tr><th>Lane</th><th class="num">Union Busy</th><th class="num">Wall Share</th></tr></thead><tbody>${laneRows}</tbody></table>
       ${findingsHtml ? `<h3>Findings</h3><ul>${findingsHtml}</ul>` : ''}
       ${accel.action ? `<p><strong>Action:</strong> ${esc(accel.action)}</p>` : ''}

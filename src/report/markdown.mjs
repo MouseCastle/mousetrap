@@ -184,7 +184,8 @@ export function formatDiffMarkdown(diff) {
   if (diff.accelMetricDiff) {
     const am = diff.accelMetricDiff;
     const parts = [];
-    if (am.traceWallRatio != null) parts.push(`wallRatio ${am.traceWallRatio}x`);
+    if (am.steadyWallRatio != null) parts.push(`steadyWallRatio ${am.steadyWallRatio}x`);
+    if (am.traceWallRatio != null && am.traceWallRatio !== am.steadyWallRatio) parts.push(`traceWallRatio ${am.traceWallRatio}x`);
     parts.push(`deviceUtil ${am.deviceUtilDeltaPct >= 0 ? '+' : ''}${am.deviceUtilDeltaPct}%`);
     parts.push(`matrixUtil ${am.matrixUtilDeltaPct >= 0 ? '+' : ''}${am.matrixUtilDeltaPct}%`);
     parts.push(`sfuShare ${am.sfuShareDeltaPct >= 0 ? '+' : ''}${am.sfuShareDeltaPct}%`);
@@ -738,9 +739,17 @@ export function formatAccelMarkdown(accel, title = null) {
     ` | **Verdict**: \`${accel.verdict}\``
   );
   out.push(
-    `- **Trace Wall**: ${s.traceWallUs ?? 0} us | **Device Compute**: ${s.deviceUtilPct ?? 0}% (Matrix ${s.matrixUtilPct ?? 0}%, SFU ${s.sfuSharePct ?? 0}%)` +
-    ` | **DMA Overlap**: ${s.dmaComputeOverlapPct ?? 0}% | **SFU Overlap**: ${s.sfuMatrixOverlapPct ?? 0}%`
+    `- **Steady Wall**: ${s.steadyWallUs ?? s.traceWallUs ?? 0} us (total trace ${s.traceWallUs ?? 0} us${s.coldInitCompileUs ? `, coldInit ${s.coldInitCompileUs} us / ${s.coldInitSharePct ?? 0}%` : ''})` +
+    ` | **Device Compute**: ${s.deviceUtilPct ?? 0}% (Matrix ${s.matrixUtilPct ?? 0}%, SFU ${s.sfuSharePct ?? 0}%)` +
+    ` | **DMA Overlap**: ${s.dmaComputeOverlapPct ?? 0}% | **Sync Idle**: ${s.syncIdleUs ?? 0} us`
   );
+  if (accel.irSummary) {
+    const ir = accel.irSummary;
+    out.push(
+      `- **IR Summary** (\`${ir.irFormat}\`): matrix=${ir.matrixOps}, special_fn=${ir.specialFnOps}, dma=${ir.dmaOps}, spill=${ir.spillOps}` +
+      (ir.maxIrWorkingSetBytes != null ? `, maxIrWorkingSet=${ir.maxIrWorkingSetBytes} B` : '')
+    );
+  }
   out.push(
     `- **Patterns**: fallbackSplits=${s.fallbackSplits ?? 0}, steadyCompiles=${s.steadyStateCompileCount ?? 0} (cold=${s.coldInitCompileCount ?? 0}), unfusedRoundtrips=${s.unfusedDramRoundtrips ?? 0}` +
     (s.maxWorkingSetBytes != null ? `, maxWorkingSet=${s.maxWorkingSetBytes} B` : '')

@@ -15,7 +15,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
   const target = profile?.target || timeline?.target || { kind: 'custom', name: 'Accelerator' };
   const profileName = profile?.name || timeline?.profileName || target.name || 'accel-profile';
   const sh = timeline?.schemaHealth || {
-    status: normalizedFacts.length > 0 ? 'partial' : 'invalid',
+    status: normalizedFacts.length > 0 ? 'ok' : 'invalid',
     totalEvents: 0,
     timedEvents: 0,
     matchedEvents: 0,
@@ -25,6 +25,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
 
   const s = timeline?.summary || {
     traceWallUs: 0,
+    steadyWallUs: 0,
     deviceComputeBusyUs: 0,
     deviceUtilPct: 0,
     matrixBusyUs: 0,
@@ -42,11 +43,15 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     compileSharePct: 0,
     coldInitCompileCount: 0,
     coldInitCompileUs: 0,
+    coldInitSharePct: 0,
     steadyStateCompileCount: 0,
     steadyStateCompileUs: 0,
     steadyStateCompileSharePct: 0,
     syncWaitBusyUs: 0,
     syncWaitSharePct: 0,
+    syncOverlapComputeUs: 0,
+    syncIdleUs: 0,
+    syncIdleSharePct: 0,
     dmaComputeOverlapUs: 0,
     dmaComputeOverlapPct: 0,
     sfuMatrixOverlapUs: 0,
@@ -56,8 +61,37 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     maxWorkingSetBytes: null,
     explicitSpillEvents: 0,
     totalObservedBytes: null,
-    laneCounts: {}
+    laneCounts: {},
+    executionLaneEventCount: 0
   };
+
+  // Build IR summary when low-level IR facts are provided
+  let irSummary = null;
+  if (normalizedFacts.length > 0) {
+    let matrixOps = 0;
+    let specialFnOps = 0;
+    let dmaOps = 0;
+    let spillOps = 0;
+    let maxIrWs = null;
+    for (const f of normalizedFacts) {
+      if (f.opKind === 'matrix') matrixOps++;
+      else if (f.opKind === 'special_fn') specialFnOps++;
+      else if (f.opKind === 'dma') dmaOps++;
+      else if (f.opKind === 'spill') spillOps++;
+      if (f.workingSetBytes != null) {
+        maxIrWs = maxIrWs == null ? f.workingSetBytes : Math.max(maxIrWs, f.workingSetBytes);
+      }
+    }
+    irSummary = {
+      irFormat: (irFacts && !Array.isArray(irFacts) && irFacts.format) ? irFacts.format : 'mousetrap-accel-ir/1',
+      totalFacts: normalizedFacts.length,
+      matrixOps,
+      specialFnOps,
+      dmaOps,
+      spillOps,
+      maxIrWorkingSetBytes: maxIrWs
+    };
+  }
 
   const findings = [];
   const uncertainty = [];
@@ -74,6 +108,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
       schemaHealth: { ...sh, status: 'invalid' },
       summary: s,
       irFactCount: normalizedFacts.length,
+      ...(irSummary ? { irSummary } : {}),
       verdict: 'VERIFY_SCHEMA',
       causeConfirmed: false,
       findings: [reason],
@@ -83,16 +118,40 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     };
   }
 
+  // 1b. Compile-only trace abstention: compile_or_capture matched, but ZERO execution lane events matched and no IR facts
+  const execLaneCount = s.executionLaneEventCount != null
+    ? s.executionLaneEventCount
+    : (
+      Number(s.laneCounts?.matrix_compute || 0) +
+      Number(s.laneCounts?.special_fn || 0) +
+      Number(s.laneCounts?.dma_dram_sram || 0) +
+      Number(s.laneCounts?.dma_h2d || 0) +
+      Number(s.laneCounts?.dma_d2h || 0) +
+      Number(s.laneCounts?.host_fallback || 0) +
+      Number(s.laneCounts?.sync_wait || 0)
+    );
+  if (execLaneCount === 0 && normalizedFacts.length === 0) {
+    const msg = 'Only compile/init events matched; zero execution lane events matched the profile.';
+    uncertainty.push(msg);
+    return {
+      ok: false,
+      profileName,
+      target,
+      schemaHealth: { ...sh, status: 'partial', warnings: [...(sh.warnings || []), msg] },
+      summary: s,
+      irFactCount: 0,
+      verdict: 'VERIFY_SCHEMA',
+      causeConfirmed: false,
+      findings: [msg],
+      action: 'Verify traceMapping regexes for matrix_compute/special_fn/dma/host_fallback or capture a steady-state execution window beyond initialization.',
+      uncertainty,
+      topEventsByLane: timeline?.topEventsByLane || {}
+    };
+  }
+
   // Collect IR spill & working-set facts
   const irSpillFacts = normalizedFacts.filter(f => f.opKind === 'spill');
-  let maxIrWorkingSetBytes = null;
-  for (const f of normalizedFacts) {
-    if (f.workingSetBytes != null) {
-      maxIrWorkingSetBytes = maxIrWorkingSetBytes == null
-        ? f.workingSetBytes
-        : Math.max(maxIrWorkingSetBytes, f.workingSetBytes);
-    }
-  }
+  const maxIrWorkingSetBytes = irSummary?.maxIrWorkingSetBytes ?? null;
   const observedMaxWsBytes = (s.maxWorkingSetBytes != null && maxIrWorkingSetBytes != null)
     ? Math.max(s.maxWorkingSetBytes, maxIrWorkingSetBytes)
     : (s.maxWorkingSetBytes ?? maxIrWorkingSetBytes);
@@ -101,8 +160,9 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
   const wsExceedsSram = sramBytes > 0 && observedMaxWsBytes != null && observedMaxWsBytes > sramBytes;
   const hasExplicitSpill = irSpillFacts.length > 0 || (s.explicitSpillEvents || 0) > 0;
 
-  const wall = Number(s.traceWallUs || 0);
-  const ratio = (us) => (wall > 0 ? us / wall : 0);
+  const steadyWall = Number(s.steadyWallUs || s.traceWallUs || 0);
+  const ratio = (us) => (steadyWall > 0 ? us / steadyWall : 0);
+  const syncIdleUs = s.syncIdleUs != null ? Number(s.syncIdleUs) : Number(s.syncWaitBusyUs || 0);
 
   let verdict = 'ACCEL_BALANCED_OK';
   let causeConfirmed = true;
@@ -111,7 +171,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
   // Informative cold-init note when 1-shot initial compile occurred without steady-state storms
   if (s.coldInitCompileCount > 0 && s.steadyStateCompileCount === 0) {
     findings.push(
-      `Separated ${s.coldInitCompileCount} initial cold-init compile/capture event(s) (${s.coldInitCompileUs} us) prior to first compute; zero steady-state recompiles observed.`
+      `Separated ${s.coldInitCompileCount} initial cold-init compile/capture event(s) (${s.coldInitCompileUs} us, ${s.coldInitSharePct ?? 0}% of total trace) prior to first execution; steady-state window is ${steadyWall} us with zero steady-state recompiles.`
     );
   }
 
@@ -136,7 +196,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     verdict = 'ACCEL_RECOMPILE_STORM';
     causeConfirmed = true;
     findings.push(
-      `Steady-state recompile/recapture storm: ${s.steadyStateCompileCount} compile events after first compute consumed ${s.steadyStateCompileUs} us (${s.steadyStateCompileSharePct}% of trace wall).`
+      `Steady-state recompile/recapture storm: ${s.steadyStateCompileCount} compile events after first compute consumed ${s.steadyStateCompileUs} us (${s.steadyStateCompileSharePct}% of steady-state wall).`
     );
     action = 'Stabilize dynamic shapes/bucketed sequence lengths, cache compiled graphs/executables, and avoid per-step graph recapture.';
   }
@@ -146,7 +206,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     causeConfirmed = true;
     const totalPct = +(ratio(s.hostFallbackBusyUs + s.dmaH2dBusyUs + s.dmaD2hBusyUs) * 100).toFixed(1);
     findings.push(
-      `Host CPU fallback graph fragmentation: ${s.fallbackSplits} device->host->device split(s); host fallback (${s.hostFallbackBusyUs} us) + H2D/D2H transfers (${+(s.dmaH2dBusyUs + s.dmaD2hBusyUs).toFixed(2)} us) consumed ${totalPct}% of trace wall.`
+      `Host CPU fallback graph fragmentation: ${s.fallbackSplits} device->host->device split(s); host fallback (${s.hostFallbackBusyUs} us) + H2D/D2H transfers (${+(s.dmaH2dBusyUs + s.dmaD2hBusyUs).toFixed(2)} us) consumed ${totalPct}% of steady-state wall.`
     );
     action = 'Replace unsupported fallback ops with device-native equivalents or restructure subgraph boundaries to eliminate host-device roundtrips.';
   }
@@ -156,7 +216,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     causeConfirmed = true;
     const totalPct = +(ratio(s.dmaDramSramBusyUs + s.sfuBusyUs) * 100).toFixed(1);
     findings.push(
-      `Unfused DRAM/SRAM roundtrips: ${s.unfusedDramRoundtrips} matrix->DRAM->special_fn->DRAM->matrix cycle(s); DRAM/SRAM DMA (${s.dmaDramSramBusyUs} us) + special_fn (${s.sfuBusyUs} us) took ${totalPct}% of trace wall.`
+      `Unfused DRAM/SRAM roundtrips: ${s.unfusedDramRoundtrips} matrix->DRAM->special_fn->DRAM->matrix cycle(s); DRAM/SRAM DMA (${s.dmaDramSramBusyUs} us) + special_fn (${s.sfuBusyUs} us) took ${totalPct}% of steady-state wall.`
     );
     action = 'Fuse matrix and special-function epilogue/normalization stages in on-chip SRAM (tiled/online fusion) to avoid materializing intermediates to off-chip DRAM/HBM.';
   }
@@ -165,7 +225,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     verdict = 'ACCEL_SFU_DOMINATED';
     causeConfirmed = true;
     findings.push(
-      `Special-function/vector unit bottleneck: special_fn (${s.sfuBusyUs} us, ${s.sfuSharePct}% wall) is >=40% of matrix_compute (${s.matrixBusyUs} us) with only ${s.sfuMatrixOverlapPct}% overlap.`
+      `Special-function/vector unit bottleneck: special_fn (${s.sfuBusyUs} us, ${s.sfuSharePct}% steady wall) is >=40% of matrix_compute (${s.matrixBusyUs} us) with only ${s.sfuMatrixOverlapPct}% overlap.`
     );
     action = 'Overlap vector/SFU stages with matrix tiles, approximate/fuse transcendental ops, or lower SFU precision where equivalence allows.';
   }
@@ -174,38 +234,39 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
     verdict = 'ACCEL_DMA_SERIALIZED';
     causeConfirmed = true;
     findings.push(
-      `Serialized DMA transfer bottleneck: DMA consumed ${s.dmaTotalBusyUs} us (${s.dmaSharePct}% wall) with only ${s.dmaComputeOverlapPct}% overlap against device compute (${s.deviceComputeBusyUs} us).`
+      `Serialized DMA transfer bottleneck: DMA consumed ${s.dmaTotalBusyUs} us (${s.dmaSharePct}% steady wall) with only ${s.dmaComputeOverlapPct}% overlap against device compute (${s.deviceComputeBusyUs} us).`
     );
     action = 'Enable asynchronous double-buffered DMA prefetching/pipelining so off-chip transfers overlap with device compute tiles.';
   } else if (s.dmaTotalBusyUs > 0 && (s.matrixBusyUs + s.sfuBusyUs) === 0) {
     verdict = 'ACCEL_VERIFY_OVERLAP';
     causeConfirmed = false;
-    const msg = `Observed ${s.dmaTotalBusyUs} us of DMA activity (${s.dmaSharePct}% wall), but zero matrix_compute or special_fn events were present in the trace — cannot confirm DMA serialization without compute lane telemetry.`;
+    const msg = `Observed ${s.dmaTotalBusyUs} us of DMA activity (${s.dmaSharePct}% steady wall), but zero matrix_compute or special_fn events were present in the trace — cannot confirm DMA serialization without compute lane telemetry.`;
     findings.push(msg);
     uncertainty.push(msg);
     action = 'Capture a trace with device compute lanes enabled (or verify matrix_compute / special_fn regexes in the accelerator profile) to measure true DMA-compute overlap.';
   }
-  // 8. ACCEL_SYNC_STALL / ACCEL_HOST_STARVATION
-  else if (wall > 0 && s.deviceUtilPct < 45 && ratio(s.syncWaitBusyUs) >= 0.20) {
+  // 8. ACCEL_SYNC_STALL (only exposed syncIdleUs not overlapped with device compute) / ACCEL_HOST_STARVATION
+  else if (steadyWall > 0 && s.deviceUtilPct < 45 && ratio(syncIdleUs) >= 0.20) {
     verdict = 'ACCEL_SYNC_STALL';
     causeConfirmed = true;
+    const idleSyncPct = +(ratio(syncIdleUs) * 100).toFixed(1);
     findings.push(
-      `Host sync stall: device compute utilization is ${s.deviceUtilPct}% (<45%) while sync_wait consumed ${s.syncWaitBusyUs} us (${s.syncWaitSharePct}% wall).`
+      `Host sync stall: device compute utilization is ${s.deviceUtilPct}% (<45%) while exposed syncIdleUs was ${syncIdleUs} us (${idleSyncPct}% of steady-state wall; raw syncWait ${s.syncWaitBusyUs} us).`
     );
     action = 'Remove synchronous host barriers/fences inside the steady-state loop and pipeline asynchronous submission.';
-  } else if (wall > 0 && s.deviceUtilPct < 45 && (100 - s.deviceUtilPct) >= 40) {
+  } else if (steadyWall > 0 && s.deviceUtilPct < 45 && (100 - s.deviceUtilPct) >= 40) {
     verdict = 'ACCEL_HOST_STARVATION';
     causeConfirmed = true;
     const idlePct = +(100 - s.deviceUtilPct).toFixed(1);
     findings.push(
-      `Host starvation: device compute utilization is ${s.deviceUtilPct}% (<45%), leaving ${idlePct}% host/idle gap across ${wall} us trace wall.`
+      `Host starvation: device compute utilization is ${s.deviceUtilPct}% (<45%), leaving ${idlePct}% host/idle gap across ${steadyWall} us steady-state wall.`
     );
     action = 'Reduce host dispatch/preprocessing overhead or batch/capture command submission to keep accelerator queues saturated.';
   }
   // 9. ACCEL_BALANCED_OK
   else {
     findings.push(
-      `Accelerator lanes balanced: device compute ${s.deviceUtilPct}% (matrix ${s.matrixUtilPct}%, special_fn ${s.sfuSharePct}%), DMA overlap ${s.dmaComputeOverlapPct}%, fallback splits ${s.fallbackSplits}, steady-state compiles ${s.steadyStateCompileCount}.`
+      `Accelerator lanes balanced: device compute ${s.deviceUtilPct}% (matrix ${s.matrixUtilPct}%, special_fn ${s.sfuSharePct}%), DMA overlap ${s.dmaComputeOverlapPct}%, syncIdle ${syncIdleUs} us, fallback splits ${s.fallbackSplits}, steady-state compiles ${s.steadyStateCompileCount}.`
     );
   }
 
@@ -219,6 +280,7 @@ export function diagnoseAccelerator({ timeline = null, irFacts = [], profile = n
       maxWorkingSetBytes: observedMaxWsBytes
     },
     irFactCount: normalizedFacts.length,
+    ...(irSummary ? { irSummary } : {}),
     verdict,
     causeConfirmed,
     findings,
@@ -236,7 +298,10 @@ export function diffAccelReports(baseAccel, headAccel) {
   const hs = headAccel?.summary || {};
   const baseWall = Number(bs.traceWallUs || 0);
   const headWall = Number(hs.traceWallUs || 0);
+  const baseSteadyWall = Number(bs.steadyWallUs || baseWall || 0);
+  const headSteadyWall = Number(hs.steadyWallUs || headWall || 0);
   const traceWallRatio = (baseWall > 0 && headWall > 0) ? +(baseWall / headWall).toFixed(2) : null;
+  const steadyWallRatio = (baseSteadyWall > 0 && headSteadyWall > 0) ? +(baseSteadyWall / headSteadyWall).toFixed(2) : null;
 
   const delta = (a, b) => +(Number(b || 0) - Number(a || 0)).toFixed(1);
   const intDelta = (a, b) => Number(b || 0) - Number(a || 0);
@@ -253,11 +318,11 @@ export function diffAccelReports(baseAccel, headAccel) {
   const regressions = [];
   const improvements = [];
 
-  if (baseWall > 0 && headWall > baseWall * 1.05) {
-    const pct = +(((headWall - baseWall) / baseWall) * 100).toFixed(1);
-    regressions.push(`ACCEL_REGRESSION: traceWallUs regressed ${baseWall} -> ${headWall} us (+${pct}%).`);
-  } else if (baseWall > 0 && headWall > 0 && headWall < baseWall * 0.95) {
-    improvements.push(`Accelerator trace wall improved ${baseWall} -> ${headWall} us (${traceWallRatio}x).`);
+  if (baseSteadyWall > 0 && headSteadyWall > baseSteadyWall * 1.05) {
+    const pct = +(((headSteadyWall - baseSteadyWall) / baseSteadyWall) * 100).toFixed(1);
+    regressions.push(`ACCEL_REGRESSION: steadyWallUs regressed ${baseSteadyWall} -> ${headSteadyWall} us (+${pct}%).`);
+  } else if (baseSteadyWall > 0 && headSteadyWall > 0 && headSteadyWall < baseSteadyWall * 0.95) {
+    improvements.push(`Accelerator steady-state wall improved ${baseSteadyWall} -> ${headSteadyWall} us (${steadyWallRatio}x).`);
   }
 
   if (fallbackSplitsDelta > 0) {
@@ -284,6 +349,9 @@ export function diffAccelReports(baseAccel, headAccel) {
     baseWallUs: baseWall,
     headWallUs: headWall,
     traceWallRatio,
+    baseSteadyWallUs: baseSteadyWall,
+    headSteadyWallUs: headSteadyWall,
+    steadyWallRatio,
     deviceUtilDeltaPct,
     matrixUtilDeltaPct,
     sfuShareDeltaPct,

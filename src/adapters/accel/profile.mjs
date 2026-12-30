@@ -31,13 +31,25 @@ export const VALID_LANES = [
 
 const VALID_LANE_SET = new Set(VALID_LANES);
 
-export const VALID_MATCHER_KEYS = new Set([
+export const POSITIVE_MATCHER_KEYS = new Set([
   'catRegex',
   'nameRegex',
   'providerRegex',
   'opNameRegex',
   'pidRegex',
   'tidRegex'
+]);
+
+export const NEGATIVE_MATCHER_KEYS = new Set([
+  'excludeCatRegex',
+  'excludeNameRegex',
+  'excludeProviderRegex',
+  'excludeOpNameRegex'
+]);
+
+export const VALID_MATCHER_KEYS = new Set([
+  ...POSITIVE_MATCHER_KEYS,
+  ...NEGATIVE_MATCHER_KEYS
 ]);
 
 export const VALID_TARGET_KEYS = new Set([
@@ -95,6 +107,7 @@ function compileMatcherObject(matcher, lane, idx, origin) {
   if (keys.length === 0) {
     throw new Error(`Invalid accel profile (${origin}): traceMapping.${lane}[${idx}] must not be empty.`);
   }
+  let hasPositiveKey = false;
   const compiled = {};
   for (const k of keys) {
     if (!VALID_MATCHER_KEYS.has(k)) {
@@ -103,6 +116,7 @@ function compileMatcherObject(matcher, lane, idx, origin) {
         `Allowed keys: ${[...VALID_MATCHER_KEYS].join(', ')}.`
       );
     }
+    if (POSITIVE_MATCHER_KEYS.has(k)) hasPositiveKey = true;
     const raw = matcher[k];
     if (typeof raw !== 'string' || raw.trim().length === 0) {
       throw new Error(`Invalid accel profile (${origin}): traceMapping.${lane}[${idx}].${k} must be a non-empty regex string.`);
@@ -112,6 +126,11 @@ function compileMatcherObject(matcher, lane, idx, origin) {
     } catch (err) {
       throw new Error(`Invalid accel profile (${origin}): invalid regex in traceMapping.${lane}[${idx}].${k} ("${raw}"): ${err.message}`);
     }
+  }
+  if (!hasPositiveKey) {
+    throw new Error(
+      `Invalid accel profile (${origin}): traceMapping.${lane}[${idx}] must include at least one positive matcher key (${[...POSITIVE_MATCHER_KEYS].join(', ')}); exclude-only matchers are not allowed.`
+    );
   }
   return compiled;
 }

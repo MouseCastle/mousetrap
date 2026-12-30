@@ -55,6 +55,11 @@ import {
   parseAccelChromeTrace,
   analyzeAccelTraceFile
 } from './accel/chrome-trace.mjs';
+import {
+  parseMlirText,
+  parseHloText,
+  parseAccelIrFile
+} from './accel/text-ir.mjs';
 
 export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
   const want = String(explicitCompiler || 'auto').toLowerCase();
@@ -175,5 +180,8 @@ export {
   totalSpan,
   intersectionSpan,
   parseAccelChromeTrace,
-  analyzeAccelTraceFile
+  analyzeAccelTraceFile,
+  parseMlirText,
+  parseHloText,
+  parseAccelIrFile
 };

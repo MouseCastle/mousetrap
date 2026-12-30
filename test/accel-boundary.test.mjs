@@ -19,7 +19,10 @@ import {
   registerAccelIrAdapter,
   findAccelIrAdapter,
   listAccelIrAdapters,
-  parseAccelChromeTrace
+  parseAccelChromeTrace,
+  parseMlirText,
+  parseHloText,
+  parseAccelIrFile
 } from '../src/adapters/index.mjs';
 import { diagnoseAccelerator, diffAccelReports } from '../src/analyzer/accel-verdict.mjs';
 import { runAnalysis, runDiffFiles } from '../src/core/engine.mjs';
@@ -241,7 +244,7 @@ test('accel-4: AccelIrFact normalization, adapter registry, and IR-driven SRAM s
   assert.equal(findAccelIrAdapter('kernel.dummyir')?.id, 'test-dummy-ir');
 
   const gpuProfile = loadAccelProfile(path.join(ACCEL_TPL_DIR, 'generic-transformer-gpu.accel.json'));
-  const cleanTimeline = parseAccelChromeTrace([{ name: 'gemm_0', ph: 'X', ts: 0, dur: 500 }], gpuProfile);
+  const cleanTimeline = parseAccelChromeTrace([{ name: 'gemm_0', cat: 'kernel', ph: 'X', ts: 0, dur: 500 }], gpuProfile);
   const res = diagnoseAccelerator({ timeline: cleanTimeline, irFacts: facts, profile: gpuProfile });
   assert.equal(res.verdict, 'ACCEL_SRAM_WORKING_SET_SPILL');
   assert.equal(res.irFactCount, 2);
@@ -319,6 +322,7 @@ test('accel-6: Zero-Vendor-Hardcoding mechanical audit on src/adapters/accel/* a
     path.join(ROOT, 'src', 'adapters', 'accel', 'profile.mjs'),
     path.join(ROOT, 'src', 'adapters', 'accel', 'ir-contract.mjs'),
     path.join(ROOT, 'src', 'adapters', 'accel', 'chrome-trace.mjs'),
+    path.join(ROOT, 'src', 'adapters', 'accel', 'text-ir.mjs'),
     path.join(ROOT, 'src', 'analyzer', 'accel-verdict.mjs')
   ];
   const forbiddenVendorRe = /\b(?:xla|furiosa|mobilint|rebellions|groq|coreml|onnxruntime|ort|openvino|tensorrt|pytorch|ane|metal|qualcomm|hexagon|xilinx|vitis|CPUExecutionProvider|CoreMLExecutionProvider|CUDAExecutionProvider|TensorrtExecutionProvider|nvidia|apple|google)\b/i;
@@ -332,4 +336,173 @@ test('accel-6: Zero-Vendor-Hardcoding mechanical audit on src/adapters/accel/* a
       `Core accelerator module ${path.relative(ROOT, fp)} must contain ZERO hardcoded vendor/chip/runtime/SDK names; found: "${match?.[0]}"`
     );
   }
+});
+
+test('accel-7: Phase 2 M4 ORT CoreML EP mirror (97.7% cold init + fused partition + 40x CPU fallback -> ~8.5x steady diff) & compile-only VERIFY_SCHEMA abstention', () => {
+  const epProfile = loadAccelProfile(path.join(ACCEL_TPL_DIR, 'generic-ort-ep.accel.json'));
+
+  // Reject exclude-only matcher without any positive key
+  assert.throws(() => validateAccelProfile({
+    schemaVersion: 'mousetrap-accel/1',
+    target: { kind: 'custom' },
+    traceMapping: { matrix_compute: { excludeNameRegex: 'foo' } }
+  }), /at least one positive matcher key/i);
+
+  // Build fallback_cold trace: 97.7% session_initialization (400,000 us) + 40x fused CoreML partition <-> CPU NonZero/ScatterND splits (~9,350 us steady)
+  const fallbackEvents = [
+    { name: 'session_initialization', cat: 'Session', ph: 'X', ts: 0, dur: 400000, pid: 1, tid: 1 }
+  ];
+  let t = 400000;
+  for (let i = 0; i < 40; i++) {
+    fallbackEvents.push(
+      { name: `9a3f_CoreML_b72c_${i}`, cat: 'Node', ph: 'X', ts: t, dur: 25, pid: 1, tid: 1, args: { provider: 'CoreMLExecutionProvider', op_name: `9a3f_CoreML_b72c_${i}` } },
+      { name: `MemcpyToHost_${i}`, cat: 'Node', ph: 'X', ts: t + 25, dur: 15, pid: 1, tid: 1, args: { provider: 'CPUExecutionProvider', op_name: 'MemcpyToHost' } },
+      { name: `NonZero_${i}`, cat: 'Node', ph: 'X', ts: t + 40, dur: 90, pid: 1, tid: 1, args: { provider: 'CPUExecutionProvider', op_name: 'NonZero' } },
+      { name: `ScatterND_${i}`, cat: 'Node', ph: 'X', ts: t + 130, dur: 90, pid: 1, tid: 1, args: { provider: 'CPUExecutionProvider', op_name: 'ScatterND' } },
+      { name: `MemcpyFromHost_${i}`, cat: 'Node', ph: 'X', ts: t + 220, dur: 15, pid: 1, tid: 1, args: { provider: 'CPUExecutionProvider', op_name: 'MemcpyFromHost' } }
+    );
+    t += 235;
+  }
+  fallbackEvents.push({
+    name: '9a3f_CoreML_b72c_tail', cat: 'Node', ph: 'X', ts: t, dur: 25, pid: 1, tid: 1,
+    args: { provider: 'CoreMLExecutionProvider', op_name: '9a3f_CoreML_b72c_tail' }
+  });
+
+  // Build native_cold trace: same 400,000 us session_initialization + single fused CoreML execution (~1,100 us steady -> ~8.5x faster steadyWallUs)
+  const nativeEvents = [
+    { name: 'session_initialization', cat: 'Session', ph: 'X', ts: 0, dur: 400000, pid: 1, tid: 1 },
+    { name: '9a3f_CoreML_fused_full', cat: 'Node', ph: 'X', ts: 400000, dur: 1100, pid: 1, tid: 1, args: { provider: 'CoreMLExecutionProvider', op_name: '9a3f_CoreML_fused_full' } }
+  ];
+
+  const fbDiag = diagnoseAccelerator({ timeline: parseAccelChromeTrace(fallbackEvents, epProfile), profile: epProfile });
+  assert.equal(fbDiag.verdict, 'ACCEL_CPU_FALLBACK_SPLIT',
+    `Expected ACCEL_CPU_FALLBACK_SPLIT after steadyWallUs separation; got ${fbDiag.verdict} (steadyWall=${fbDiag.summary.steadyWallUs}, fallbackSplits=${fbDiag.summary.fallbackSplits})`);
+  assert.equal(fbDiag.summary.fallbackSplits, 40);
+  assert.ok(fbDiag.summary.coldInitSharePct >= 95, `Expected >=95% coldInitSharePct; got ${fbDiag.summary.coldInitSharePct}`);
+  assert.ok(fbDiag.summary.steadyWallUs < 12000, `Expected steadyWallUs < 12000; got ${fbDiag.summary.steadyWallUs}`);
+
+  const natDiag = diagnoseAccelerator({ timeline: parseAccelChromeTrace(nativeEvents, epProfile), profile: epProfile });
+  assert.equal(natDiag.verdict, 'ACCEL_BALANCED_OK', `Expected native_cold ACCEL_BALANCED_OK; got ${natDiag.verdict}`);
+  assert.equal(natDiag.summary.steadyWallUs, 1100);
+  assert.equal(natDiag.summary.deviceUtilPct, 100);
+
+  const d = diffAccelReports(fbDiag, natDiag);
+  assert.ok(d.steadyWallRatio >= 8.0 && d.steadyWallRatio <= 9.0, `Expected ~8.5x steadyWallRatio; got ${d.steadyWallRatio}`);
+  assert.equal(d.verdictShift, 'ACCEL_CPU_FALLBACK_SPLIT -> ACCEL_BALANCED_OK');
+
+  // Compile-only trace (zero execution lanes matched) -> VERIFY_SCHEMA (NOT ACCEL_HOST_STARVATION!)
+  const compileOnlyEvents = [
+    { name: 'session_initialization', cat: 'Session', ph: 'X', ts: 0, dur: 400000, pid: 1, tid: 1 },
+    { name: 'graph_optimization', cat: 'Session', ph: 'X', ts: 400000, dur: 50000, pid: 1, tid: 1 }
+  ];
+  const compDiag = diagnoseAccelerator({ timeline: parseAccelChromeTrace(compileOnlyEvents, epProfile), profile: epProfile });
+  assert.equal(compDiag.verdict, 'VERIFY_SCHEMA', `Compile-only trace must abstain with VERIFY_SCHEMA; got ${compDiag.verdict}`);
+  assert.equal(compDiag.causeConfirmed, false);
+});
+
+test('accel-8: Phase 2 RTX 4070 Kineto mirror (excludes cpu_op, matches FlashAttention/layer_norm/DtoD/copy_kernel, syncIdleUs === 0 on overlapped drain)', () => {
+  const gpuProfile = loadAccelProfile(path.join(ACCEL_TPL_DIR, 'generic-transformer-gpu.accel.json'));
+
+  // 8a. Unfused attention trace: host cpu_op (aten::linear) must NOT pollute matrix_compute;
+  // Memcpy DtoD + float16_copy_kernel_cuda match dma_dram_sram -> ACCEL_UNFUSED_DRAM_ROUNDTRIP
+  const unfusedKineto = {
+    traceEvents: [
+      { name: 'aten::linear', cat: 'cpu_op', ph: 'X', ts: 0, dur: 5000, pid: 1, tid: 1 },
+      { name: 'cutlass_gemm_qk_0', cat: 'kernel', ph: 'X', ts: 100, dur: 200, pid: 2, tid: 7 },
+      { name: 'Memcpy DtoD (Device -> Device)', cat: 'gpu_memcpy', ph: 'X', ts: 300, dur: 90, pid: 2, tid: 7 },
+      { name: 'vectorized_layer_norm_kernel', cat: 'kernel', ph: 'X', ts: 390, dur: 110, pid: 2, tid: 7 },
+      { name: 'float16_copy_kernel_cuda', cat: 'kernel', ph: 'X', ts: 500, dur: 90, pid: 2, tid: 7 },
+      { name: 'cutlass_gemm_pv_0', cat: 'kernel', ph: 'X', ts: 590, dur: 200, pid: 2, tid: 7 },
+      { name: 'Memcpy DtoD (Device -> Device)', cat: 'gpu_memcpy', ph: 'X', ts: 790, dur: 90, pid: 2, tid: 7 },
+      { name: 'softmax_warp_forward', cat: 'kernel', ph: 'X', ts: 880, dur: 110, pid: 2, tid: 7 },
+      { name: 'float16_copy_kernel_cuda', cat: 'kernel', ph: 'X', ts: 990, dur: 90, pid: 2, tid: 7 },
+      { name: 'cutlass_gemm_out_1', cat: 'kernel', ph: 'X', ts: 1080, dur: 200, pid: 2, tid: 7 }
+    ]
+  };
+  const unfusedParsed = parseAccelChromeTrace(unfusedKineto, gpuProfile);
+  assert.equal(unfusedParsed.summary.matrixBusyUs, 600, `cpu_op aten::linear must be excluded from matrixBusyUs; got ${unfusedParsed.summary.matrixBusyUs}`);
+  assert.equal(unfusedParsed.summary.dmaDramSramBusyUs, 360);
+  assert.equal(unfusedParsed.summary.unfusedDramRoundtrips, 2);
+  const unfusedDiag = diagnoseAccelerator({ timeline: unfusedParsed, profile: gpuProfile });
+  assert.equal(unfusedDiag.verdict, 'ACCEL_UNFUSED_DRAM_ROUNDTRIP');
+
+  // 8b. Fused FlashAttention + layer_norm + 100%-overlapped async drain cudaDeviceSynchronize -> syncIdleUs === 0, ACCEL_BALANCED_OK
+  const fusedKineto = {
+    traceEvents: [
+      { name: 'pytorch_flash::flash_fwd_kernel', cat: 'kernel', ph: 'X', ts: 0, dur: 800, pid: 2, tid: 7 },
+      { name: 'vectorized_layer_norm_kernel', cat: 'kernel', ph: 'X', ts: 800, dur: 120, pid: 2, tid: 7 },
+      { name: 'cudaDeviceSynchronize', cat: 'cuda_runtime', ph: 'X', ts: 100, dur: 560, pid: 1, tid: 1 }
+    ]
+  };
+  const fusedParsed = parseAccelChromeTrace(fusedKineto, gpuProfile);
+  assert.equal(fusedParsed.summary.matrixBusyUs, 800);
+  assert.equal(fusedParsed.summary.sfuBusyUs, 120);
+  assert.equal(fusedParsed.summary.syncWaitBusyUs, 560);
+  assert.equal(fusedParsed.summary.syncOverlapComputeUs, 560);
+  assert.equal(fusedParsed.summary.syncIdleUs, 0, `Overlapped async drain sync must yield syncIdleUs === 0; got ${fusedParsed.summary.syncIdleUs}`);
+  const fusedDiag = diagnoseAccelerator({ timeline: fusedParsed, profile: gpuProfile });
+  assert.equal(fusedDiag.verdict, 'ACCEL_BALANCED_OK');
+});
+
+test('accel-9: Phase 2 MLIR & HLO text IR adapters + standalone --accel-ir CLI SRAM spill detection', () => {
+  const mlirSample = [
+    '// Sample MLIR kernel',
+    'linalg.matmul ins(%A, %B : memref<1024x1024xf16>, memref<1024x1024xf16>) outs(%C : memref<1024x1024xf16>)',
+    '%e = math.exp %x : memref<1024x1024xf16, 1>',
+    'memref.dma_start %src[%c0], %dst[%c0], %sz : memref<1024x1024xf16>, memref<1024x1024xf16, 1>'
+  ].join('\n');
+
+  const mlirRes = parseMlirText(mlirSample, 'attn_tile.mlir');
+  assert.equal(mlirRes.format, 'mlir');
+  assert.equal(mlirRes.facts.length, 3);
+  assert.equal(mlirRes.facts[0].opKind, 'matrix');
+  assert.equal(mlirRes.facts[0].workingSetBytes, 3 * 1024 * 1024 * 2); // 6 MiB > 256 KiB GPU SRAM
+  assert.equal(mlirRes.facts[1].opKind, 'special_fn');
+  assert.equal(mlirRes.facts[1].memSpace, 'sram');
+  assert.equal(mlirRes.facts[2].opKind, 'dma');
+
+  const hloSample = [
+    'HloModule transformer_block',
+    'ENTRY main {',
+    '  %dot.1 = f16[4,16,1024,64] dot(%q, %k), memory_space=0',
+    '  %exp.1 = f16[4,16,1024,64] exponential(%dot.1), memory_space=1',
+    '  %copy.1 = f16[4,16,1024,64] copy(%exp.1), memory_space=0',
+    '}'
+  ].join('\n');
+
+  const hloRes = parseHloText(hloSample, 'block.hlo');
+  assert.equal(hloRes.format, 'hlo');
+  assert.equal(hloRes.facts.length, 3);
+  assert.equal(hloRes.facts[0].opKind, 'matrix');
+  assert.equal(hloRes.facts[0].workingSetBytes, 4 * 16 * 1024 * 64 * 2); // 8 MiB
+  assert.equal(hloRes.facts[1].opKind, 'special_fn');
+  assert.equal(hloRes.facts[1].memSpace, 'sram');
+  assert.equal(hloRes.facts[2].opKind, 'dma');
+  assert.equal(hloRes.facts[2].memSpace, 'dram');
+
+  // Standalone CLI `--accel-ir model.mlir --accel-profile generic-transformer-gpu.accel.json --json`
+  withTmpDir('mt-accel-ir-', (dir) => {
+    const mlirPath = path.join(dir, 'attn_tile.mlir');
+    const hloPath = path.join(dir, 'block.hlo');
+    const gpuProfilePath = path.join(ACCEL_TPL_DIR, 'generic-transformer-gpu.accel.json');
+    fs.writeFileSync(mlirPath, mlirSample, 'utf8');
+    fs.writeFileSync(hloPath, hloSample, 'utf8');
+
+    const parsedFile = parseAccelIrFile(hloPath);
+    assert.equal(parsedFile.format, 'hlo');
+    assert.equal(parsedFile.facts.length, 3);
+
+    const cliMlir = spawnSync(process.execPath, [
+      CLI, 'analyze', '--accel-ir', mlirPath, '--accel-profile', gpuProfilePath, '--json'
+    ], { encoding: 'utf8' });
+    assert.equal(cliMlir.status, 0, `Standalone --accel-ir CLI failed: ${cliMlir.stderr}`);
+    const report = JSON.parse(cliMlir.stdout);
+    assert.equal(report.mode, 'accel');
+    assert.equal(report.accelAnalysis.verdict, 'ACCEL_SRAM_WORKING_SET_SPILL');
+    assert.equal(report.accelAnalysis.irSummary.irFormat, 'mlir');
+    assert.equal(report.accelAnalysis.irSummary.matrixOps, 1);
+    assert.equal(report.accelAnalysis.irSummary.specialFnOps, 1);
+    assert.equal(report.accelAnalysis.irSummary.dmaOps, 1);
+    assert.equal(report.agentPlan.status, 'ACTION_REQUIRED');
+  });
 });

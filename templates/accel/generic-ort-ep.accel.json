@@ -1,7 +1,7 @@
 {
   "schemaVersion": "mousetrap-accel/1",
   "name": "generic-ort-ep",
-  "description": "ONNX Runtime Execution Provider profiling JSON starter profile using args.provider and args.op_name (reusable across CoreML EP, CUDA EP, and CPU EP).",
+  "description": "ONNX Runtime Execution Provider profiling JSON starter profile calibrated on Apple M4 CoreML EP & CUDA EP: matches both unfused standard ops and fused EP partition nodes.",
   "target": {
     "kind": "custom",
     "name": "ONNX Runtime Execution Provider",
@@ -9,10 +9,17 @@
     "ptrAlignBytes": 64
   },
   "traceMapping": {
-    "matrix_compute": {
-      "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
-      "opNameRegex": "^(?:MatMul|Gemm|Conv|QLinearMatMul|QLinearConv|MatMulInteger|FusedMatMul|Attention|MultiHeadAttention)$"
-    },
+    "matrix_compute": [
+      {
+        "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
+        "opNameRegex": "^(?:MatMul|Gemm|Conv|QLinearMatMul|QLinearConv|MatMulInteger|FusedMatMul|Attention|MultiHeadAttention)$"
+      },
+      {
+        "catRegex": "^Node$",
+        "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
+        "excludeOpNameRegex": "^(?:Softmax|LayerNormalization|SimplifiedLayerNormalization|SkipLayerNormalization|Gelu|FastGelu|BiasGelu|Silu|Sigmoid|Tanh|RotaryEmbedding|DequantizeLinear|QuantizeLinear|MemcpyFromHost|MemcpyToHost)$"
+      }
+    ],
     "special_fn": {
       "providerRegex": "(?:CoreML|CUDA|Tensorrt|Dml|QNN|VitisAI|OpenVINO)ExecutionProvider",
       "opNameRegex": "^(?:Softmax|LayerNormalization|SimplifiedLayerNormalization|SkipLayerNormalization|Gelu|FastGelu|BiasGelu|Silu|Sigmoid|Tanh|RotaryEmbedding|DequantizeLinear|QuantizeLinear)$"
