@@ -37,11 +37,11 @@ This reference documents the toolchain adapters, Nsight/PTX/Python analysis mech
 - **PEP 669 native attribution & import-dilution guard**: Tracks non-builtin C callables (array dispatchers/ufuncs/`functools.partial`) in Python 3.12+ PEP 669 while preserving high-fanout Python pixel loop detection, bounds `cProfile` copy shares by native copy frames, and detects/excludes `importlib` + transitive import-time bootstrap dilution.
 - **Zero-touch runtime layout sniffer & Kineto**: Inspects tensor/ndarray layouts on calls #1–#2 inside `--profile-cpu` without importing `mousetrap_probe` in user code, and correlates offline Kineto `Input Dims`/`Input Strides`, hidden `aten::contiguous`, and misaligned FP16/BF16 GEMMs (`PY_RUNTIME_NON_CONTIGUOUS_VIEW`, `PY_TENSORCORE_MISALIGNED_SHAPE`).
 - **Strict declarative LUT validation (`mousetrap-lut/1`)**: Rejects unknown or empty LUT `match` keys (`VALID_MATCH_KEYS`) so typos never act as wildcards, tags explicit `--lut` findings with `provenance: "local-pinned"`, and sorts unprofiled `--static` candidates deterministically by `(severity, hotContext, loopDepth, line)` while keeping `causeConfirmed: false` and `VERIFY_CAUSE`.
-- **Compute-spine, defensive-copy & typed 5-hop lineage guards**: Computes backward `spineVars` in `py_ast_scan.py`, classifies `dataflowRole` (`compute-spine` | `state-retention` | `observability-guarded` | `observability-unguarded`), isolates defensive/snapshot/escaping copies into `safetyBlocks` (`BLOCK_DEFENSIVE_COPY`, `RETENTION_SNAPSHOT_PROTECTED`), tracks 5-hop lineage (`direct_write`, `handle_share`, `zero_copy_view`, `alloc_copy`, `retention_copy`), detects static/runtime loop slot clobbers (`LOOP_SLOT_CLOBBER` / `RUNTIME_LOOP_SLOT_CLOBBER`) and pointer-stability violations (`RUNTIME_PTR_STABILITY_VIOLATION`), and catches `SILENT_FUSION_REGRESSION` in `mousetrap diff`.
+- **Compute-spine, defensive-copy & typed 5-hop lineage guards**: Computes backward `spineVars` in `py_ast_scan.py`, classifies `dataflowRole` (`compute-spine` | `state-retention` | `observability-guarded` | `observability-unguarded`), isolates defensive/snapshot/escaping copies into `safetyBlocks` (`BLOCK_DEFENSIVE_COPY`, `BLOCK_LIVE_OUT_ALIAS`, `BLOCK_LOOP_SLOT_CLOBBER`, `RETENTION_SNAPSHOT_PROTECTED`), tracks 5-hop lineage (`direct_write`, `handle_share`, `zero_copy_view`, `alloc_copy`, `retention_copy`), detects static/runtime loop slot clobbers (`LOOP_SLOT_CLOBBER` / `RUNTIME_LOOP_SLOT_CLOBBER`) and pointer-stability violations (`RUNTIME_PTR_STABILITY_VIOLATION`), and catches `SILENT_FUSION_REGRESSION` in `mousetrap diff`.
 
 ---
 
-## 3. Objective-Agnostic `agentPlan` v2 & `mousetrap check` Exit Codes
+## 3. Objective-Agnostic `agentPlan` v2, Evidence Boundaries & Exit Codes
 
 Every JSON IR, Markdown, and HTML report emits one `agentPlan` (`schemaVersion: 2`) containing `primaryTarget`, separated `safetyBlocks` and `lowRoiWarnings` (plus compatible `doNotTouch`), `status`, and `verificationSteps`:
 
@@ -55,9 +55,14 @@ Every JSON IR, Markdown, and HTML report emits one `agentPlan` (`schemaVersion: 
 | `STATIC_CLEAN` | Static scan found zero architectural defects; runtime profiling is still required |
 | `NO_ACTIONABLE_FINDINGS` | Verified runtime evidence shows no remaining ranked mechanical bottlenecks within MouseTrap heuristics; evaluate against your own objective |
 
+**Runtime equivalence & anti-bypass triggers (`exit 2`)**:
+- `SEMANTIC_DRIFT`: Fails on input-immutability mutation, output schema/shape/dtype/device mismatch, `rtol`/`atol`/`topk` numerical drift, downstream parity mismatch, or repeat-run race nondeterminism. Guarantees apply strictly to the declared contract and caller-supplied inputs.
+- `CONTRACT_WEAKENED`: Fires when a candidate edit relaxes `rtol`/`atol`, shrinks `casesTested`, disables `inputImmutabilityChecked`, weakens `repeatRuns`/`unordered`, or drops `verify_equivalence()`.
+- **Evidence separation principles**: MouseTrap explicitly separates (1) **latency vs. throughput**, (2) **async launch submission vs. proven compute-transfer overlap**, (3) **memory allocation vs. intentional frame-retention copies**, and (4) **static candidates vs. profiler-confirmed causes**.
+
 **`mousetrap check` exit codes**:
 - `0`: Pass
-- `1`: `NO_USABLE_EVIDENCE`, incomplete schema, or safety block
+- `1`: `NO_USABLE_EVIDENCE`, incomplete schema (`VERIFY_SCHEMA`), or safety block (`safetyBlocks`)
 - `2`: `SEMANTIC_DRIFT`, `CONTRACT_WEAKENED`, or wall-time / vectorization regression
 - `3`: High-severity host-device architecture defect exceeded (`--max-arch-defects`)
 
