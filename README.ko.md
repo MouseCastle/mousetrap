@@ -35,7 +35,7 @@ git clone https://github.com/MouseCastle/mousetrap.git && cd mousetrap
 node src/cli.mjs analyze examples/equivalent_traversal.cpp --out build/ir.json --export-html build/report.html
 node src/cli.mjs diff build/base.json build/head.json
 node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json
-npm test   # 123개 테스트 (코어 엔진, 증거 파이프라인, 실전 워크로드 회귀, 가속기 경계면)
+npm test   # 141개 테스트 (코어, 증거 파이프라인, 실전 워크로드 회귀, 가속기 경계면, 시스템 조화, 증거 원장)
 ```
 
 CUDA/PTX, Nsight CSV, Python LUT, CMake 확장 CLI 레시피는 [`docs/analysis-reference.md`](./docs/analysis-reference.md)를 참고하세요.
@@ -57,6 +57,7 @@ CUDA/PTX, Nsight CSV, Python LUT, CMake 확장 CLI 레시피는 [`docs/analysis-
 - **`mousetrap_static_scan`** — 코드를 실행하지 않고 컴파일러/PTX 사실과 위험한 수정 차단 지점을 정적으로 점검합니다.
 - **`mousetrap_diff`** — 두 IR 스냅샷을 비교해 실행 시간 비율, 병목 이동, 의미 드리프트, 검증 계약 약화를 탐지합니다.
 - **`mousetrap_check`** — 성능 회귀, 안전 차단, 수치 드리프트, 계약 약화를 게이트로 검증합니다(`exit 0/1/2/3`).
+- **`mousetrap_ledger_status`** — 시간축 시스템 증거 원장(`mousetrap-ledger/1`)을 읽기 전용으로 조회합니다(유효 불변식, 기각 이력, SHA-256 신선도, 비교 가능성).
 
 프로젝트에 기본 Agent Skill 설치: `node src/cli.mjs init-agent /path/to/project --domain cpp-cuda --with-bench`.
 
@@ -108,6 +109,7 @@ CUDA/PTX, Nsight CSV, Python LUT, CMake 확장 CLI 레시피는 [`docs/analysis-
 | **정적 분석 (C++ / CUDA / PTX / Python)** | 벡터화 진단, PTX 스필·점유율·스트라이드, 동기화/할당 안티패턴, LUT 매칭 | 방어적 복사, 라이브-아웃 앨리어싱, 정적 루프 슬롯 덮어쓰기 | 실제 실행 시간 비중 및 하드웨어 카운터 |
 | **프로파일러 (`ncu` / `nsys` / Kineto / `cProfile`)** | 실측 핫 라인(`>= 5%`), SM/DRAM/뱅크 스톨, 런치·동기화·복사 병목 | 콜드 구간 노이즈(`< 5%`), 초기 할당·CUDA Graph 재생 오탐 | 중첩 확인용 스트림 타임라인, 네이티브 커널용 `ncu`/PTX |
 | **가속기 경계면 (`--accel-trace` / `--accel-ir`)** | GPU/NPU/TPU/LPU Chrome Trace 및 MLIR/HLO 8-Lane 분석(Matrix/SFU/DMA/폴백/재컴파일/SRAM 스필) | 초기 컴파일 희석(`steadyWallUs`), 중첩 드레인 동기화 오탐(`syncIdleUs`), 컴파일 전용 오탐 | 하드웨어 고유 카운터 및 E2E `A-B-B-A`/VRAM 검증 |
+| **시스템 조화 & 증거 원장 (`--system-trace` / `ledger`)** | 멀티스레드·IPC 꼬리 지연 증폭, 비핵심 간섭, 순서 마진, 종료 근접, SHA-256 신선도 | 선언된 `sloContract`·`orderingContracts` 위반, 계약 약화(`exit 2`), 기각 경로 재시도 | 초저비용 외부 트레이스(eBPF/ftrace/ring) 및 근접 경계용 TSan/Jitter |
 | **무수정 런타임 스니퍼 (PEP 669)** | 사용자 코드 수정 없이 비연속 뷰 및 실시간 포인터·버퍼 재사용 감지 | 런타임 포인터 불안정 및 루프 슬롯 덮어쓰기(`exit 1`) | 네이티브 커널 마이크로아키텍처(`ncu`/PTX) |
 | **동치성 게이트 (`diff` / `check`)** | 입력 변조, 수치·스키마 드리프트, 동시성 흔들림, 시간·벡터화 회귀 | 의미 드리프트 및 검증 계약 약화(`exit 2`) | 호출자가 선언한 계약과 대표 테스트 입력 |
 
@@ -117,7 +119,7 @@ CUDA/PTX, Nsight CSV, Python LUT, CMake 확장 CLI 레시피는 [`docs/analysis-
 
 ## 더 읽어 보기 및 관련 프로젝트
 
-- **심화 문서 (영문)**: [`docs/accelerator-boundary.md`](./docs/accelerator-boundary.md) · [`docs/real-oss-verification.md`](./docs/real-oss-verification.md) · [`docs/equivalent-workload.md`](./docs/equivalent-workload.md) · [`docs/analysis-reference.md`](./docs/analysis-reference.md) · [`docs/LUT_GUIDE.md`](./docs/LUT_GUIDE.md) · [`CHANGELOG.md`](./CHANGELOG.md)
+- **심화 문서 (영문)**: [`docs/system-harmony.md`](./docs/system-harmony.md) · [`docs/accelerator-boundary.md`](./docs/accelerator-boundary.md) · [`docs/real-oss-verification.md`](./docs/real-oss-verification.md) · [`docs/equivalent-workload.md`](./docs/equivalent-workload.md) · [`docs/analysis-reference.md`](./docs/analysis-reference.md) · [`docs/LUT_GUIDE.md`](./docs/LUT_GUIDE.md) · [`CHANGELOG.md`](./CHANGELOG.md)
 - [**MouseLens**](https://github.com/MouseCastle/mouselens) — VS Code / Cursor 및 CLI에서 SIMD·캐시·GPU 워프·프로파일러를 인라인 시각화합니다.
 - [**MousePeek**](https://github.com/MouseCastle/mousepeek) — Tree-sitter AST 기반 경량 코드 탐색 및 변경 검증 도구 (CLI + MCP).
 - [**MousePad**](https://github.com/MouseCastle/mousepad) — 설명서, 연결형 학습 자료, SVG 다이어그램, 오프라인 인터랙티브 HTML 저작 툴셋.

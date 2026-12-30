@@ -37,10 +37,15 @@ import {
   isCProfileJsonObject,
   loadAccelProfile,
   analyzeAccelTraceFile,
-  parseAccelIrFile
+  parseAccelIrFile,
+  loadSystemProfile,
+  analyzeSystemTraceFile,
+  analyzeSystemMetricsFile,
+  scanOrderingMarkersInFile
 } from '../adapters/index.mjs';
 import { diagnosePython, mergeSchemaHealth } from '../analyzer/python-verdict.mjs';
 import { diagnoseAccelerator, diffAccelReports } from '../analyzer/accel-verdict.mjs';
+import { analyzeSystemHarmony, diffSystemHarmony } from '../analyzer/system-harmony.mjs';
 import {
   parseStructsInText,
   scanIncludedStructs,
@@ -64,6 +69,7 @@ import { resolveNvccToolchain } from '../adapters/native/cuda.mjs';
 import { DEFAULT_PEAK_BW_GBS, DEFAULT_CEILINGS, buildDomainCeilings, resolveGpuPreset } from '../analyzer/roofline.mjs';
 import { formatFullReportMarkdown, formatDiffMarkdown } from '../report/markdown.mjs';
 import { renderExportHtml } from '../report/export-html.mjs';
+import { buildLedgerEntry, appendLedgerEntry, DEFAULT_LEDGER_PATH } from './evidence-ledger.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROBE_INCLUDE_DIR = path.resolve(__dirname, '..', '..', 'include');
@@ -281,6 +287,14 @@ export function runAnalysis({
   accelProfilePath = null,
   accelIrPath = null,
   accelIrFacts = null,
+  systemTracePath = null,
+  systemMetricsPath = null,
+  systemProfilePath = null,
+  recordLedgerPath = null,
+  decisionNote = null,
+  decidedBy = null,
+  outcome = null,
+  workloadId = null,
   profileCpu = false,
   lutPaths = [],
   pythonBin = '',
@@ -304,9 +318,21 @@ export function runAnalysis({
     });
   }
 
-  const effectiveSourcePath = sourcePath || accelTracePath || accelIrPath || accelProfilePath;
+  let computedSystemHarmony = null;
+  if (systemTracePath || systemMetricsPath) {
+    const systemProfile = systemProfilePath ? loadSystemProfile(systemProfilePath) : null;
+    const normalizedSystem = systemTracePath
+      ? analyzeSystemTraceFile({ tracePath: systemTracePath, profilePath: systemProfilePath, profile: systemProfile })
+      : analyzeSystemMetricsFile({ metricsPath: systemMetricsPath, profilePath: systemProfilePath, profile: systemProfile });
+    computedSystemHarmony = analyzeSystemHarmony({
+      normalized: normalizedSystem,
+      profile: systemProfile
+    });
+  }
+
+  const effectiveSourcePath = sourcePath || accelTracePath || accelIrPath || accelProfilePath || systemTracePath || systemMetricsPath || systemProfilePath;
   if (!effectiveSourcePath) {
-    throw new Error('Source file, directory, `--accel-trace`, or `--accel-ir` path is required.');
+    throw new Error('Source file, directory, `--accel-trace`, `--accel-ir`, `--system-trace`, or `--system-metrics` path is required.');
   }
   const absSource = path.resolve(effectiveSourcePath);
   if (!fs.existsSync(absSource)) {
@@ -314,16 +340,24 @@ export function runAnalysis({
   }
   const isStandaloneAccel = Boolean(
     computedAccelAnalysis &&
+    !computedSystemHarmony &&
     (!sourcePath ||
       (accelTracePath && path.resolve(sourcePath) === path.resolve(accelTracePath)) ||
       (accelIrPath && path.resolve(sourcePath) === path.resolve(accelIrPath)))
+  );
+  const isStandaloneSystemHarmony = Boolean(
+    computedSystemHarmony &&
+    !computedAccelAnalysis &&
+    (!sourcePath ||
+      (systemTracePath && path.resolve(sourcePath) === path.resolve(systemTracePath)) ||
+      (systemMetricsPath && path.resolve(sourcePath) === path.resolve(systemMetricsPath)))
   );
   const sourceIsDir = fs.statSync(absSource).isDirectory();
   const effectiveBuildDir = buildDir || path.join(sourceIsDir ? absSource : path.dirname(absSource), '.mousetrap-build');
   const allIncludes = [PROBE_INCLUDE_DIR, ...includeDirs.map(d => path.resolve(d))];
   const explicitPreset = resolveGpuPreset(gpuPreset);
   const isLiveGpuRun = Boolean(
-    !isStandaloneAccel && (
+    !isStandaloneAccel && !isStandaloneSystemHarmony && (
       (isCudaSource(absSource) && !staticOnly) ||
       (binPath && (ncuCsvPath || nsysCsvPath))
     )
@@ -356,6 +390,15 @@ export function runAnalysis({
     if (computedAccelAnalysis && !report.accelAnalysis) {
       report.accelAnalysis = computedAccelAnalysis;
     }
+    if (computedSystemHarmony && !report.systemHarmony) {
+      report.systemHarmony = computedSystemHarmony;
+    }
+    if (!sourceIsDir && !isStandaloneAccel && !isStandaloneSystemHarmony && !report.orderingMarkers) {
+      const scannedMarkers = scanOrderingMarkersInFile(absSource);
+      if (scannedMarkers.length > 0) {
+        report.orderingMarkers = scannedMarkers;
+      }
+    }
     if (hwCalibration && !report.hwCalibration) {
       report.hwCalibration = hwCalibration;
       if (hwCalibration.hwWarnings?.length > 0) {
@@ -375,6 +418,28 @@ export function runAnalysis({
       fs.mkdirSync(path.dirname(absHtml), { recursive: true });
       fs.writeFileSync(absHtml, renderExportHtml(report), 'utf8');
     }
+    if (recordLedgerPath) {
+      const targetLedger = recordLedgerPath === true ? DEFAULT_LEDGER_PATH : recordLedgerPath;
+      const isContractFailure =
+        report.systemHarmony?.status === 'SLO_CONTRACT_VIOLATED' ||
+        report.systemHarmony?.status === 'ORDERING_CONTRACT_VIOLATED' ||
+        report.agentPlan?.status === 'CONTRACT_FAILED';
+      const inferredExitCode = isContractFailure ? 2 : 0;
+      const inferredReasons = isContractFailure
+        ? (report.systemHarmony?.contractViolations || []).map(v => `${v.code}: ${v.detail}`)
+        : [];
+      const entry = buildLedgerEntry({
+        report,
+        diff: report.diff || null,
+        gateExitCode: inferredExitCode,
+        reasons: inferredReasons,
+        outcome,
+        decidedBy,
+        decisionNote,
+        workloadId
+      });
+      appendLedgerEntry(targetLedger, entry);
+    }
     return { report, markdown: formatFullReportMarkdown(report) };
   };
 
@@ -388,6 +453,19 @@ export function runAnalysis({
       ...(accelProfilePath ? { accelProfilePath: path.resolve(accelProfilePath) } : {}),
       schemaHealth: computedAccelAnalysis.schemaHealth,
       accelAnalysis: computedAccelAnalysis
+    });
+  }
+
+  if (isStandaloneSystemHarmony) {
+    return emitOutputs({
+      schema: 'mousetrap-ir/0.4',
+      mode: 'system-harmony',
+      generatedAt: new Date().toISOString(),
+      sourceFile: path.basename(absSource),
+      sourcePath: absSource,
+      ...(systemProfilePath ? { systemProfilePath: path.resolve(systemProfilePath) } : {}),
+      schemaHealth: computedSystemHarmony.schemaHealth,
+      systemHarmony: computedSystemHarmony
     });
   }
 
@@ -1326,6 +1404,21 @@ function extractComparableRun(ir) {
     };
   }
 
+  if (ir.systemHarmony) {
+    const sys = ir.systemHarmony;
+    const bn = sys.evidence?.bottleneckStage;
+    return {
+      id: ir.sourceFile || sys.profileName || 'system-harmony',
+      name: ir.sourceFile || sys.profileName || 'system-harmony',
+      wallUs: Number(sys.wallUs || 0),
+      stages: [],
+      priorities: bn ? [{ target: bn.id, verdict: sys.status }] : [],
+      verdict: sys.status || null,
+      ...(ir.equivalence ? { equivalence: ir.equivalence } : {}),
+      ...(ir.pass === false ? { pass: false } : {})
+    };
+  }
+
   return {
     id: ir.sourceFile || 'report',
     name: ir.sourceFile || 'report',
@@ -1346,12 +1439,40 @@ function attachAccelDiff(diff, baseIr, headIr) {
   return diff;
 }
 
-export function runDiffFiles(baseJsonPath, headJsonPath) {
+function attachSystemHarmonyDiff(diff, baseIr, headIr) {
+  if (!diff || !baseIr?.systemHarmony || !headIr?.systemHarmony) return diff;
+  const systemHarmonyDiff = diffSystemHarmony(baseIr.systemHarmony, headIr.systemHarmony);
+  diff.systemHarmonyDiff = systemHarmonyDiff;
+  if (systemHarmonyDiff.contractWeakened) {
+    diff.contractWeakened = true;
+    const prev = Array.isArray(diff.contractWeakeningReasons) ? diff.contractWeakeningReasons : [];
+    diff.contractWeakeningReasons = [...prev, ...(systemHarmonyDiff.contractWeakeningReasons || [])];
+  }
+  for (const r of systemHarmonyDiff.regressions) diff.regressions.push(r);
+  for (const g of systemHarmonyDiff.tradeoffLedger?.gains || []) diff.improvements.push(g);
+  return diff;
+}
+
+export function runDiffFiles(baseJsonPath, headJsonPath, ledgerOpts = null) {
   const base = JSON.parse(fs.readFileSync(path.resolve(baseJsonPath), 'utf8'));
   const head = JSON.parse(fs.readFileSync(path.resolve(headJsonPath), 'utf8'));
   const baseRun = extractComparableRun(base);
   const headRun = extractComparableRun(head);
-  const diff = attachAccelDiff(diffRuns(baseRun, headRun), base, head);
+  const diff = attachSystemHarmonyDiff(attachAccelDiff(diffRuns(baseRun, headRun), base, head), base, head);
+  if (ledgerOpts?.recordLedgerPath) {
+    const targetLedger = ledgerOpts.recordLedgerPath === true ? DEFAULT_LEDGER_PATH : ledgerOpts.recordLedgerPath;
+    const entry = buildLedgerEntry({
+      report: head,
+      diff,
+      gateExitCode: diff.regressions.length > 0 ? 2 : 0,
+      reasons: diff.regressions,
+      outcome: ledgerOpts.outcome || null,
+      decidedBy: ledgerOpts.decidedBy || null,
+      decisionNote: ledgerOpts.decisionNote || null,
+      workloadId: ledgerOpts.workloadId || null
+    });
+    appendLedgerEntry(targetLedger, entry);
+  }
   return { diff, markdown: formatDiffMarkdown(diff) };
 }
 
@@ -1359,9 +1480,14 @@ export function runCheck({
   baselinePath = null,
   maxArchDefects = 0,
   allowSafetyBlocks = false,
+  recordLedgerPath = null,
+  decisionNote = null,
+  decidedBy = null,
+  outcome = null,
+  workloadId = null,
   ...analyzeOpts
 }) {
-  const { report, markdown: baseMarkdown } = runAnalysis(analyzeOpts);
+  const { report, markdown: baseMarkdown } = runAnalysis({ ...analyzeOpts, recordLedgerPath: null });
   let diff = null;
   if (baselinePath) {
     const absBase = path.resolve(baselinePath);
@@ -1372,11 +1498,26 @@ export function runCheck({
     const baseRun = extractComparableRun(base);
     const headRun = extractComparableRun(report);
     if (baseRun && headRun) {
-      diff = attachAccelDiff(diffRuns(baseRun, headRun), base, report);
+      diff = attachSystemHarmonyDiff(attachAccelDiff(diffRuns(baseRun, headRun), base, report), base, report);
     }
   }
 
   const gate = evaluateCheckGate({ report, diff, maxArchDefects, allowSafetyBlocks });
+  let ledgerRecord = null;
+  if (recordLedgerPath) {
+    const targetLedger = recordLedgerPath === true ? DEFAULT_LEDGER_PATH : recordLedgerPath;
+    const entry = buildLedgerEntry({
+      report,
+      diff,
+      gateExitCode: gate.exitCode,
+      reasons: gate.reasons,
+      outcome,
+      decidedBy,
+      decisionNote,
+      workloadId
+    });
+    ledgerRecord = appendLedgerEntry(targetLedger, entry);
+  }
   const headerLines = [
     `## MouseTrap Check Gate: **${gate.pass ? 'PASS' : `FAIL (exit ${gate.exitCode})`}** | Plan Status: \`${gate.agentPlan.status}\``
   ];
@@ -1394,6 +1535,7 @@ export function runCheck({
     highArchDefectCount: gate.highArchDefectCount,
     criticalKernelDefectCount: gate.criticalKernelDefectCount,
     agentPlan: gate.agentPlan,
+    ...(ledgerRecord ? { ledgerEntry: ledgerRecord.entry, ledgerPath: ledgerRecord.path } : {}),
     report,
     diff,
     markdown

@@ -7,11 +7,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runAnalysis, runDiffFiles, runCheck } from '../core/engine.mjs';
+import { inspectLedger, formatLedgerMarkdown, DEFAULT_LEDGER_PATH } from '../core/evidence-ledger.mjs';
 
-export { runAnalysis, runDiffFiles, runCheck };
+export { runAnalysis, runDiffFiles, runCheck, inspectLedger };
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-let SERVER_VERSION = '0.10.0';
+let SERVER_VERSION = '0.11.0';
 try {
   const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', '..', 'package.json'), 'utf8'));
   if (pkg?.version) SERVER_VERSION = pkg.version;
@@ -50,6 +51,9 @@ export const TOOLS = [
         accelTracePath: { type: 'string', description: 'Optional accelerator Chrome Trace JSON path ({ traceEvents } or top-level array)' },
         accelProfilePath: { type: 'string', description: 'Optional declarative accelerator profile JSON path (mousetrap-accel/1)' },
         accelIrPath: { type: 'string', description: 'Optional accelerator IR file path (.mlir, .hlo, or mousetrap-accel-ir/1 .json)' },
+        systemTracePath: { type: 'string', description: 'Optional multi-PID/TID system Chrome Trace JSON path for System Harmony analysis' },
+        systemMetricsPath: { type: 'string', description: 'Optional pre-aggregated system metrics JSON path (mousetrap-system-metrics/1)' },
+        systemProfilePath: { type: 'string', description: 'Optional declarative system topology & SLO profile JSON path (mousetrap-system/1)' },
         profileCpu: { type: 'boolean', description: 'If true on a .py input, execute under zero-dependency stdlib cProfile and fuse with Python AST + LUT' },
         lutPaths: { type: 'array', items: { type: 'string' }, description: 'Optional project LUT JSON file paths (mousetrap-lut/1); auto-discovers .mousetrap.lut.json if omitted' },
         pythonBin: { type: 'string', description: 'Optional Python interpreter path for AST scanning / execution' },
@@ -108,6 +112,9 @@ export const TOOLS = [
         accelTracePath: { type: 'string', description: 'Optional accelerator Chrome Trace JSON path' },
         accelProfilePath: { type: 'string', description: 'Optional declarative accelerator profile JSON path (mousetrap-accel/1)' },
         accelIrPath: { type: 'string', description: 'Optional accelerator IR file path (.mlir, .hlo, or mousetrap-accel-ir/1 .json)' },
+        systemTracePath: { type: 'string', description: 'Optional multi-PID/TID system Chrome Trace JSON path for System Harmony analysis' },
+        systemMetricsPath: { type: 'string', description: 'Optional pre-aggregated system metrics JSON path (mousetrap-system-metrics/1)' },
+        systemProfilePath: { type: 'string', description: 'Optional declarative system topology & SLO profile JSON path (mousetrap-system/1)' },
         gpuPreset: { type: 'string', description: 'Optional GPU preset (l4, rtx4090, a100, h100, h100pcie, b200)' },
         liveHw: { type: 'boolean', description: 'Optional: auto-calibrate hardware roofline ceilings via local nvidia-smi' },
         noLiveHw: { type: 'boolean', description: 'Optional: disable automatic live nvidia-smi probing' },
@@ -118,6 +125,17 @@ export const TOOLS = [
         lutPaths: { type: 'array', items: { type: 'string' } }
       },
       required: ['sourcePath']
+    }
+  },
+  {
+    name: 'mousetrap_ledger_status',
+    description: 'Read-only inspection of the Time-Axis System Evidence Ledger (mousetrap-ledger/1 NDJSON). Returns active invariants, rejected dead-end paths (negative evidence), freshness (SHA-256), comparability, timeline, and residual uncertainty so coding agents avoid repeating rejected optimizations.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ledgerPath: { type: 'string', description: `Optional path to evidence-ledger.jsonl (default: ${DEFAULT_LEDGER_PATH})` },
+        cwd: { type: 'string', description: 'Optional base working directory for resolving relative paths and SHA-256 freshness checks' }
+      }
     }
   }
 ];
@@ -181,6 +199,12 @@ export function startMcpServer() {
             agentPlan: res.agentPlan,
             ...(res.report?.lineagePaths?.length ? { lineagePaths: res.report.lineagePaths } : {}),
             markdown: res.markdown
+          }, null, 2);
+        } else if (name === 'mousetrap_ledger_status') {
+          const view = inspectLedger(args.ledgerPath || DEFAULT_LEDGER_PATH, { cwd: args.cwd || process.cwd() });
+          text = JSON.stringify({
+            ...view,
+            markdown: formatLedgerMarkdown(view)
           }, null, 2);
         } else {
           throw new Error(`Unknown tool: ${name}`);

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "mousetrap-system/1",
+  "name": "multithreaded-worker-pool",
+  "description": "In-process multithreaded worker pool (Producer -> Bounded Queue -> Worker Pool -> Consumer) for lock contention, queue saturation, and oversubscription evidence.",
+  "host": {
+    "physicalCores": 8,
+    "dramBandwidthGBs": 64,
+    "unifiedMemory": true
+  },
+  "stages": [
+    {
+      "id": "producer",
+      "role": "Work Producer",
+      "kind": "cpu",
+      "outputCritical": true,
+      "dependsOn": [],
+      "channelOut": { "transport": "in-proc-queue", "zeroCopy": true, "queueCapacity": 128 }
+    },
+    {
+      "id": "worker_pool",
+      "role": "Worker Pool",
+      "kind": "cpu",
+      "outputCritical": true,
+      "dependsOn": ["producer"],
+      "channelOut": { "transport": "in-proc-queue", "zeroCopy": true, "queueCapacity": 128 }
+    },
+    {
+      "id": "consumer",
+      "role": "Result Consumer",
+      "kind": "cpu",
+      "outputCritical": true,
+      "dependsOn": ["worker_pool"]
+    }
+  ],
+  "traceMapping": [
+    { "stageId": "producer", "subRole": "service", "nameRegex": "produce_task|enqueue_item" },
+    { "stageId": "worker_pool", "subRole": "queue_wait", "nameRegex": "queue_wait|pop_wait" },
+    { "stageId": "worker_pool", "subRole": "lock_wait", "nameRegex": "mutex_lock|lock_wait|futex_wait" },
+    { "stageId": "worker_pool", "subRole": "service", "nameRegex": "worker_exec|process_item" },
+    { "stageId": "consumer", "subRole": "service", "nameRegex": "consume_result|commit_output" }
+  ]
+}

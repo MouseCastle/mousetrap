@@ -232,7 +232,7 @@ try {
     assert.equal(res.status, 0);
     const msgs = res.stdout.trim().split(/\r?\n/).map(l => JSON.parse(l));
     assert.equal(msgs[0].result.serverInfo.name, 'mousetrap');
-    assert.equal(msgs[1].result.tools.length, 4);
+    assert.equal(msgs[1].result.tools.length, 5);
     assert.match(msgs[2].result.content[0].text, /total_energy \+= v;/);
   });
 
@@ -3964,7 +3964,7 @@ try {
     }
 
     const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '0.10.0');
+    assert.equal(pkg.version, '0.11.0');
   });
 
   // 51. v0.8.1 Adversarial Audit Fixes + Zero-Probe Runtime Pointer-Stability Violation + Check Gate Exit 1
@@ -4112,14 +4112,14 @@ try {
     assert.equal(cliCheck.status, 1,
       `CLI mousetrap check --profile-cpu must exit 1 on RUNTIME_LOOP_SLOT_CLOBBER; got status=${cliCheck.status}, stdout=${cliCheck.stdout}`);
 
-    // CLI `--help` prints exact `v0.10.0`
+    // CLI `--help` prints exact `v0.11.0`
     const cliHelp = spawnSync(process.execPath, [path.join(ROOT, 'src', 'cli.mjs'), '--help'], {
       cwd: ROOT,
       encoding: 'utf8'
     });
     assert.equal(cliHelp.status, 0);
-    assert.ok(cliHelp.stdout.includes('MouseTrap v0.10.0'),
-      `CLI usage must print exact MouseTrap v0.10.0; got: ${cliHelp.stdout.split('\n')[0]}`);
+    assert.ok(cliHelp.stdout.includes('MouseTrap v0.11.0'),
+      `CLI usage must print exact MouseTrap v0.11.0; got: ${cliHelp.stdout.split('\n')[0]}`);
   });
 
   // 52. v0.8.2 Inline Read-Only Fix, Object-Attribute Pointer Rebind, and diffRuns SILENT_FUSION_REGRESSION
