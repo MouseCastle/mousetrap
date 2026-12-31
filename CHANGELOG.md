@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.11.1] (2026-12-30)
+
+- **System Harmony & Evidence Ledger Hardening (2-Machine Live Hardware Verification Fixes)**:
+  - **Inline `@mousetrap:order(...)` Shorthand & Parse Warnings (`src/adapters/system/order-markers.mjs`, `src/analyzer/agent-plan.mjs`)**: Added colon/arrow shorthand support (`happens_before: A -> B`, `mutual_exclusion: A <-> B`, `monotonic_seq: A`, and `key: value` pairs) alongside existing `key=value` syntax, and surfaced `parseWarning` on unrecognized markers in `agentPlan.safetyBlocks[]`.
+  - **Sub-Microsecond Quantization Floor (`src/adapters/system/harmony-trace.mjs`)**: Guarded `crossLaneContention` and per-non-critical-stage contention attribution with a `>= 10 us` median and `>= 5 us` delta floor so sub-microsecond timer quantization (e.g., `0.02 us vs 0.01 us`) abstains (`slowdownRatio: null` + `uncertainty[]`) instead of emitting spurious slowdown warnings.
+  - **Fused Profile Freshness Tracking (`src/core/engine.mjs`)**: Propagated `systemProfilePath` and `accelProfilePath` in `emitOutputs()` so fused `<source> --static --system-trace --system-profile --record-ledger` runs hash both the source file and `.system.json` profile in the ledger.
+  - **Graceful `.cu`/`.cuh` `--static` Fallback Without `nvcc` (`src/core/engine.mjs`, `src/adapters/index.mjs`)**: When `--static` is combined with pre-captured `--system-trace`, `--system-metrics`, or `--accel-trace` and `nvcc` is unavailable on host `PATH`, falls back cleanly to static text/marker scanning + trace analysis with a non-fatal warning while preserving strict `nvcc` errors for standalone `.cu` compilation.
+  - **IPC-Only Stage Telemetry Fallback (`src/adapters/system/harmony-trace.mjs`)**: Populates `count`, `p50Us`, `p99Us`, and `p99Reliable` from `ipc_serialize`/`ipc_transfer` call durations when a stage has zero `service` events.
+- **Verification**: Full `npm test` suite runs **146/146** passing offline tests (`52 + 8 + 54 + 9 + 15 + 8`).
+
 ## [0.11.0] (2026-12-30)
 
 - **System Harmony Evidence Oracle (`src/adapters/system/*`, `src/analyzer/system-harmony.mjs`, `templates/system/*`)**:

@@ -34,7 +34,7 @@ MouseTrap extends its deterministic safety & evidence gate above single kernels 
    - `monotonic_seq`: Verifies numeric `seqId` monotonicity in stage completion order (`exit 2` on inversion).
    - `mutual_exclusion`: Verifies zero interval overlap between `stageA` and `stageB` (`exit 2` on overlap; `status: 'unverified'` + `uncertainty[]` if either side has 0 observed intervals).
 2. **Static Inline Markers (`@mousetrap:order(...)`, `src/adapters/system/order-markers.mjs`)**:
-   - Automatically scans `// @mousetrap:order(...)` (C/C++/CUDA) and `# @mousetrap:order(...)` (Python) and exposes them in `agentPlan.safetyBlocks[]` (`rule: 'ORDERING_CONTRACT_MARKER'`) so new agents immediately see concurrency invariants.
+   - Automatically scans `// @mousetrap:order(...)` (C/C++/CUDA) and `# @mousetrap:order(...)` (Python) in both `key=value` and colon/arrow shorthand (e.g., `happens_before: preproc -> infer, mechanism: spsc_ring` or `mutual_exclusion: worker <-> close, mechanism: mutex`), exposing them in `agentPlan.safetyBlocks[]` (`rule: 'ORDERING_CONTRACT_MARKER'`, with `parseWarning` on unrecognized syntax).
 3. **Teardown Boundary Near-Miss (`TEARDOWN_INFLIGHT_NEAR_MISS`)**:
    - Detects active stage calls overlapping or within `±500 us` of `lifecycle_teardown` (`subRole` or `args.lifecycle: "teardown"|"close"|"destroy"`). Emits non-gating `TEARDOWN_INFLIGHT_NEAR_MISS` (`exit 0`) recommending **ThreadSanitizer (TSan)** or **Deterministic Jitter Injection** verification (or `ORDERING_CONTRACT_VIOLATED` `exit 2` if a `mutual_exclusion` contract covers the pair).
 

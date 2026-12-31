@@ -315,6 +315,7 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
         channelOut: def?.channelOut || null,
         serviceIntervals: [],
         serviceCalls: [],
+        ipcCalls: [],
         queueWaitIntervals: [],
         lockWaitIntervals: [],
         ipcSerializeIntervals: [],
@@ -403,9 +404,11 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
       bucket.lockWaitIntervals.push([ev.start, ev.end]);
     } else if (subRole === 'ipc_serialize') {
       bucket.ipcSerializeIntervals.push([ev.start, ev.end]);
+      bucket.ipcCalls.push({ start: ev.start, end: ev.end, dur: ev.dur, seqId });
       if (bucket.kind === 'cpu' || bucket.kind === 'ipc') cpuActiveIntervals.push([ev.start, ev.end]);
     } else if (subRole === 'ipc_transfer') {
       bucket.ipcTransferIntervals.push([ev.start, ev.end]);
+      bucket.ipcCalls.push({ start: ev.start, end: ev.end, dur: ev.dur, seqId });
     }
 
     // Also record teardown boundary if a matched stage event carries args.lifecycle=teardown|close|destroy
@@ -444,6 +447,8 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
 
   const noiseMerged = mergeIntervals(noiseIntervalsAll);
   const peakConcurrentCpuThreads = computePeakConcurrency(cpuActiveIntervals);
+  const QUANT_FLOOR_MEDIAN_US = 10;
+  const QUANT_FLOOR_DELTA_US = 5;
 
   // Per-non-critical-stage interference attribution
   const nonCriticalSlowdownByStage = new Map();
@@ -469,8 +474,14 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
         const cMed = summarizeSamples(contended).p50Us;
         const qMed = summarizeSamples(quiet).p50Us;
         if (qMed != null && qMed > 0 && cMed != null) {
-          const ratio = +(cMed / qMed).toFixed(2);
-          if (worstRatio == null || ratio > worstRatio) worstRatio = ratio;
+          if (cMed >= QUANT_FLOOR_MEDIAN_US && (cMed - qMed) >= QUANT_FLOOR_DELTA_US) {
+            const ratio = +(cMed / qMed).toFixed(2);
+            if (worstRatio == null || ratio > worstRatio) worstRatio = ratio;
+          } else if (cMed > qMed) {
+            uncertainty.push(
+              `Per-stage contention for non-critical "${nb.id}" vs "${cb.id}" (${cMed} vs ${qMed} us) is below the sub-microsecond timer quantization floor (>=${QUANT_FLOOR_MEDIAN_US} us median and >=${QUANT_FLOOR_DELTA_US} us delta) — slowdownRatio abstained.`
+            );
+          }
         }
       } else if (contended.length > 0) {
         uncertainty.push(
@@ -527,7 +538,8 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
     ]));
     const utilPct = wallUs > 0 ? +Math.min(100, (activeUnionUs / wallUs) * 100).toFixed(1) : 0;
     const headroomPct = +(Math.max(0, 100 - utilPct)).toFixed(1);
-    const samples = b.serviceCalls.map(c => c.dur);
+    const effectiveCalls = b.serviceCalls.length > 0 ? b.serviceCalls : b.ipcCalls;
+    const samples = effectiveCalls.map(c => c.dur);
     const stats = summarizeSamples(samples);
     if (stats.count > maxSamplesCount) maxSamplesCount = stats.count;
 
@@ -545,7 +557,13 @@ export function parseSystemChromeTrace(rawJson, profileInput = null) {
         const cMed = summarizeSamples(contended).p50Us;
         const qMed = summarizeSamples(quiet).p50Us;
         if (qMed != null && qMed > 0 && cMed != null) {
-          contentionSlowdownRatio = +(cMed / qMed).toFixed(2);
+          if (cMed >= QUANT_FLOOR_MEDIAN_US && (cMed - qMed) >= QUANT_FLOOR_DELTA_US) {
+            contentionSlowdownRatio = +(cMed / qMed).toFixed(2);
+          } else if (cMed > qMed) {
+            uncertainty.push(
+              `Cross-lane contention for stage "${b.id}" (${cMed} vs ${qMed} us) is below the sub-microsecond timer quantization floor (>=${QUANT_FLOOR_MEDIAN_US} us median and >=${QUANT_FLOOR_DELTA_US} us delta) — slowdownRatio abstained.`
+            );
+          }
         }
       } else if (contended.length > 0) {
         uncertainty.push(

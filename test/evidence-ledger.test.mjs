@@ -295,3 +295,98 @@ test('6. Zero-vendor/middleware-hardcoding mechanical audit on src/core/evidence
   const match = text.match(forbidden);
   assert.equal(match, null, `Forbidden middleware/vendor token "${match?.[0]}" found in src/core/evidence-ledger.mjs`);
 });
+
+test('7. v0.11.1: Fused source + --system-trace + --system-profile + --record-ledger hashes both source and profile (editing profile flips freshness to historical)', () => {
+  withTmpDir(dir => {
+    const ledgerPath = path.join(dir, 'fused.jsonl');
+    const pyPath = path.join(dir, 'pipeline.py');
+    const profPath = path.join(dir, 'pipe.system.json');
+    const tracePath = path.join(dir, 'trace.json');
+
+    fs.writeFileSync(pyPath, [
+      '# @mousetrap:order(happens_before: pre -> run, mechanism: spsc_ring)',
+      'def run(x):',
+      '    return x',
+      ''
+    ].join('\n'));
+    fs.writeFileSync(profPath, JSON.stringify({
+      schemaVersion: 'mousetrap-system/1',
+      name: 'fused-pipe',
+      stages: [{ id: 'run', kind: 'cpu', outputCritical: true }],
+      traceMapping: [{ stageId: 'run', subRole: 'service', nameRegex: '^run$' }]
+    }, null, 2));
+    fs.writeFileSync(tracePath, JSON.stringify({
+      traceEvents: Array.from({ length: 10 }, (_, i) => ({ ph: 'X', name: 'run', pid: 1, tid: 1, ts: i * 1000, dur: 100 }))
+    }));
+
+    const res = runCheck({
+      sourcePath: pyPath,
+      staticOnly: true,
+      systemTracePath: tracePath,
+      systemProfilePath: profPath,
+      recordLedgerPath: ledgerPath
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.ledgerEntry.provenance.targetFiles.length, 2, 'must track both source file and .system.json profile');
+
+    const beforeEdit = inspectLedger(ledgerPath, { cwd: dir });
+    assert.equal(beforeEdit.timeline[0].freshness, 'current');
+
+    // Edit ONLY the .system.json profile -> freshness must flip to historical
+    const updatedProf = JSON.parse(fs.readFileSync(profPath, 'utf8'));
+    updatedProf.sloContract = { maxP99Us: 5000 };
+    fs.writeFileSync(profPath, JSON.stringify(updatedProf, null, 2));
+
+    const afterEdit = inspectLedger(ledgerPath, { cwd: dir });
+    assert.equal(afterEdit.timeline[0].freshness, 'historical');
+    assert.ok(afterEdit.timeline[0].staleFiles.some(f => f.endsWith('pipe.system.json')));
+  });
+});
+
+test('8. v0.11.1: .cu file with --static --system-trace falls back gracefully when nvcc is missing (markers + systemHarmony + ledger intact)', () => {
+  withTmpDir(dir => {
+    const cuPath = path.join(dir, 'kernel_host.cu');
+    const profPath = path.join(dir, 'gpu.system.json');
+    const tracePath = path.join(dir, 'trace.json');
+    const ledgerPath = path.join(dir, 'cu-ledger.jsonl');
+
+    fs.writeFileSync(cuPath, [
+      '// @mousetrap:order(happens_before: preproc -> infer, mechanism: spsc_ring)',
+      '__global__ void scale_kernel(float* x, int n) {',
+      '  int i = blockIdx.x * blockDim.x + threadIdx.x;',
+      '  if (i < n) x[i] *= 2.0f;',
+      '}',
+      ''
+    ].join('\n'));
+    fs.writeFileSync(profPath, JSON.stringify({
+      schemaVersion: 'mousetrap-system/1',
+      name: 'cu-fallback',
+      stages: [{ id: 'infer', kind: 'gpu', outputCritical: true }],
+      traceMapping: [{ stageId: 'infer', subRole: 'service', nameRegex: '^scale_kernel$' }]
+    }));
+    fs.writeFileSync(tracePath, JSON.stringify({
+      traceEvents: Array.from({ length: 10 }, (_, i) => ({ ph: 'X', name: 'scale_kernel', pid: 1, tid: 1, ts: i * 1000, dur: 120 }))
+    }));
+
+    const res = runCheck({
+      sourcePath: cuPath,
+      staticOnly: true,
+      compilerPath: '/nonexistent/nvcc',
+      systemTracePath: tracePath,
+      systemProfilePath: profPath,
+      recordLedgerPath: ledgerPath
+    });
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.report.ptxStatus, 'skipped-no-nvcc');
+    assert.ok((res.report.warnings || []).some(w => /nvcc unavailable/i.test(w)));
+    assert.equal(res.report.orderingMarkers.length, 1);
+    assert.equal(res.report.orderingMarkers[0].before, 'preproc');
+    assert.equal(res.report.systemHarmony.status, 'HARMONY_OBSERVED_CLEAN');
+    assert.ok(res.report.agentPlan.safetyBlocks.some(b => b.rule === 'ORDERING_CONTRACT_MARKER'));
+
+    const view = inspectLedger(ledgerPath, { cwd: dir });
+    assert.equal(view.totalEntries, 1);
+    assert.equal(view.timeline[0].provenance.targetFiles.length, 2);
+  });
+});
+

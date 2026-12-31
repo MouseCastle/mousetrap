@@ -740,3 +740,110 @@ test('12. Lifecycle teardown boundary In-Flight Near-Miss emits TEARDOWN_INFLIGH
   });
 });
 
+test('13. v0.11.1: @mousetrap:order colon/arrow shorthand syntax & parseWarning on malformed marker', () => {
+  withTmpDir(dir => {
+    const pyPath = path.join(dir, 'shorthand.py');
+    fs.writeFileSync(pyPath, [
+      '# @mousetrap:order(happens_before: preproc -> infer, mechanism: spsc_ring)',
+      '# @mousetrap:order(mutual_exclusion: worker_step <-> session_close, mechanism=mutex)',
+      '# @mousetrap:order(monotonic_seq: control, mechanism: reorder_buffer)',
+      '# @mousetrap:order(not valid syntax here)',
+      'def step(x):',
+      '    return x',
+      ''
+    ].join('\n'));
+
+    const res = runAnalysis({ sourcePath: pyPath, staticOnly: true });
+    assert.equal(res.report.orderingMarkers.length, 4);
+
+    const [hb, mx, ms, bad] = res.report.orderingMarkers;
+    assert.equal(hb.kind, 'happens_before');
+    assert.equal(hb.before, 'preproc');
+    assert.equal(hb.after, 'infer');
+    assert.equal(hb.mechanism, 'spsc_ring');
+    assert.equal(hb.parseWarning, undefined);
+
+    assert.equal(mx.kind, 'mutual_exclusion');
+    assert.equal(mx.a, 'worker_step');
+    assert.equal(mx.b, 'session_close');
+    assert.equal(mx.mechanism, 'mutex');
+
+    assert.equal(ms.kind, 'monotonic_seq');
+    assert.equal(ms.stage, 'control');
+    assert.equal(ms.mechanism, 'reorder_buffer');
+
+    assert.equal(bad.kind, 'unspecified');
+    assert.ok(bad.parseWarning && /Unrecognized @mousetrap:order/i.test(bad.parseWarning));
+    assert.ok(
+      res.report.agentPlan.safetyBlocks.some(b => b.rule === 'ORDERING_CONTRACT_MARKER' && b.parseWarning && /Warning:/i.test(b.reason)),
+      'malformed @mousetrap:order marker must surface parseWarning in agentPlan.safetyBlocks'
+    );
+  });
+});
+
+test('14. v0.11.1: crossLaneContention sub-microsecond quantization floor suppresses 0.02us vs 0.01us spurious slowdown', () => {
+  const profile = validateSystemProfile({
+    schemaVersion: 'mousetrap-system/1',
+    name: 'sub-us-stub',
+    stages: [
+      { id: 'tiny_stub', kind: 'cpu', outputCritical: true },
+      { id: 'bg_noise', kind: 'cpu', outputCritical: false }
+    ],
+    traceMapping: [
+      { stageId: 'tiny_stub', subRole: 'service', nameRegex: '^stub$' },
+      { stageId: 'bg_noise', subRole: 'noise_worker', nameRegex: '^noise$' }
+    ]
+  });
+
+  const traceEvents = [];
+  // 6 quiet stubs at 0.01 us
+  for (let i = 0; i < 6; i++) {
+    traceEvents.push({ ph: 'X', name: 'stub', pid: 1, tid: 1, ts: i * 100, dur: 0.01 });
+  }
+  // 6 contended stubs at 0.02 us (2.0x ratio purely from timer quantization!)
+  for (let i = 6; i < 12; i++) {
+    const t0 = i * 100;
+    traceEvents.push({ ph: 'X', name: 'stub', pid: 1, tid: 1, ts: t0, dur: 0.02 });
+    traceEvents.push({ ph: 'X', name: 'noise', pid: 2, tid: 2, ts: t0 - 1, dur: 5 });
+  }
+
+  const norm = parseSystemChromeTrace({ metadata: { collectionMethod: 'kernel_ebpf' }, traceEvents }, profile);
+  const res = analyzeSystemHarmony({ normalized: norm, profile });
+
+  const cl = res.evidence.contentionAndHeadroom.crossLaneContention.find(c => c.stageId === 'tiny_stub');
+  assert.equal(cl.slowdownRatio, null, 'sub-microsecond quantization noise must abstain (slowdownRatio === null)');
+  assert.ok(!res.observations.some(o => o.code === 'CROSS_LANE_SLOWDOWN_OBSERVED'));
+  assert.equal(res.decisionPoints.length, 0);
+  assert.ok(res.uncertainty.some(u => /quantization floor/i.test(u)));
+});
+
+test('15. v0.11.1: IPC-only stage (ipc_serialize + ipc_transfer, zero service events) reports non-zero count, p50Us, p99Us', () => {
+  const profile = validateSystemProfile({
+    schemaVersion: 'mousetrap-system/1',
+    name: 'ipc-only-stage',
+    stages: [
+      { id: 'ipc_bridge', kind: 'ipc', outputCritical: true, channelOut: { transport: 'socket', zeroCopy: false } }
+    ],
+    traceMapping: [
+      { stageId: 'ipc_bridge', subRole: 'ipc_serialize', nameRegex: '^ser$' },
+      { stageId: 'ipc_bridge', subRole: 'ipc_transfer', nameRegex: '^xfer$' }
+    ]
+  });
+
+  const traceEvents = [];
+  for (let i = 0; i < 10; i++) {
+    const t0 = i * 1000;
+    traceEvents.push({ ph: 'X', name: 'ser', pid: 1, tid: 1, ts: t0, dur: 300 });
+    traceEvents.push({ ph: 'X', name: 'xfer', pid: 1, tid: 1, ts: t0 + 300, dur: 500 });
+  }
+
+  const norm = parseSystemChromeTrace({ metadata: { collectionMethod: 'kernel_ebpf' }, traceEvents }, profile);
+  const res = analyzeSystemHarmony({ normalized: norm, profile });
+  const st = res.evidence.stageBreakdown.find(s => s.id === 'ipc_bridge');
+  assert.equal(st.count, 20);
+  assert.ok(st.p50Us >= 300, `expected p50Us >= 300, got ${st.p50Us}`);
+  assert.ok(st.p99Us >= 500, `expected p99Us >= 500, got ${st.p99Us}`);
+  assert.equal(st.p99Reliable, true);
+});
+
+

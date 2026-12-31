@@ -125,7 +125,8 @@ export function selectCpuAdapter(explicitCompiler = 'auto', compilerPath = '') {
 }
 
 export function isCudaSource(sourcePath) {
-  return path.extname(sourcePath).toLowerCase() === '.cu';
+  const ext = path.extname(sourcePath).toLowerCase();
+  return ext === '.cu' || ext === '.cuh';
 }
 
 export function isPtxSource(sourcePath) {

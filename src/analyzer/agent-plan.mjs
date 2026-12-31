@@ -63,6 +63,7 @@ function dedupDoNotTouch(items) {
         target: key,
         kind,
         ...(item.rule ? { rule: item.rule } : {}),
+        ...(item.parseWarning ? { parseWarning: item.parseWarning } : {}),
         reason: item.reason
       });
     }
@@ -158,7 +159,9 @@ function collectDoNotTouch(report) {
       target: `${loc} (${om.kind})`,
       kind: 'safety_block',
       rule: 'ORDERING_CONTRACT_MARKER',
-      reason: `Inline @mousetrap:order contract [${detailParts.join(', ')}] — preserve ordering invariant when refactoring.`
+      ...(om.parseWarning ? { parseWarning: om.parseWarning } : {}),
+      reason: `Inline @mousetrap:order contract [${detailParts.join(', ')}] — preserve ordering invariant when refactoring.` +
+        (om.parseWarning ? ` [Warning: ${om.parseWarning}]` : '')
     });
   }
 

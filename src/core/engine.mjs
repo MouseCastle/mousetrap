@@ -390,8 +390,14 @@ export function runAnalysis({
     if (computedAccelAnalysis && !report.accelAnalysis) {
       report.accelAnalysis = computedAccelAnalysis;
     }
+    if (accelProfilePath && !report.accelProfilePath) {
+      report.accelProfilePath = path.resolve(accelProfilePath);
+    }
     if (computedSystemHarmony && !report.systemHarmony) {
       report.systemHarmony = computedSystemHarmony;
+    }
+    if (systemProfilePath && !report.systemProfilePath) {
+      report.systemProfilePath = path.resolve(systemProfilePath);
     }
     if (!sourceIsDir && !isStandaloneAccel && !isStandaloneSystemHarmony && !report.orderingMarkers) {
       const scannedMarkers = scanOrderingMarkersInFile(absSource);
@@ -1099,15 +1105,21 @@ export function runAnalysis({
   if (isPtxSource(absSource) || compiler === 'ptx' || isCudaSource(absSource) || compiler === 'cuda') {
     const isPtxInput = isPtxSource(absSource) || compiler === 'ptx';
     const targetArch = arch || (isPtxInput ? explicitPreset?.arch : resolvedPreset?.arch) || null;
-    const cuRes = isPtxInput
-      ? analyzePtxFile({
-          sourcePath: absSource,
-          ptxasLogPath: ptxasLogPath ? path.resolve(ptxasLogPath) : null,
-          arch: arch || null,
-          blockDim,
-          dynamicSmemBytes
-        })
-      : compileCuda({
+    const hasPreCapturedTrace = Boolean(systemTracePath || systemMetricsPath || accelTracePath);
+    const canFallbackWithoutNvcc = Boolean(!isPtxInput && staticOnly && hasPreCapturedTrace);
+    let cuRes;
+    let nvccFallbackWarning = null;
+    if (isPtxInput) {
+      cuRes = analyzePtxFile({
+        sourcePath: absSource,
+        ptxasLogPath: ptxasLogPath ? path.resolve(ptxasLogPath) : null,
+        arch: arch || null,
+        blockDim,
+        dynamicSmemBytes
+      });
+    } else if (canFallbackWithoutNvcc) {
+      try {
+        cuRes = compileCuda({
           sourcePath: absSource,
           buildDir: effectiveBuildDir,
           includeDirs: allIncludes,
@@ -1118,6 +1130,32 @@ export function runAnalysis({
           blockDim,
           dynamicSmemBytes
         });
+      } catch (err) {
+        cuRes = { ok: false, error: err?.message || String(err) };
+      }
+      if (!cuRes.ok && /nvcc|not found|ENOENT|cannot find|unavailable/i.test(String(cuRes.error || ''))) {
+        nvccFallbackWarning = 'nvcc unavailable on host PATH; PTX static compilation skipped while running inline-marker and trace analysis.';
+        cuRes = {
+          ok: true,
+          toolchain: { compiler: 'nvcc-unavailable', version: 'fallback', arch: targetArch || 'sm_86' },
+          kernels: [],
+          ptxStatus: 'skipped-no-nvcc',
+          partial: true
+        };
+      }
+    } else {
+      cuRes = compileCuda({
+        sourcePath: absSource,
+        buildDir: effectiveBuildDir,
+        includeDirs: allIncludes,
+        defines,
+        std,
+        arch: targetArch || 'sm_86',
+        compilerPath,
+        blockDim,
+        dynamicSmemBytes
+      });
+    }
     if (!cuRes.ok) throw new Error(cuRes.error);
     const ncuReport = ncuCsvPath
       ? analyzeNcuCsvFile({
@@ -1135,10 +1173,12 @@ export function runAnalysis({
     const mergedHealth = mergeSchemaHealth([ncuReport?.schemaHealth, nsysReport?.schemaHealth]);
     const sourceSchemaHealth = ncuReport?.sourceSchemaHealth || ncuSourceOnly?.sourceSchemaHealth || null;
     const ncuWarnings = [
+      ...(nvccFallbackWarning ? [nvccFallbackWarning] : []),
       ...(Array.isArray(ncuReport?.warnings) ? ncuReport.warnings : []),
       ...(Array.isArray(ncuSourceOnly?.warnings) ? ncuSourceOnly.warnings : [])
     ];
     const ncuUncertainty = [
+      ...(nvccFallbackWarning ? [nvccFallbackWarning] : []),
       ...(Array.isArray(ncuReport?.uncertainty) ? ncuReport.uncertainty : []),
       ...(Array.isArray(ncuSourceOnly?.uncertainty) ? ncuSourceOnly.uncertainty : [])
     ];
