@@ -1,10 +1,19 @@
 # MouseTrap
 
-**Pinpoint cross-layer bottlenecks. Block unsafe optimizations. Verify equivalence.**
+**Upper-layer deterministic performance diagnosis, safety gates, and tradeoff evidence.**
 
 English | [한국어](./README.ko.md)
 
-Zero-LLM, zero-npm-dependency **deterministic performance safety gate and cross-layer evidence engine** (CLI + MCP) for **C/C++, CUDA/PTX, and Python**. Pinpoints real host↔GPU bottlenecks, blocks unsafe copy-removal or aliasing edits before they corrupt data, gates every patch for numerical equivalence and anti-bypass (`exit 2`), and abstains cleanly when evidence is incomplete.
+Zero-LLM, zero-npm-dependency deterministic engine (CLI + MCP) that sits **one layer above low-level profilers (`nsys`, `ncu`, `VTune`, `perf`, Kineto) and single-device vendor kernel tuners**. It ingests profiles, traces, and IRs (`MLIR`/`HLO`) through a vendor-neutral boundary across **CPU, GPU, NPU, TPU, custom FPGA/ASIC accelerators, and multithreaded/IPC pipelines**—currently supporting **C/C++, CUDA/PTX, and Python** with a language-extensible architecture. Mechanical verification (memory safety, equivalence, ordering contracts, tradeoff evidence, and append-only audit history) stays deterministic so engineers focus on architecture and service decisions.
+
+<p align="center">
+  <img src="./assets/mousetrap-architecture-en.svg" alt="MouseTrap v0.11 upper-layer architecture: ingests low-level profiles, traces, and MLIR/HLO IR across CPU, GPU, NPU, TPU, custom FPGA/ASIC, and multithread/IPC into deterministic diagnosis, safety/ordering gates, tradeoff ledger, and evidence history" width="100%">
+</p>
+
+*MouseTrap sits one layer above low-level profilers and single-device kernel tuners—turning raw traces and IR into verified safety gates, tradeoffs, and audit history for engineers and CI/agent loops.*
+
+<details>
+<summary>Live CLI &amp; MCP closed-loop walkthrough (PyTorch)</summary>
 
 <p align="center">
   <img src="./assets/mousetrap-cli-live.gif" alt="Live MouseTrap CLI capture on PyTorch Decoder.forward: protects L6 x.clone(), blocks unsafe edit with exit 2, verifies safe branchless fix with exit 0, and re-scans clean in 788ms total" width="100%">
@@ -12,12 +21,6 @@ Zero-LLM, zero-npm-dependency **deterministic performance safety gate and cross-
 
 *PyTorch `Decoder.forward` live CLI capture (`788 ms` total): protects `L6 x.clone()`, blocks an unsafe copy-removal edit (`exit 2`), verifies the safe branchless `L9` fix (`exit 0`), and confirms a clean re-scan.*
 
-<details>
-<summary>Architecture overview &amp; MCP closed-loop walkthrough (PyTorch)</summary>
-
-<p align="center">
-  <img src="./assets/mousetrap-overview.svg" alt="MouseTrap safety block and bottleneck analysis overview on PyTorch Decoder.forward" width="100%">
-</p>
 <p align="center">
   <img src="./assets/mousetrap-demo.gif" alt="MouseTrap MCP closed-loop demo on PyTorch Decoder.forward" width="100%">
 </p>
@@ -35,7 +38,7 @@ git clone https://github.com/MouseCastle/mousetrap.git && cd mousetrap
 node src/cli.mjs analyze examples/equivalent_traversal.cpp --out build/ir.json --export-html build/report.html
 node src/cli.mjs diff build/base.json build/head.json
 node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json
-npm test   # 141 tests (core, evidence pipeline, real-workload regressions, accelerator boundary, system harmony, ledger)
+npm test   # 146 tests (core, evidence pipeline, real-workload regressions, accelerator boundary, system harmony, ledger)
 ```
 
 For CUDA/PTX, Nsight CSV, Python LUT, and CMake CLI recipes, see [`docs/analysis-reference.md`](./docs/analysis-reference.md).

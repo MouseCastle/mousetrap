@@ -1,10 +1,19 @@
 # MouseTrap
 
-**크로스레이어 병목을 짚고, 위험한 최적화를 막고, 동치성을 검증합니다.**
+**하위 프로파일러 위 상윗단에서 병목·안전성·트레이드오프를 진단하는 결정론적 검증 시스템.**
 
 [English](./README.md) | 한국어
 
-**C/C++, CUDA/PTX, Python**용 zero-LLM · 무의존성 **결정적 성능 안전 게이트 및 크로스레이어 증거 엔진**(CLI + MCP)입니다. 호스트↔GPU 구간의 실제 병목을 찾아내고, 데이터를 망가뜨리는 복사 제거·앨리어싱 수정을 사전에 차단하며, 모든 패치의 수치 동치성과 계약 우회 여부를 검증(`exit 2`)하고, 근거가 부족하면 추측하지 않고 판단을 보류합니다.
+`nsys`·`ncu`·`VTune`·`perf`·Kineto 같은 하위 프로파일러나 벤더 종속 단일 기기 커널 튜너 **위 상윗단에서 동작하는 Zero-LLM · 무의존성 결정론적 검증 엔진**(CLI + MCP)입니다. 벤더 중립 경계로 프로파일·트레이스·IR(`MLIR`/`HLO`)을 수집해 **CPU·GPU·NPU·TPU·커스텀 FPGA/ASIC 및 멀티스레드·IPC 파이프라인** 전반의 병목과 안전 계약을 진단하며, 현재 **C/C++, CUDA/PTX, Python**을 지원하고 공통 IR/트레이스 기반으로 타 언어로 확장할 수 있습니다. 메모리 안전성·동치성·순서 계약·트레이드오프·검증 이력을 기계적으로 고정해 엔지니어가 설계와 서비스 의사결정에 집중할 수 있게 합니다.
+
+<p align="center">
+  <img src="./assets/mousetrap-architecture-ko.svg" alt="MouseTrap v0.11 상윗단 아키텍처: 하위 프로파일러·트레이스·MLIR/HLO IR을 벤더 중립 경계로 수집해 크로스레이어 진단, 안전·순서 게이트, 트레이드오프 원장, 증거 이력을 엔지니어와 에이전트·CI 게이트에 제공" width="100%">
+</p>
+
+*하위 프로파일러와 단일 기기 커널 튜너 위 상윗단에서, 원시 트레이스와 IR을 검증된 안전 게이트·트레이드오프·증거 이력으로 정리해 엔지니어와 에이전트·CI 루프에 전달합니다.*
+
+<details>
+<summary>실제 CLI &amp; MCP 폐루프 데모 (PyTorch)</summary>
 
 <p align="center">
   <img src="./assets/mousetrap-cli-live.gif" alt="PyTorch Decoder.forward 실제 CLI 실행 캡처: L6 x.clone() 보호, 위험 수정 exit 2 차단, 안전 수정 exit 0 통과, 총 788ms" width="100%">
@@ -12,12 +21,6 @@
 
 *PyTorch `Decoder.forward` 실제 CLI 캡처(`총 788 ms`): `L6 x.clone()` 보호, 위험한 복사 제거 수정 차단(`exit 2`), 안전한 분기 없는 `L9` 수정 통과(`exit 0`), 사후 재스캔 클린 확인.*
 
-<details>
-<summary>아키텍처 개요 &amp; MCP 폐루프 데모 (PyTorch)</summary>
-
-<p align="center">
-  <img src="./assets/mousetrap-overview.svg" alt="PyTorch Decoder.forward 안전 차단 및 병목 분석 개요" width="100%">
-</p>
 <p align="center">
   <img src="./assets/mousetrap-demo.gif" alt="PyTorch Decoder.forward MCP 폐루프 데모" width="100%">
 </p>
@@ -35,7 +38,7 @@ git clone https://github.com/MouseCastle/mousetrap.git && cd mousetrap
 node src/cli.mjs analyze examples/equivalent_traversal.cpp --out build/ir.json --export-html build/report.html
 node src/cli.mjs diff build/base.json build/head.json
 node src/cli.mjs check ./src --bin ./build/bench_smoke --baseline .mousetrap/baseline.json
-npm test   # 141개 테스트 (코어, 증거 파이프라인, 실전 워크로드 회귀, 가속기 경계면, 시스템 조화, 증거 원장)
+npm test   # 146개 테스트 (코어, 증거 파이프라인, 실전 워크로드 회귀, 가속기 경계면, 시스템 조화, 증거 원장)
 ```
 
 CUDA/PTX, Nsight CSV, Python LUT, CMake 확장 CLI 레시피는 [`docs/analysis-reference.md`](./docs/analysis-reference.md)를 참고하세요.
